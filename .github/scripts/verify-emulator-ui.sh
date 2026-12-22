@@ -8789,6 +8789,20 @@ def _test_ui_observation_budget_1071():
             and any(isinstance(target, ast.Name) and target.id == "destination_deadline"
                     for target in node.targets)
         ]
+        baseline_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "baseline_dispatch_id"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "latest_menu_action_dispatch_id"
+            and len(node.value.args) == 2
+            and isinstance(node.value.args[0], ast.Name)
+            and node.value.args[0].id == "label"
+            and isinstance(node.value.args[1], ast.Name)
+            and node.value.args[1].id == "destination_deadline"
+        ]
         expected_deadline = ast.parse(
             "_menu_state_absolute_deadline(time.monotonic() + 25.0)", mode="eval"
         ).body
@@ -8817,19 +8831,23 @@ def _test_ui_observation_budget_1071():
             len(route_assignments) != 1 or len(point_assignments) != 1
             or len(tap_calls) != 1 or len(close_calls) != 1
             or len(destination_calls) != 1 or len(direct_destination_calls) != 1
-            or len(destination_deadlines) != 1 or len(action_kind_assignments) != 1
-            or len(close_guards) != 1
-            or len(destination_calls[0].args) != 2
+            or len(destination_deadlines) != 1 or len(baseline_assignments) != 1
+            or len(action_kind_assignments) != 1 or len(close_guards) != 1
+            or len(destination_calls[0].args) != 3
             or not isinstance(destination_calls[0].args[0], ast.Name)
             or destination_calls[0].args[0].id != "label"
             or not isinstance(destination_calls[0].args[1], ast.Name)
             or destination_calls[0].args[1].id != "destination_deadline"
+            or not isinstance(destination_calls[0].args[2], ast.Name)
+            or destination_calls[0].args[2].id != "baseline_dispatch_id"
+            or baseline_assignments[0].lineno >= tap_calls[0].lineno
             or ast.dump(destination_deadlines[0].value, include_attributes=False)
                 != ast.dump(expected_deadline, include_attributes=False)
         ):
-            raise AssertionError(menu_scroll_contract_reason("tap_single_point_dismiss_and_destination"))
+            raise AssertionError(menu_scroll_contract_reason("tap_single_point_and_dismiss"))
         if not (
             route_assignments[0].lineno < point_assignments[0].lineno
+            < destination_deadlines[0].lineno < baseline_assignments[0].lineno
             < tap_calls[0].lineno < close_calls[0].lineno
             < direct_destination_calls[0].lineno
         ):

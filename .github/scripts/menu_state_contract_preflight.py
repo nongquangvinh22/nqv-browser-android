@@ -1191,6 +1191,289 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
     )
 
 
+
+def menu_scroll_reason_binding_violations(
+    harness_source: str,
+    policy_source: str,
+) -> tuple[str, ...]:
+    """Require every literal harness diagnostic key to exist in the shared policy registry."""
+    try:
+        harness_tree = ast.parse(harness_source)
+        policy_tree = ast.parse(policy_source)
+    except SyntaxError as error:
+        return ("menu-scroll-reason-source-syntax:" + str(error),)
+
+    registries = [
+        node.value for node in policy_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_SCROLL_CONTRACT_REASONS") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    if len(registries) != 1:
+        return ("menu-scroll-reason-registry-not-unique",)
+    registry = registries[0]
+    keys = [
+        key.value for key in registry.keys
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    ]
+    if len(keys) != len(registry.keys):
+        return ("menu-scroll-reason-registry-has-nonliteral-key",)
+    if len(keys) != len(set(keys)):
+        return ("menu-scroll-reason-registry-has-duplicate-key",)
+
+    registered = set(keys)
+    violations = []
+    for call in ast.walk(harness_tree):
+        if not isinstance(call, ast.Call) or not named(call.func, "menu_scroll_contract_reason"):
+            continue
+        if (
+            len(call.args) != 1
+            or not isinstance(call.args[0], ast.Constant)
+            or not isinstance(call.args[0].value, str)
+        ):
+            violations.append("menu-scroll-reason-call-must-use-one-literal-key")
+            continue
+        key = call.args[0].value
+        if key not in registered:
+            violations.append("menu-scroll-reason-unregistered:" + key)
+    return tuple(sorted(set(violations)))
+
+
+def run_menu_scroll_reason_binding_mutations(
+    harness_source: str,
+    policy_source: str,
+) -> None:
+    baseline = menu_scroll_reason_binding_violations(harness_source, policy_source)
+    if baseline:
+        raise AssertionError("Live menu-scroll diagnostic keys are not registered: " + repr(baseline))
+
+    typo = "tap_single_point_dismiss_and_destination"
+    correct = 'menu_scroll_contract_reason("tap_single_point_and_dismiss")'
+    mutated_harness = harness_source.replace(
+        correct,
+        'menu_scroll_contract_reason("' + typo + '")',
+        1,
+    )
+    expected = ("menu-scroll-reason-unregistered:" + typo,)
+    if (
+        mutated_harness == harness_source
+        or menu_scroll_reason_binding_violations(mutated_harness, policy_source) != expected
+    ):
+        raise AssertionError("A stale/unregistered menu action diagnostic key escaped its exact-reason mutation")
+
+    policy_tree = ast.parse(policy_source)
+    registries = [
+        node.value for node in policy_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_SCROLL_CONTRACT_REASONS") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    if len(registries) != 1:
+        raise AssertionError("Menu-scroll reason registry mutation could not isolate one live mapping")
+    removed_registry = ast.parse(policy_source)
+    removed_nodes = [
+        node for node in removed_registry.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_SCROLL_CONTRACT_REASONS") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    retained = [
+        (key, value)
+        for key, value in zip(removed_nodes[0].value.keys, removed_nodes[0].value.values)
+        if not (isinstance(key, ast.Constant) and key.value == "tap_single_point_and_dismiss")
+    ]
+    if len(retained) != len(registries[0].keys) - 1:
+        raise AssertionError("Could not remove exactly the registered single-point dismissal reason")
+    removed_nodes[0].value.keys = [item[0] for item in retained]
+    removed_nodes[0].value.values = [item[1] for item in retained]
+    mutated_policy = ast.unparse(removed_registry)
+    if menu_scroll_reason_binding_violations(harness_source, mutated_policy) != (
+        "menu-scroll-reason-unregistered:tap_single_point_and_dismiss",
+    ):
+        raise AssertionError("Removing a required menu-scroll diagnostic reason escaped mutation")
+
+    print(
+        "[preflight][menu-scroll-reason-bindings] PASS all live literal callsites registered; "
+        "stale-key and missing-registry-key mutations rejected=2/2",
+        flush=True,
+    )
+
+
+def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ...]:
+    """Keep the executable menu-route acceptance helper aligned with fresh dispatch IDs."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("menu-action-route-helper-syntax:" + str(error),)
+    helpers = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "require_menu_action_route_contract"
+    ]
+    if len(helpers) != 1:
+        return ("menu-action-route-helper-not-unique",)
+    helper = helpers[0]
+    nodes = list(ast.walk(helper))
+
+    def exact_expression(node: ast.AST, expression: str) -> bool:
+        expected = ast.parse(expression, mode="eval").body
+        return ast.dump(node, include_attributes=False) == ast.dump(expected, include_attributes=False)
+
+    destination_arity = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Call)
+        and named(node.left.func, "len")
+        and len(node.left.args) == 1
+        and exact_expression(node.left.args[0], "destination_calls[0].args")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+        and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 3
+    ]
+    destination_baseline = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and exact_expression(node.left, "destination_calls[0].args[2].id")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+        and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == "baseline_dispatch_id"
+    ]
+    baseline_assignments = [
+        node for node in nodes
+        if isinstance(node, ast.Assign)
+        and any(named(target, "baseline_assignments") for target in node.targets)
+        and isinstance(node.value, ast.ListComp)
+        and any(
+            isinstance(call, ast.Call) and named(call.func, "latest_menu_action_dispatch_id")
+            and len(call.args) == 2
+            and named(call.args[0], "label")
+            and named(call.args[1], "destination_deadline")
+            for call in ast.walk(node.value)
+        )
+    ]
+    baseline_count_guard = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Call) and named(node.left.func, "len")
+        and len(node.left.args) == 1 and named(node.left.args[0], "baseline_assignments")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+        and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 1
+    ]
+    baseline_before_tap = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and exact_expression(node.left, "baseline_assignments[0].lineno")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.GtE)
+        and len(node.comparators) == 1
+        and exact_expression(node.comparators[0], "tap_calls[0].lineno")
+    ]
+    reason_calls = [
+        node for node in nodes
+        if isinstance(node, ast.Call) and named(node.func, "menu_scroll_contract_reason")
+        and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "tap_single_point_and_dismiss"
+    ]
+
+    issues = []
+    if len(destination_arity) != 1:
+        issues.append("menu-action-route-destination-must-require-three-arguments")
+    if len(destination_baseline) != 1:
+        issues.append("menu-action-route-must-forward-the-fresh-dispatch-baseline")
+    if len(baseline_assignments) != 1 or len(baseline_count_guard) != 1:
+        issues.append("menu-action-route-must-validate-the-live-baseline-reader")
+    if len(baseline_before_tap) != 1:
+        issues.append("menu-action-route-must-capture-baseline-before-tap")
+    if len(reason_calls) != 1:
+        issues.append("menu-action-route-must-use-the-registered-single-point-reason")
+    return tuple(issues)
+
+
+def run_menu_action_route_acceptance_mutations(source: str) -> None:
+    baseline = menu_action_route_acceptance_helper_violations(source)
+    if baseline:
+        raise AssertionError("Live menu-route acceptance helper is stale: " + repr(baseline))
+
+    def mutate_helper(mutation) -> str:
+        tree = ast.parse(source)
+        helpers = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "require_menu_action_route_contract"
+        ]
+        if len(helpers) != 1:
+            raise AssertionError("Menu-route helper mutation expected one live acceptance helper")
+        mutation(helpers[0])
+        ast.fix_missing_locations(tree)
+        return ast.unparse(tree)
+
+    def remove_three_argument_guard(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Call) and named(node.left.func, "len")
+            and len(node.left.args) == 1
+            and ast.dump(node.left.args[0], include_attributes=False)
+                == ast.dump(ast.parse("destination_calls[0].args", mode="eval").body, include_attributes=False)
+            and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value == 3
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Destination arity mutation expected one three-argument guard")
+        matches[0].comparators[0].value = 2
+
+    def remove_baseline_forward_guard(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Attribute) and node.left.attr == "id"
+            and ast.dump(node.left.value, include_attributes=False)
+                == ast.dump(ast.parse("destination_calls[0].args[2]", mode="eval").body, include_attributes=False)
+            and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value == "baseline_dispatch_id"
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Destination baseline mutation expected one forwarded baseline guard")
+        matches[0].comparators[0].value = "destination_deadline"
+
+    def remove_baseline_order_guard(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Compare)
+            and ast.dump(node.left, include_attributes=False)
+                == ast.dump(ast.parse("baseline_assignments[0].lineno", mode="eval").body, include_attributes=False)
+            and len(node.ops) == 1 and isinstance(node.ops[0], ast.GtE)
+            and len(node.comparators) == 1
+            and ast.dump(node.comparators[0], include_attributes=False)
+                == ast.dump(ast.parse("tap_calls[0].lineno", mode="eval").body, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Baseline order mutation expected one baseline-before-tap guard")
+        matches[0].ops[0] = ast.Gt()
+
+    for label, mutation, expected in (
+        ("remove-three-argument-destination-guard", remove_three_argument_guard,
+         "menu-action-route-destination-must-require-three-arguments"),
+        ("remove-fresh-baseline-forward-guard", remove_baseline_forward_guard,
+         "menu-action-route-must-forward-the-fresh-dispatch-baseline"),
+        ("remove-baseline-before-tap-guard", remove_baseline_order_guard,
+         "menu-action-route-must-capture-baseline-before-tap"),
+    ):
+        mutated = mutate_helper(mutation)
+        problems = menu_action_route_acceptance_helper_violations(mutated)
+        if expected not in problems:
+            raise AssertionError(label + " escaped its exact route mutation; got=" + repr(problems))
+
+    print(
+        "[preflight][menu-action-route-acceptance] PASS three-argument destination + fresh baseline "
+        "+ pre-tap ordering; mutations=3/3",
+        flush=True,
+    )
+
+
 def mutate_production_classifier() -> None:
     tree = ast.parse(POLICY.read_text(encoding="utf-8"))
     matches = [
@@ -1495,6 +1778,17 @@ def main() -> None:
     if not match:
         raise SystemExit("could not locate live embedded acceptance Python")
     embedded = match.group(1)
+    menu_scroll_policy_source = MENU_SCROLL_POLICY.read_text(encoding="utf-8")
+    reason_violations = menu_scroll_reason_binding_violations(
+        embedded, menu_scroll_policy_source
+    )
+    if reason_violations:
+        raise AssertionError("menu-scroll reason registry is not aligned with live harness: " + repr(reason_violations))
+    run_menu_scroll_reason_binding_mutations(embedded, menu_scroll_policy_source)
+    route_helper_violations = menu_action_route_acceptance_helper_violations(embedded)
+    if route_helper_violations:
+        raise AssertionError("menu action route acceptance helper is stale: " + repr(route_helper_violations))
+    run_menu_action_route_acceptance_mutations(embedded)
 
     run_fixtures()
     policy_tree = ast.parse(POLICY.read_text(encoding="utf-8"))
@@ -1582,6 +1876,7 @@ def main() -> None:
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
         f"AST-mutations=18/18; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
         "all-menu-action-dispatch-labels=PASS; fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
+        "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
         "live-scroll-menu-target-call=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
