@@ -9458,6 +9458,22 @@ def _test_ui_observation_budget_1071():
             )
         return replace_ast_source_node(actual, matches[0].test, replacement)
 
+    def mutate_unique_while_test(actual, condition, replacement, label):
+        tree = ast.parse(actual)
+        expected = ast.parse(condition, mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.While)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live while-test, found "
+                + str(len(matches))
+            )
+        return replace_ast_source_node(actual, matches[0].test, replacement)
+
     def mutate_unique_call_argument(actual, function_name, expected_arguments,
                                     argument_index, replacement, label):
         tree = ast.parse(actual)
@@ -10549,15 +10565,27 @@ def _test_ui_observation_budget_1071():
         "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
     )
 
-    mutated_owner_probe_attempt_count = mutate_exactly_once(
+    mutated_owner_probe_attempt_count = mutate_unique_while_test(
         fallback_member,
-        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS",
-        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS + 1",
+        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and time.monotonic() < owner_probe_deadline",
+        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS + 1 and time.monotonic() < owner_probe_deadline",
         "Owner probe attempt count exceeded",
     )
     require_mutation_rejected_by(
         mutated_owner_probe_attempt_count, require_app_view_owner_probe_contract,
         "Owner probe attempt count exceeded",
+        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+    )
+
+    mutated_owner_probe_retry_attempt_cap = mutate_exactly_once(
+        fallback_member,
+        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0",
+        "owner_probe_attempts <= APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0",
+        "Owner probe retry backoff guard exceeds attempt cap",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_retry_attempt_cap, require_app_view_owner_probe_contract,
+        "Owner probe retry backoff guard exceeds attempt cap",
         "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
     )
 
@@ -10810,6 +10838,7 @@ def _test_ui_observation_budget_1071():
         "Owner probe hidden ADB retries",
         "Owner probe hidden ADB side retry",
         "Owner probe attempt count exceeded",
+        "Owner probe retry backoff guard exceeds attempt cap",
         "Owner probe attempt budget bypassed",
         "Owner probe retry backoff unbounded",
         "Primary dispatch readiness cross-check removed",
@@ -10839,9 +10868,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 60 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 61 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 60 unique live-source mutations: "
+            "Harness mutation matrix must reject all 61 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -10855,7 +10884,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=60; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=61; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "

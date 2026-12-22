@@ -1091,8 +1091,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 60 unique live-source mutations",
-              "len(harness_mutations_rejected) != 60",
+              "all 61 unique live-source mutations",
+              "len(harness_mutations_rejected) != 61",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1142,6 +1142,7 @@ jobs:
               "require_app_view_owner_probe_attempt_policy",
               "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
               "Owner probe attempt count exceeded",
+              "Owner probe retry backoff guard exceeds attempt cap",
               "Owner probe attempt budget bypassed",
               "Owner probe retry backoff unbounded",
               "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
@@ -1149,6 +1150,7 @@ jobs:
               "APP_VIEW_OWNER_PROBE_MAX_SECONDS",
               "APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
               "require_app_view_owner_probe_contract",
+              "mutate_unique_while_test",
               "shouldRetryAppliedWindowLiftObservation",
               "shouldPrioritizeInitialGeometrySettle",
               "uiHandler.removeCallbacks(pendingSettle!!)",
