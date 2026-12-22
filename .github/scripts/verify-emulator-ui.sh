@@ -16773,9 +16773,10 @@ def read_startup_foreground_window_state(deadline):
         "if [ \"$ps_rc\" -ne 0 ] || [ -z \"$ps_dump\" ] || ! printf '%s\\n' \"$ps_dump\" | grep -Eiq '(^|[[:space:]])(ARGS|CMDLINE|COMMAND|CMD|NAME)([[:space:]]|$)'; then "
         "ps_dump=$(ps -A 2>&1); ps_rc=$?; fi; "
         "printf '\\n__NQV_PS_BEGIN__\\n%s\\n__NQV_PS_RC__%s\\n' \"$ps_dump\" \"$ps_rc\"; "
-        "window_dump=$(dumpsys window windows 2>&1); window_rc=$?; "
-        "if [ \"$window_rc\" -ne 0 ] || [ -z \"$window_dump\" ]; then "
-        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?; fi; "
+        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?; "
+        "if [ \"$window_rc\" -ne 0 ] || ! printf '%s\\n' \"$window_dump\" | grep -Eiq '^[[:space:]]*(mCurrentFocus|mFocusedApp|mFocusedWindow|FocusedWindow)[[:space:]]*[:=]'; then "
+        "window_fallback_dump=$(dumpsys window 2>&1); window_fallback_rc=$?; "
+        "if [ \"$window_fallback_rc\" -eq 0 ] && [ -n \"$window_fallback_dump\" ]; then window_dump=$window_fallback_dump; window_rc=0; fi; fi; "
         "printf '\\n__NQV_WINDOW_BEGIN__\\n%s\\n__NQV_WINDOW_RC__%s\\n' \"$window_dump\" \"$window_rc\""
     )
     result = bounded_adb_command(
@@ -16855,7 +16856,8 @@ def wait_for_start_page_until_ready(deadline):
                     + " processRc=" + str(details.get("processDumpRc"))
                     + " processPreview=" + repr(details.get("activityProcessOutputPreview", ""))
                     + " psRc=" + str(details.get("psDumpRc"))
-                    + " psPreview=" + repr(details.get("psOutputPreview", "")),
+                    + " psPreview=" + repr(details.get("psOutputPreview", ""))
+                    + " windowFocusPreview=" + repr(details.get("windowOutputPreview", "")),
                     flush=True,
                 )
             print(

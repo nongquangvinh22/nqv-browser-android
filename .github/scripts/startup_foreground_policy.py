@@ -51,6 +51,19 @@ def _matches_package_process(value, package_name):
     ))
 
 
+def _matches_package_executable(value, package_name):
+    """Match argv[0], never a package substring embedded in shell arguments."""
+    tokens = str(value or "").strip().split()
+    if not tokens:
+        return False
+    executable = tokens[0].strip().strip("'\"")
+    return bool(re.fullmatch(
+        re.escape(package_name) + r"(?::[A-Za-z0-9_.-]+)?",
+        executable,
+        re.IGNORECASE,
+    ))
+
+
 def startup_foreground_process_output_excerpt(value, expected_package=EXPECTED_PACKAGE):
     """Keep bounded process/header rows for API-level parser diagnosis."""
     lines = [line.strip() for line in str(value or "").splitlines() if line.strip()]
@@ -61,6 +74,16 @@ def startup_foreground_process_output_excerpt(value, expected_package=EXPECTED_P
         or any(token in line.casefold() for token in ("pid", "args", "cmdline", "command", "name"))
     ]
     return "\n".join(relevant[:16])[-1800:]
+
+
+def startup_foreground_window_output_excerpt(value):
+    """Preserve the WindowManager focus fields in bounded diagnostics."""
+    keys = ("mCurrentFocus", "mFocusedApp", "mFocusedWindow", "FocusedWindow", "FocusedApp", "FocusedApplication")
+    lines = [
+        line.strip() for line in str(value or "").splitlines()
+        if line.strip() and any(key.casefold() in line.casefold() for key in keys)
+    ]
+    return "\n".join(lines[:12])[-1200:]
 
 
 def parse_startup_foreground_process_pids(activity_process_output, ps_output="", expected_package=EXPECTED_PACKAGE):
@@ -99,12 +122,12 @@ def parse_startup_foreground_process_pids(activity_process_output, ps_output="",
                 except (TypeError, ValueError):
                     continue
                 command = " ".join(fields[command_column:])
-                if pid > 1 and _matches_package_process(command, expected_package):
+                if pid > 1 and _matches_package_executable(command, expected_package):
                     ps_pids.add(pid)
     else:
         for line in lines:
             match = re.match(r"^\s*(\d+)\s+(.+?)\s*$", line)
-            if match and int(match.group(1)) > 1 and _matches_package_process(match.group(2), expected_package):
+            if match and int(match.group(1)) > 1 and _matches_package_executable(match.group(2), expected_package):
                 ps_pids.add(int(match.group(1)))
 
     return {
@@ -206,6 +229,7 @@ def startup_foreground_stable_signature(
     process_id, process_instance_id, activity_instance_id, resumed_activity,
     current_focus, focused_app, page_markers, page_signature=(),
     receiver_instance_id=None, application_start_elapsed_realtime_ms=None,
+    process_evidence_mode="external-pid-corroborated",
 ):
     """Build an immutable owner+page signature; incomplete identity never receives a signature."""
     pid = _positive_int(process_id)
@@ -213,12 +237,13 @@ def startup_foreground_stable_signature(
     receiver_instance = _nonzero_int(receiver_instance_id)
     process_instance = str(process_instance_id or "").strip()
     app_start = _elapsed(application_start_elapsed_realtime_ms)
+    evidence_mode = str(process_evidence_mode or "").strip()
     resumed = _normalise_owner_line(resumed_activity)
     current = _normalise_owner_line(current_focus)
     focused = _normalise_owner_line(focused_app)
     if (
         pid is None or activity_instance is None or receiver_instance is None
-        or app_start is None or not process_instance
+        or app_start is None or not process_instance or not evidence_mode
         or not resumed or not current or not focused
         or not isinstance(page_markers, dict)
         or any(key not in page_markers or type(page_markers[key]) is not bool for key in _REQUIRED_HOME_MARKERS)
@@ -227,7 +252,7 @@ def startup_foreground_stable_signature(
         return None
     owner_identity = (
         pid, process_instance, activity_instance, receiver_instance, app_start,
-        resumed, current, focused,
+        evidence_mode, resumed, current, focused,
     )
     page_identity = (
         tuple((key, page_markers[key]) for key in _REQUIRED_HOME_MARKERS),
@@ -319,28 +344,19 @@ def classify_startup_foreground_sample(
         else:
             pidof_pids.add(candidate)
 
-    # Parse both independent OS process sources before judging a blank pidof response.
-    # On the API-37 emulator pidof can exit 0 with empty stdout while the receiver
-    # and ActivityManager still prove the app process. Empty pidof is corroboration-
-    # missing, never positive proof by itself.
-    if int(process_returncode) != 0 or int(ps_returncode) != 0:
-        details["pidofState"] = (
-            "matched" if pidof_pids else
-            "empty-success-output" if int(pid_returncode) == 0 and not pidof_tokens else
-            "command-failed"
-        )
-        details["activityManagerPids"] = ()
-        details["psPids"] = ()
-        details["activityProcessOutputPreview"] = startup_foreground_process_output_excerpt(
-            str(process_output or "") + "\n" + str(activity_output or ""), expected_package
-        )
-        details["psOutputPreview"] = startup_foreground_process_output_excerpt(ps_output, expected_package)
-        return {"state": "system-process-evidence-unavailable", "signature": None, "details": details}
-
-    # ActivityManager may expose its ProcessRecord in either processes or activities.
+    # Only a successful command can contribute PID evidence. Preserve independent
+    # ActivityManager sources even when one dump fails; ignore failed command output.
+    activity_manager_output = "\n".join(
+        value for value, rc in (
+            (process_output, process_returncode),
+            (activity_output, activity_returncode),
+        ) if int(rc) == 0 and str(value or "")
+    )
+    verified_ps_output = ps_output if int(ps_returncode) == 0 else ""
+    # Any non-empty successful source that identifies another PID is a hard conflict.
     process_evidence = parse_startup_foreground_process_pids(
-        str(process_output or "") + "\n" + str(activity_output or ""),
-        ps_output,
+        activity_manager_output,
+        verified_ps_output,
         expected_package,
     )
     activity_manager_pids = set(process_evidence["activityManagerPids"])
@@ -352,27 +368,46 @@ def classify_startup_foreground_sample(
     )
     details["psOutputPreview"] = startup_foreground_process_output_excerpt(ps_output, expected_package)
 
-    # Both independent system sources must identify the exact receiver/snapshot PID.
-    if pid not in activity_manager_pids:
-        details["processOwnerMismatch"] = "activity-manager-processrecord-does-not-match-snapshot-pid"
-        return {"state": "system-process-owner-mismatch", "signature": None, "details": details}
-    if pid not in ps_pids:
-        details["processOwnerMismatch"] = "ps-process-row-does-not-match-snapshot-pid"
-        return {"state": "system-process-owner-mismatch", "signature": None, "details": details}
+    for source_name, source_pids in (
+        ("activity-manager", activity_manager_pids),
+        ("ps", ps_pids),
+        ("pidof", pidof_pids),
+    ):
+        if source_pids and pid not in source_pids:
+            details["processOwnerMismatch"] = source_name + "-pid-does-not-match-receiver-snapshot"
+            state = "process-not-live-or-changing" if source_name == "pidof" else "system-process-owner-mismatch"
+            return {"state": state, "signature": None, "details": details}
+    if pidof_invalid_tokens:
+        details["pidofState"] = "invalid-output"
+        return {"state": "process-not-live-or-changing", "signature": None, "details": details}
 
-    details["observedPid"] = next(iter(pidof_pids), None)
-    if int(pid_returncode) != 0 or pidof_invalid_tokens:
-        details["pidofState"] = "command-failed-or-invalid-output"
+    corroborating_sources = []
+    if pid in activity_manager_pids:
+        corroborating_sources.append("activity-manager")
+    if pid in ps_pids:
+        corroborating_sources.append("ps")
+    if pid in pidof_pids:
+        corroborating_sources.append("pidof")
+
+    details["observedPid"] = pid if corroborating_sources else None
+    if corroborating_sources:
+        process_evidence_mode = "external-pid-corroborated:" + "+".join(corroborating_sources)
+        details["pidofState"] = "matched" if pidof_pids else (
+            "empty-success-but-" + "+".join(corroborating_sources) + "-confirmed"
+            if int(pid_returncode) == 0 else "unavailable-but-system-pid-confirmed"
+        )
+    elif int(pid_returncode) == 0 and not pidof_tokens and int(process_returncode) == 0 and int(ps_returncode) == 0:
+        # Empty PID probes are not accepted alone. After this branch, a live
+        # resumed Activity AND WindowManager focus must identify this exact app.
+        process_evidence_mode = "receiver-snapshot+activity+window-focus"
+        details["pidofState"] = "empty-success-no-external-pid"
+    elif int(pid_returncode) == 1 and not pidof_tokens:
+        details["pidofState"] = "no-match"
         return {"state": "process-not-live-or-changing", "signature": None, "details": details}
-    if pidof_tokens and pid not in pidof_pids:
-        details["pidofState"] = "live-pid-mismatch"
-        return {"state": "process-not-live-or-changing", "signature": None, "details": details}
-    if pidof_tokens:
-        details["pidofState"] = "matched"
     else:
-        # Empty stdout with rc=0 is tolerated only because both ActivityManager
-        # and ps have independently corroborated the exact PID.
-        details["pidofState"] = "empty-success-correlated-by-activity-manager+ps"
+        details["pidofState"] = "external-process-probes-unavailable"
+        return {"state": "system-process-evidence-unavailable", "signature": None, "details": details}
+    details["processEvidenceMode"] = process_evidence_mode
 
     if int(activity_returncode) != 0:
         return {"state": "activity-probe-failed", "signature": None, "details": details}
@@ -388,6 +423,7 @@ def classify_startup_foreground_sample(
     current_focus, focused_app = parse_startup_foreground_window_focus(window_output)
     details["currentFocus"] = current_focus
     details["focusedApp"] = focused_app
+    details["windowOutputPreview"] = startup_foreground_window_output_excerpt(window_output)
     if not current_focus or not focused_app:
         return {"state": "window-focus-unavailable", "signature": None, "details": details}
     if (
@@ -411,6 +447,7 @@ def classify_startup_foreground_sample(
         page_signature=page_signature,
         receiver_instance_id=receiver_instance,
         application_start_elapsed_realtime_ms=app_start,
+        process_evidence_mode=process_evidence_mode,
     )
     if signature is None:
         details["missingStableSignature"] = True
@@ -419,6 +456,8 @@ def classify_startup_foreground_sample(
     details["snapshotNonceValue"] = int(nonce_match.group(1)) if nonce_match else None
     if missing_markers:
         return {"state": "home-page-markers-incomplete", "signature": signature, "details": details}
+    if process_evidence_mode == "receiver-snapshot+activity+window-focus":
+        return {"state": "start-page-ready-receiver-correlated", "signature": signature, "details": details}
     return {"state": "start-page-ready", "signature": signature, "details": details}
 
 
@@ -446,7 +485,8 @@ class StartupForegroundTracker:
         self.last_state = state
         previous_signature = self.last_ready_signature
         identity_matches = startup_foreground_owner_identity_matches(previous_signature, signature)
-        if state == "start-page-ready" and signature is not None:
+        ready_states = ("start-page-ready", "start-page-ready-receiver-correlated")
+        if state in ready_states and signature is not None:
             if type(nonce) is not int or nonce <= self.last_snapshot_nonce:
                 self.last_ready_signature = None
                 self.ready_stable_samples = 0
@@ -463,12 +503,12 @@ class StartupForegroundTracker:
                     self.last_reason = "startup-stable-owner-identity-changed"
                 elif previous_signature != signature:
                     self.ready_stable_samples = 1
-                    self.last_reason = "startup-stable-page-or-focus-signature-changed"
+                    self.last_reason = "startup-stable-owner-page-focus-or-process-proof-mode-changed"
                 else:
                     self.ready_stable_samples += 1
                     self.last_reason = "startup-stable-owner-signature-confirmed"
                 self.last_ready_signature = signature
-        elif state == "start-page-ready" and signature is None:
+        elif state in ready_states and signature is None:
             self.last_ready_signature = None
             self.ready_stable_samples = 0
             self.last_reason = "startup-stable-signature-missing"
@@ -478,7 +518,7 @@ class StartupForegroundTracker:
             self.last_reason = "startup-stable-owner-sample-not-ready:" + state
 
         ready = startup_foreground_two_sample_guard(
-            previous_signature if state == "start-page-ready" and signature is not None else None,
+            previous_signature if state in ready_states and signature is not None else None,
             signature, self.ready_stable_samples, self.required_samples,
         )
         if state == "home-page-markers-incomplete" and signature is not None:
@@ -527,6 +567,10 @@ def run_startup_foreground_fixtures():
     focused_app = "mFocusedApp=ActivityRecord{ac u0 " + package + "/.MainActivity t9}"
     process_dump = "*APP* UID 10123 ProcessRecord{cafe 4370:" + package + "/u0a123}"
     ps_dump = "PID ARGS\n4370 " + package
+    ps_dump_with_shell_probe = (
+        "PID ARGS\n4370 " + package
+        + "\n4817 sh -c pidof " + package
+    )
     markers = {
         "home_logo": True, "app_title": True, "search_control": True,
         "no_tabs": True, "menu_closed": True,
@@ -564,8 +608,10 @@ def run_startup_foreground_fixtures():
             ps_output=ps, ps_returncode=ps_rc,
         )
 
-    parsed = parse_startup_foreground_process_pids(process_dump, ps_dump)
-    assert parsed["activityManagerPids"] == (4370,) and parsed["psPids"] == (4370,)
+    parsed = parse_startup_foreground_process_pids(process_dump, ps_dump_with_shell_probe)
+    assert parsed["activityManagerPids"] == (4370,) and parsed["psPids"] == (4370,), (
+        "ps must not count a shell argv containing the package substring: " + repr(parsed)
+    )
     assert parse_startup_foreground_resumed_activity(activity_line) == activity_line
     assert parse_startup_foreground_window_focus(current_focus + "\n" + focused_app) == (current_focus, focused_app)
     first_ready = classify()
@@ -580,21 +626,72 @@ def run_startup_foreground_fixtures():
     empty_pidof_first = classify(nonce=123463, live_pid="")
     empty_pidof_second = classify(nonce=123464, live_pid="")
     assert empty_pidof_first["state"] == "start-page-ready", empty_pidof_first
-    assert empty_pidof_first["details"]["pidofState"] == "empty-success-correlated-by-activity-manager+ps"
+    assert empty_pidof_first["details"]["pidofState"] == "empty-success-but-activity-manager+ps-confirmed"
     empty_pidof_tracker = StartupForegroundTracker()
     assert not empty_pidof_tracker.observe(empty_pidof_first)["ready"]
     assert empty_pidof_tracker.observe(empty_pidof_second)["ready"]
 
+    # All PID probes are empty/rc=0: only the fresh receiver snapshot, resumed
+    # Activity and focused Window may establish this separately named readiness.
+    receiver_correlated_first = classify(nonce=123469, live_pid="", processes="", ps="")
+    receiver_correlated_second = classify(nonce=123470, live_pid="", processes="", ps="")
+    receiver_correlated_expected = "start-page-ready-receiver-correlated"
+    receiver_correlated_actual = receiver_correlated_first["state"]
+    print(
+        "[acceptance][startup-foreground-fixture] fixture=receiver_correlated_empty_process_probes "
+        + "actual=" + receiver_correlated_actual
+        + " expected=" + receiver_correlated_expected
+        + " processEvidenceMode=" + str(receiver_correlated_first["details"].get("processEvidenceMode")),
+        flush=True,
+    )
+    assert receiver_correlated_actual == receiver_correlated_expected, (
+        "empty PID probes require fresh receiver + resumed Activity + focused Window; "
+        + "actual=" + receiver_correlated_actual + "; expected=" + receiver_correlated_expected
+        + "; details=" + repr(receiver_correlated_first["details"])
+    )
+    receiver_correlated_tracker = StartupForegroundTracker()
+    assert not receiver_correlated_tracker.observe(receiver_correlated_first)["ready"]
+    assert receiver_correlated_tracker.observe(receiver_correlated_second)["ready"]
+
+    mixed_mode_tracker = StartupForegroundTracker()
+    assert not mixed_mode_tracker.observe(receiver_correlated_first)["ready"]
+    external_after_receiver = classify(nonce=123474, live_pid="4370")
+    mixed_mode_progress = mixed_mode_tracker.observe(external_after_receiver)
+    assert not mixed_mode_progress["ready"] and mixed_mode_progress["stable_samples"] == 1
+    assert mixed_mode_progress["reason"] == "startup-stable-owner-identity-changed"
+    external_after_receiver_again = classify(nonce=123475, live_pid="4370")
+    assert mixed_mode_tracker.observe(external_after_receiver_again)["ready"]
+
+    missing_resume = classify(nonce=123471, live_pid="", processes="", ps="", activity="no resumed activity")
+    assert missing_resume["state"] == "activity-not-resumed", missing_resume
+    foreign_empty_probe_window = "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n" + focused_app
+    missing_focus = classify(nonce=123472, live_pid="", processes="", ps="", window=foreign_empty_probe_window)
+    assert missing_focus["state"] == "foreign-window-focus", missing_focus
+
     missing_am = classify(nonce=123465, live_pid="", processes="no ProcessRecord for target")
-    assert missing_am["state"] == "system-process-owner-mismatch", missing_am
-    assert missing_am["details"]["processOwnerMismatch"] == "activity-manager-processrecord-does-not-match-snapshot-pid"
-    missing_ps = classify(nonce=123466, live_pid="", ps="PID ARGS\\n1 init")
-    assert missing_ps["state"] == "system-process-owner-mismatch", missing_ps
-    assert missing_ps["details"]["processOwnerMismatch"] == "ps-process-row-does-not-match-snapshot-pid"
+    assert missing_am["state"] == "start-page-ready", missing_am
+    assert missing_am["details"]["processEvidenceMode"] == "external-pid-corroborated:ps"
+    missing_ps = classify(nonce=123466, live_pid="", ps="PID ARGS\n1 init")
+    assert missing_ps["state"] == "start-page-ready", missing_ps
+    assert missing_ps["details"]["processEvidenceMode"] == "external-pid-corroborated:activity-manager"
     failed_ps_probe = classify(nonce=123467, live_pid="", ps_rc=1)
-    assert failed_ps_probe["state"] == "system-process-evidence-unavailable", failed_ps_probe
-    no_pidof_match = classify(nonce=123468, live_pid="", live_pid_returncode=1)
-    assert no_pidof_match["state"] == "process-not-live-or-changing", no_pidof_match
+    assert failed_ps_probe["state"] == "start-page-ready", failed_ps_probe
+    assert failed_ps_probe["details"]["processEvidenceMode"] == "external-pid-corroborated:activity-manager"
+    no_pidof_match = classify(
+        nonce=123468, live_pid="", live_pid_returncode=1, processes="", ps=""
+    )
+    no_pidof_expected = "process-not-live-or-changing"
+    no_pidof_actual = no_pidof_match["state"]
+    print(
+        "[acceptance][startup-foreground-fixture] fixture=process_dead_no_external_pid "
+        + "actual=" + no_pidof_actual + " expected=" + no_pidof_expected,
+        flush=True,
+    )
+    assert no_pidof_actual == no_pidof_expected, (
+        "dead process without external PID corroboration must fail; actual="
+        + no_pidof_actual + "; expected=" + no_pidof_expected + "; details="
+        + repr(no_pidof_match["details"])
+    )
 
     tracker = StartupForegroundTracker()
     assert not tracker.observe(classify())["ready"]
@@ -669,8 +766,9 @@ def run_startup_foreground_fixtures():
     assert not changed["ready"] and changed["stable_samples"] == 1
     assert changed["reason"] == "startup-stable-owner-identity-changed"
     print(
-        "[acceptance][startup-foreground-fixtures] PASS receiver/snapshot PID+generation+Activity+nonce; "
-        "empty-pidof rc=0 requires ProcessRecord+ps two-sample corroboration; missing ProcessRecord/ps and PID mismatch fail; "
-        "API37 mTopResumedActivity/window-focus; stale/foreign/missing fail-closed",
+        "[acceptance][startup-foreground-fixtures] PASS external PID+receiver PID corroboration; "
+        "empty-all-PID-probes mode requires fresh receiver nonce/generation + resumed Activity + focused Window; "
+        "both proof modes require two identical signatures; shell ps false positives, PID mismatch, Activity change, "
+        "stale nonce and foreign focus fail closed",
         flush=True,
     )

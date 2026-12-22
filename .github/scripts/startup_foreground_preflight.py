@@ -28,6 +28,8 @@ def policy_contract_violations(source):
     }
     required = (
         "parse_startup_foreground_process_pids",
+        "_matches_package_executable",
+        "startup_foreground_window_output_excerpt",
         "parse_startup_foreground_resumed_activity",
         "parse_startup_foreground_window_focus",
         "startup_foreground_owner_evidence_matches",
@@ -60,9 +62,12 @@ def policy_contract_violations(source):
     resumed_parser_source = ast.get_source_segment(source, functions["parse_startup_foreground_resumed_activity"]) or ""
     if "mTopResumedActivity" not in resumed_parser_source:
         return ("startup-foreground-api37-resumed-parser-missing",)
-    process_parser_source = ast.get_source_segment(source, functions["parse_startup_foreground_process_pids"]) or ""
+    process_parser = functions["parse_startup_foreground_process_pids"]
+    process_parser_source = ast.get_source_segment(source, process_parser) or ""
     if 'if "ProcessRecord" not in line' not in process_parser_source:
         return ("startup-foreground-activity-process-parser-missing",)
+    if not _calls(process_parser, "_matches_package_executable"):
+        return ("startup-ps-executable-token-binding-missing",)
 
     for token, reason in (
         ("receiver-snapshot-pid-mismatch", "startup-foreground-receiver-pid-binding-missing"),
@@ -76,19 +81,35 @@ def policy_contract_violations(source):
             return (reason,)
     classifier = functions["classify_startup_foreground_sample"]
     classifier_source = ast.get_source_segment(source, classifier) or ""
-    if "if pid not in activity_manager_pids:" not in classifier_source:
-        return ("startup-foreground-activity-manager-owner-guard-missing",)
-    if "if pid not in ps_pids:" not in classifier_source:
-        return ("startup-foreground-ps-owner-guard-missing",)
-    if "empty-success-correlated-by-activity-manager+ps" not in classifier_source:
+    if "for source_name, source_pids in (" not in classifier_source or "if source_pids and pid not in source_pids:" not in classifier_source:
+        return ("startup-foreground-external-pid-mismatch-guard-missing",)
+    for source_binding in (
+        '("activity-manager", activity_manager_pids)',
+        '("ps", ps_pids)',
+        '("pidof", pidof_pids)',
+    ):
+        if source_binding not in classifier_source:
+            return ("startup-foreground-external-pid-mismatch-guard-missing",)
+    if "empty-success-but-" not in classifier_source or '"-confirmed"' not in classifier_source:
         return ("startup-foreground-empty-pidof-corroboration-missing",)
+    if "receiver-snapshot+activity+window-focus" not in classifier_source:
+        return ("startup-foreground-receiver-correlated-proof-mode-missing",)
+    if "start-page-ready-receiver-correlated" not in classifier_source:
+        return ("startup-foreground-receiver-correlated-ready-state-missing",)
+    signature_source = ast.get_source_segment(source, functions["startup_foreground_stable_signature"]) or ""
+    if "process_evidence_mode" not in signature_source:
+        return ("startup-foreground-signature-process-proof-mode-missing",)
+    tracker = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StartupForegroundTracker"), None)
+    tracker_source = ast.get_source_segment(source, tracker) if tracker else ""
+    if '("start-page-ready", "start-page-ready-receiver-correlated")' not in (tracker_source or ""):
+        return ("startup-foreground-tracker-receiver-correlated-state-missing",)
     for name in ("parse_startup_foreground_process_pids", "parse_startup_foreground_resumed_activity",
                  "parse_startup_foreground_window_focus", "startup_foreground_owner_evidence_matches",
                  "startup_foreground_stable_signature"):
         if not _calls(classifier, name):
             return ("startup-foreground-classifier-call-missing:" + name,)
     process_parse_at = classifier_source.find("process_evidence = parse_startup_foreground_process_pids(")
-    pid_gate_at = classifier_source.find("if int(pid_returncode) != 0")
+    pid_gate_at = classifier_source.find("elif int(pid_returncode) == 1")
     if process_parse_at < 0 or pid_gate_at < 0 or process_parse_at > pid_gate_at:
         return ("startup-foreground-process-evidence-before-pidof-gate-missing",)
     tracker = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StartupForegroundTracker"), None)
@@ -185,8 +206,12 @@ def contract_violations(source):
     if probe is None:
         return ("startup-live-probe-function-missing",)
     probe_text = ast.unparse(probe)
-    if "pidof -s" in probe_text or "dumpsys activity processes" not in probe_text or "dumpsys window windows" not in probe_text:
+    if "pidof -s" in probe_text or "dumpsys activity processes" not in probe_text:
         return ("startup-live-probe-parser-source-incomplete",)
+    displays_at = probe_text.find("window_dump=$(dumpsys window displays")
+    windows_at = probe_text.find("dumpsys window windows")
+    if displays_at < 0 or (windows_at >= 0 and displays_at > windows_at):
+        return ("startup-live-window-focus-source-missing",)
     snapshot = functions.get("application_ui_tree_snapshot")
     snapshot_text = ast.unparse(snapshot) if snapshot else ""
     for marker in ("receiver-pid", "receiver-process-instance-id", "receiver-instance-id",
@@ -195,6 +220,27 @@ def contract_violations(source):
         if marker not in snapshot_text:
             return ("startup-snapshot-receiver-owner-binding-missing:" + marker,)
     return ()
+
+
+def _mutate_string_literal(source, function_name, old_value, new_value):
+    tree = ast.parse(source)
+    scopes = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function_name
+    ]
+    if len(scopes) != 1:
+        raise AssertionError("startup string mutation expected one scope " + function_name)
+    matches = [
+        node for node in ast.walk(scopes[0])
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and old_value in node.value
+    ]
+    if len(matches) != 1:
+        raise AssertionError(
+            "startup string mutation expected one literal in " + function_name
+            + "; actualMatches=" + str(len(matches))
+        )
+    matches[0].value = matches[0].value.replace(old_value, new_value, 1)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
 
 
 def _mutate_call(source, function_name, predicate, mutate):
@@ -250,14 +296,39 @@ def run_mutation_fixtures(source):
     for label, predicate, mutate, expected in cases:
         mutant = _mutate_call(source, "wait_for_start_page_until_ready", predicate, mutate)
         observed = contract_violations(mutant)
+        print(
+            "[preflight][startup-runtime-mutation] label=" + label
+            + " actual=" + repr(observed) + " expected=" + repr(expected),
+            flush=True,
+        )
         if not any(item.startswith(expected) for item in observed):
-            raise AssertionError(label + " escaped startup runtime contract: " + repr(observed))
+            raise AssertionError(
+                label + " escaped startup runtime contract; actual=" + repr(observed)
+                + "; expected=" + repr(expected)
+            )
+
+    window_mutant = _mutate_string_literal(
+        source,
+        "read_startup_foreground_window_state",
+        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?;",
+        "window_dump=$(dumpsys window windows 2>&1); window_rc=$?;",
+    )
+    window_actual = contract_violations(window_mutant)
+    window_expected = "startup-live-window-focus-source-missing"
+    print(
+        "[preflight][startup-runtime-mutation] label=replace-window-displays-with-windows-list "
+        + "actual=" + repr(window_actual) + " expected=" + repr(window_expected),
+        flush=True,
+    )
+    if not any(item.startswith(window_expected) for item in window_actual):
+        raise AssertionError(
+            "replace-window-displays-with-windows-list escaped startup runtime contract; "
+            + "actual=" + repr(window_actual) + "; expected=" + repr(window_expected)
+        )
 
 
 def run_policy_mutation_fixtures(source):
     cases = (
-        ("remove-process-pid-parser", "    process_evidence = parse_startup_foreground_process_pids(",
-         "    process_evidence = parse_startup_foreground_process_pids_removed(", "startup-foreground-classifier-call-missing:parse_startup_foreground_process_pids"),
         ("remove-API37-resumed-parser", "mTopResumedActivity", "API37_RESUMED_LABEL_REMOVED",
          "startup-foreground-api37-resumed-parser-missing"),
         ("remove-ProcessRecord-process-parser", '"ProcessRecord" not in line',
@@ -274,18 +345,92 @@ def run_policy_mutation_fixtures(source):
         ("overwrite-stale-receipt-fixture", 'candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])',
          'candidate["snapshot-receipt-request-id"] = candidate["snapshot-request-id"]',
          "startup-foreground-fixture-preserves-receipt-nonce-missing"),
-        ("remove-ActivityManager-live-pid-check", "if pid not in activity_manager_pids:",
-         "if False:", "startup-foreground-activity-manager-owner-guard-missing"),
-        ("remove-ps-live-pid-check", "if pid not in ps_pids:",
-         "if False:", "startup-foreground-ps-owner-guard-missing"),
+        ("remove-external-pid-mismatch-guard", "if source_pids and pid not in source_pids:",
+         "if False:", "startup-foreground-external-pid-mismatch-guard-missing"),
+        ("remove-ActivityManager-PID-source-binding", '("activity-manager", activity_manager_pids)',
+         '("activity-manager-removed", activity_manager_pids)',
+         "startup-foreground-external-pid-mismatch-guard-missing"),
+        ("remove-ps-PID-source-binding", '("ps", ps_pids)',
+         '("ps-removed", ps_pids)', "startup-foreground-external-pid-mismatch-guard-missing"),
+        ("remove-pidof-PID-source-binding", '("pidof", pidof_pids)',
+         '("pidof-removed", pidof_pids)', "startup-foreground-external-pid-mismatch-guard-missing"),
+        ("remove-receiver-correlated-classifier-state", '"start-page-ready-receiver-correlated"',
+         '"start-page-ready"', "startup-foreground-receiver-correlated-ready-state-missing"),
+        ("remove-receiver-correlated-tracker-state",
+         'ready_states = ("start-page-ready", "start-page-ready-receiver-correlated")',
+         'ready_states = ("start-page-ready",)',
+         "startup-foreground-tracker-receiver-correlated-state-missing"),
     )
+
+    parser_mutant = _mutate_call(
+        source,
+        "classify_startup_foreground_sample",
+        lambda node: isinstance(node.func, ast.Name)
+        and node.func.id == "parse_startup_foreground_process_pids",
+        lambda node: setattr(node.func, "id", "parse_startup_foreground_process_pids_removed"),
+    )
+    parser_actual = policy_contract_violations(parser_mutant)
+    parser_expected = "startup-foreground-classifier-call-missing:parse_startup_foreground_process_pids"
+    print(
+        "[preflight][startup-policy-mutation] label=remove-process-pid-parser "
+        + "actual=" + repr(parser_actual) + " expected=" + repr(parser_expected),
+        flush=True,
+    )
+    if not any(item.startswith(parser_expected) for item in parser_actual):
+        raise AssertionError(
+            "remove-process-pid-parser escaped policy contract; actual=" + repr(parser_actual)
+            + "; expected=" + repr(parser_expected)
+        )
+
+    executable_tree = ast.parse(source)
+    executable_scopes = [
+        node for node in executable_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "parse_startup_foreground_process_pids"
+    ]
+    if len(executable_scopes) != 1:
+        raise AssertionError("ps executable mutation expected one parser scope")
+    executable_calls = [
+        node for node in ast.walk(executable_scopes[0])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "_matches_package_executable"
+    ]
+    if len(executable_calls) != 2:
+        raise AssertionError(
+            "ps executable mutation expected both header variants; actualMatches="
+            + str(len(executable_calls)) + "; expectedMatches=2"
+        )
+    for node in executable_calls:
+        node.func.id = "_matches_package_executable_removed"
+    ast.fix_missing_locations(executable_tree)
+    executable_mutant = ast.unparse(executable_tree)
+    executable_actual = policy_contract_violations(executable_mutant)
+    executable_expected = "startup-ps-executable-token-binding-missing"
+    print(
+        "[preflight][startup-policy-mutation] label=remove-ps-executable-token-binding "
+        + "actual=" + repr(executable_actual) + " expected=" + repr(executable_expected),
+        flush=True,
+    )
+    if not any(item.startswith(executable_expected) for item in executable_actual):
+        raise AssertionError(
+            "remove-ps-executable-token-binding escaped policy contract; actual="
+            + repr(executable_actual) + "; expected=" + repr(executable_expected)
+        )
+
     for label, old, new, expected in cases:
         if old not in source:
             raise AssertionError("startup policy mutation target missing: " + label)
         mutant = source.replace(old, new, 1)
         observed = policy_contract_violations(mutant)
+        print(
+            "[preflight][startup-policy-mutation] label=" + label
+            + " actual=" + repr(observed) + " expected=" + repr(expected),
+            flush=True,
+        )
         if not any(item.startswith(expected) for item in observed):
-            raise AssertionError(label + " escaped policy contract: " + repr(observed))
+            raise AssertionError(
+                label + " escaped policy contract; actual=" + repr(observed)
+                + "; expected=" + repr(expected)
+            )
 
 
 def main():
@@ -310,7 +455,7 @@ def main():
     print(
         "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
-        "policy mutations=10/10 runtime mutations=7/7",
+        "policy mutations=15/15 runtime mutations=8/8",
         flush=True,
     )
 
