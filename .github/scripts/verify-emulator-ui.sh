@@ -308,8 +308,17 @@ from startup_foreground_policy import (
     STARTUP_FOREGROUND_STABLE_SAMPLES,
     StartupForegroundTracker,
     classify_startup_foreground_sample,
+    startup_foreground_stable_signature,
+    startup_foreground_owner_identity_matches,
+    startup_foreground_two_sample_guard,
     startup_foreground_deadline_outcome,
     run_startup_foreground_fixtures,
+)
+from startup_foreground_preflight import (
+    contract_violations as startup_foreground_runtime_contract_violations,
+    policy_contract_violations as startup_foreground_policy_contract_violations,
+    run_mutation_fixtures as run_startup_foreground_runtime_mutations,
+    run_policy_mutation_fixtures,
 )
 from menu_state_contract_preflight import (
     contract as menu_transition_contract_violations,
@@ -415,7 +424,6 @@ from menu_state_observation_policy import (
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-run_startup_foreground_fixtures()
 
 def _validate_menu_window_layout_acceptance_bindings() -> None:
     """Keep the emulator harness bound to the live Dialog correction reasons and limits."""
@@ -16882,89 +16890,9 @@ def wait_for_start_page_until_ready(deadline):
 
 
 
-def _startup_wait_contract(source):
-    tree = ast.parse(source, filename="verify-emulator-ui.sh::startup-runtime")
-    functions = {
-        node.name: node for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    wait = functions.get("wait_for_start_page_until_ready")
-    if wait is None:
-        return ("startup-readiness-wait-function-missing",)
-    calls = [node for node in ast.walk(wait) if isinstance(node, ast.Call)]
-    app_view_calls = [
-        node for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "application_ui_tree_snapshot"
-    ]
-    if len(app_view_calls) != 1:
-        return ("startup-requires-app-owned-snapshot",)
-    dom = [
-        keyword for keyword in app_view_calls[0].keywords
-        if keyword.arg == "require_web_dom"
-        and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
-    ]
-    if len(dom) != 1:
-        return ("startup-requires-complete-web-dom",)
-    if len([
-        node for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "read_startup_foreground_window_state"
-    ]) != 1:
-        return ("startup-live-activity-focus-probe-missing",)
-    if len([
-        node for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "classify_startup_foreground_sample"
-    ]) != 1:
-        return ("startup-owner-focus-classifier-missing",)
-    if len([
-        node for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "StartupForegroundTracker"
-    ]) != 1:
-        return ("startup-stable-owner-tracker-missing",)
-    if len([
-        node for node in calls
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "observe"
-        and isinstance(node.func.value, ast.Name) and node.func.value.id == "tracker"
-    ]) != 1:
-        return ("startup-stable-owner-signature-missing",)
-    if len([
-        node for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "startup_foreground_deadline_outcome"
-    ]) != 1:
-        return ("startup-deadline-fail-closed-outcome-missing",)
-    if len([
-        node for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "startup_page_marker_details"
-    ]) != 1:
-        return ("startup-home-page-marker-contract-missing",)
-    loops = [
-        node for node in ast.walk(wait)
-        if isinstance(node, ast.While)
-        and isinstance(node.test, ast.Compare)
-        and isinstance(node.test.left, ast.Call)
-        and isinstance(node.test.left.func, ast.Attribute)
-        and node.test.left.func.attr == "monotonic"
-        and isinstance(node.test.left.func.value, ast.Name)
-        and node.test.left.func.value.id == "time"
-        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Lt)
-        and len(node.test.comparators) == 1
-        and isinstance(node.test.comparators[0], ast.Name)
-        and node.test.comparators[0].id == "deadline"
-    ]
-    if len(loops) != 1:
-        return ("startup-original-absolute-deadline-not-preserved",)
-    if any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "sleep" and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "time"
-        for node in calls
-    ):
-        return ("startup-fixed-sleep-is-not-state-wait",)
-    return ()
-
-
 def _test_startup_foreground_acceptance_contract():
-    run_startup_foreground_fixtures()
     harness_source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+    policy_source = Path(".github/scripts/startup_foreground_policy.py").read_text(encoding="utf-8")
     match = re.search(
         r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$",
         harness_source,
@@ -16972,55 +16900,23 @@ def _test_startup_foreground_acceptance_contract():
     if not match:
         raise AssertionError("Startup foreground contract could not locate the live acceptance runtime")
     embedded = match.group(1)
-    violations = _startup_wait_contract(embedded)
-    if violations:
-        raise AssertionError("Startup foreground runtime contract is incomplete: " + repr(violations))
-    mutation_cases = (
-        ("replace-app-owned-source-with-uia", "application_ui_tree_snapshot", "uiautomator_snapshot",
-         "startup-requires-app-owned-snapshot"),
-        ("bypass-owner-focus-classifier", "classify_startup_foreground_sample", "classify_startup_foreground_sample_removed",
-         "startup-owner-focus-classifier-missing"),
-        ("remove-stable-owner-sample-tracker", "observe", "observe_without_stability",
-         "startup-stable-owner-signature-missing"),
-        ("bypass-deadline-fail-closed", "startup_foreground_deadline_outcome", "startup_foreground_deadline_outcome_removed",
-         "startup-deadline-fail-closed-outcome-missing"),
-    )
-    for label, old_name, new_name, expected in mutation_cases:
-        tree = ast.parse(embedded)
-        functions = [
-            node for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "wait_for_start_page_until_ready"
-        ]
-        if len(functions) != 1:
-            raise AssertionError(label + " mutation could not find the unique startup wait")
-        matches = []
-        for node in ast.walk(functions[0]):
-            if not isinstance(node, ast.Call):
-                continue
-            if old_name == "observe":
-                if isinstance(node.func, ast.Attribute) and node.func.attr == old_name:
-                    matches.append(node)
-            elif isinstance(node.func, ast.Name) and node.func.id == old_name:
-                matches.append(node)
-        if len(matches) != 1:
-            raise AssertionError(label + " expected one live call, found " + str(len(matches)))
-        if old_name == "observe":
-            matches[0].func.attr = new_name
-        else:
-            matches[0].func.id = new_name
-        observed = _startup_wait_contract(ast.unparse(tree))
-        if not any(item.startswith(expected) for item in observed):
-            raise AssertionError(
-                label + " escaped startup contract; expected=" + expected
-                + "; observed=" + repr(observed)
-            )
+    runtime_issues = startup_foreground_runtime_contract_violations(embedded)
+    policy_issues = startup_foreground_policy_contract_violations(policy_source)
+    if runtime_issues or policy_issues:
+        raise AssertionError(
+            "Startup foreground stable-owner contract is incomplete: "
+            + repr({"runtime": runtime_issues, "policy": policy_issues})
+        )
+    run_startup_foreground_fixtures()
+    run_policy_mutation_fixtures(policy_source)
+    run_startup_foreground_runtime_mutations(embedded)
     print(
-        "[acceptance][startup-foreground-contract] PASS app-owned home source; "
-        "live PID/resumed Activity/window focus; two-sample stability; "
-        "absolute-deadline diagnostics; mutations=4/4",
+        "[acceptance][startup-foreground-contract] PASS shared stable-signature; "
+        "owner-identity guard; exact two-sample guard; app-owned PID/Activity/focus; "
+        "absolute deadline; policy mutations=3/3 runtime mutations=4/4",
         flush=True,
     )
+
 
 
 def destination_is_active(label, root=None):

@@ -30,6 +30,83 @@ def _matches_app_component(value, package_name, activity_name):
     return package_name in text and activity_name in text
 
 
+def startup_foreground_stable_signature(
+    process_id,
+    process_instance_id,
+    activity_instance_id,
+    resumed_activity,
+    current_focus,
+    focused_app,
+    page_markers,
+    page_signature=(),
+):
+    """Build one immutable owner+page signature; incomplete identity never receives a signature."""
+    pid = _positive_int(process_id)
+    activity_instance = _positive_int(activity_instance_id)
+    process_instance = str(process_instance_id or "").strip()
+    resumed = _normalise_owner_line(resumed_activity)
+    current = _normalise_owner_line(current_focus)
+    focused = _normalise_owner_line(focused_app)
+    if (
+        pid is None or activity_instance is None or not process_instance
+        or not resumed or not current or not focused
+        or not isinstance(page_markers, dict)
+        or any(key not in page_markers or type(page_markers[key]) is not bool
+               for key in _REQUIRED_HOME_MARKERS)
+        or not isinstance(page_signature, (list, tuple))
+    ):
+        return None
+    owner_identity = (
+        pid,
+        process_instance,
+        activity_instance,
+        resumed,
+        current,
+        focused,
+    )
+    page_identity = (
+        tuple((key, page_markers[key]) for key in _REQUIRED_HOME_MARKERS),
+        tuple(page_signature),
+    )
+    return ("NQV_STARTUP_FOREGROUND_V1", owner_identity, page_identity)
+
+
+def startup_foreground_owner_identity_matches(previous_signature, current_signature):
+    """Confirm PID, process generation, Activity instance and foreground/focus owners match."""
+    if (
+        not isinstance(previous_signature, tuple)
+        or not isinstance(current_signature, tuple)
+        or len(previous_signature) != 3
+        or len(current_signature) != 3
+        or previous_signature[0] != "NQV_STARTUP_FOREGROUND_V1"
+        or current_signature[0] != "NQV_STARTUP_FOREGROUND_V1"
+    ):
+        return False
+    return previous_signature[1] == current_signature[1]
+
+
+def startup_foreground_two_sample_guard(
+    previous_signature,
+    current_signature,
+    stable_samples,
+    required_samples=STARTUP_FOREGROUND_STABLE_SAMPLES,
+):
+    """Accept only two consecutive identical signatures with the full required sample count."""
+    if (
+        type(stable_samples) is not int
+        or type(required_samples) is not int
+        or required_samples < 2
+        or stable_samples < required_samples
+        or previous_signature is None
+        or current_signature is None
+    ):
+        return False
+    return (
+        startup_foreground_owner_identity_matches(previous_signature, current_signature)
+        and previous_signature == current_signature
+    )
+
+
 def classify_startup_foreground_sample(
     root_attributes,
     pid_output,
@@ -124,16 +201,23 @@ def classify_startup_foreground_sample(
 
     missing_markers = [key for key in _REQUIRED_HOME_MARKERS if markers.get(key) is not True]
     details["missingHomeMarkers"] = missing_markers
-    signature = (
-        pid,
-        process_instance,
-        activity_instance,
-        _normalise_owner_line(resumed_line),
-        _normalise_owner_line(current_focus),
-        _normalise_owner_line(focused_app),
-        tuple(sorted((str(key), bool(value)) for key, value in markers.items())),
-        tuple(page_signature) if isinstance(page_signature, (list, tuple)) else str(page_signature),
+    signature = startup_foreground_stable_signature(
+        process_id=pid,
+        process_instance_id=process_instance,
+        activity_instance_id=activity_instance,
+        resumed_activity=resumed_line,
+        current_focus=current_focus,
+        focused_app=focused_app,
+        page_markers=markers,
+        page_signature=page_signature,
     )
+    if signature is None:
+        details["missingStableSignature"] = True
+        return {
+            "state": "startup-stable-signature-missing",
+            "signature": None,
+            "details": details,
+        }
     if missing_markers:
         return {
             "state": "home-page-markers-incomplete",
@@ -144,7 +228,7 @@ def classify_startup_foreground_sample(
 
 
 class StartupForegroundTracker:
-    """Require two identical consecutive owner/focus/page samples."""
+    """Require two identical consecutive app-owned owner/focus/page signatures."""
 
     def __init__(self, required_samples=STARTUP_FOREGROUND_STABLE_SAMPLES):
         if type(required_samples) is not int or required_samples < 2:
@@ -155,6 +239,7 @@ class StartupForegroundTracker:
         self.last_wrong_signature = None
         self.wrong_state_stable_samples = 0
         self.last_state = "not-observed"
+        self.last_reason = "not-observed"
 
     def observe(self, sample):
         if not isinstance(sample, dict):
@@ -162,15 +247,39 @@ class StartupForegroundTracker:
         state = str(sample.get("state") or "unknown")
         signature = sample.get("signature")
         self.last_state = state
+        identity_matches = startup_foreground_owner_identity_matches(
+            self.last_ready_signature, signature
+        )
+        previous_signature = self.last_ready_signature
         if state == "start-page-ready" and signature is not None:
-            if signature == self.last_ready_signature:
-                self.ready_stable_samples += 1
-            else:
-                self.last_ready_signature = signature
+            if previous_signature is None:
                 self.ready_stable_samples = 1
+                self.last_reason = "startup-stable-owner-two-sample-required"
+            elif not identity_matches:
+                self.ready_stable_samples = 1
+                self.last_reason = "startup-stable-owner-identity-changed"
+            elif previous_signature != signature:
+                self.ready_stable_samples = 1
+                self.last_reason = "startup-stable-page-or-focus-signature-changed"
+            else:
+                self.ready_stable_samples += 1
+                self.last_reason = "startup-stable-owner-signature-confirmed"
+            self.last_ready_signature = signature
+        elif state == "start-page-ready" and signature is None:
+            self.last_ready_signature = None
+            self.ready_stable_samples = 0
+            self.last_reason = "startup-stable-signature-missing"
         else:
             self.last_ready_signature = None
             self.ready_stable_samples = 0
+            self.last_reason = "startup-stable-owner-sample-not-ready:" + state
+
+        ready = startup_foreground_two_sample_guard(
+            previous_signature if state == "start-page-ready" and signature is not None else None,
+            signature,
+            self.ready_stable_samples,
+            self.required_samples,
+        )
 
         if state == "home-page-markers-incomplete" and signature is not None:
             if signature == self.last_wrong_signature:
@@ -186,9 +295,13 @@ class StartupForegroundTracker:
             "state": state,
             "stable_samples": self.ready_stable_samples,
             "required_samples": self.required_samples,
-            "ready": state == "start-page-ready" and self.ready_stable_samples >= self.required_samples,
+            "ready": ready,
+            "owner_identity_matches": identity_matches,
+            "two_sample_guard": ready,
+            "reason": self.last_reason,
             "persistent_wrong_state_samples": self.wrong_state_stable_samples,
         }
+
 
 
 def startup_foreground_deadline_outcome(last_state, tracker):
@@ -208,7 +321,7 @@ def startup_foreground_deadline_outcome(last_state, tracker):
 
 
 def run_startup_foreground_fixtures():
-    """Exercise foreign windows, delayed resume, focus changes and fail-closed page states."""
+    """Exercise owner signatures, identity changes, one/missing samples and fail-closed page states."""
     package = EXPECTED_PACKAGE
     activity_line = "topResumedActivity=ActivityRecord{ac u0 " + package + "/.MainActivity t9}"
     current_focus = "mCurrentFocus=Window{aa u0 " + package + "/" + package + ".MainActivity}"
@@ -224,20 +337,28 @@ def run_startup_foreground_fixtures():
         "activity-foreground": "true",
     }
     markers = {
-        "home_logo": True, "app_title": True, "search_control": True,
-        "no_tabs": True, "menu_closed": True,
+        "home_logo": True,
+        "app_title": True,
+        "search_control": True,
+        "no_tabs": True,
+        "menu_closed": True,
     }
 
-    def classify(attrs=None, source=None, activity_dump=None, window_dump=None, page=None, pid="25020"):
+    def classify(attrs=None, source=None, activity_dump=None, window_dump=None, page=None, page_signature=None, pid="25020"):
         candidate = dict(attributes if attrs is None else attrs)
         if source is not None:
             candidate["source"] = source
         return classify_startup_foreground_sample(
-            candidate, pid, 0,
-            activity_line if activity_dump is None else activity_dump, 0,
-            current_focus + "\n" + focused_app if window_dump is None else window_dump, 0,
+            candidate,
+            pid,
+            0,
+            activity_line if activity_dump is None else activity_dump,
+            0,
+            current_focus + "\n" + focused_app if window_dump is None else window_dump,
+            0,
             markers if page is None else page,
-            page_signature=("logo-view-1", "search-view-2", "window-root-7"),
+            page_signature=("logo-view-1", "search-view-2", "window-root-7")
+                if page_signature is None else page_signature,
         )
 
     tracker = StartupForegroundTracker()
@@ -252,9 +373,74 @@ def run_startup_foreground_fixtures():
     delayed = classify(attrs=delayed_attributes)
     assert delayed["state"] == "activity-not-resumed"
     tracker.observe(delayed)
+
     first_ready = classify()
-    assert tracker.observe(first_ready)["stable_samples"] == 1
-    assert tracker.observe(first_ready)["ready"] is True
+    assert first_ready["state"] == "start-page-ready"
+    assert first_ready["signature"] == startup_foreground_stable_signature(
+        25020,
+        "fixture-process-generation",
+        181474258,
+        activity_line,
+        current_focus,
+        focused_app,
+        markers,
+        ("logo-view-1", "search-view-2", "window-root-7"),
+    )
+
+    # A single good sample is not enough; exactly two equal owner/page signatures are required.
+    tracker = StartupForegroundTracker()
+    first = tracker.observe(first_ready)
+    assert first["stable_samples"] == 1
+    assert not first["ready"]
+    assert first["reason"] == "startup-stable-owner-two-sample-required"
+    assert not startup_foreground_two_sample_guard(
+        first_ready["signature"], first_ready["signature"], 1, 2
+    )
+    second = tracker.observe(first_ready)
+    assert second["ready"] and second["stable_samples"] == 2
+    assert second["two_sample_guard"]
+    assert startup_foreground_two_sample_guard(
+        first_ready["signature"], first_ready["signature"], 2, 2
+    )
+
+    # A changed Activity identity between samples must reset the two-sample proof.
+    tracker = StartupForegroundTracker()
+    assert not tracker.observe(first_ready)["ready"]
+    changed_attributes = dict(attributes)
+    changed_attributes["activity-instance-id"] = "181474259"
+    changed_owner = classify(attrs=changed_attributes)
+    assert changed_owner["state"] == "start-page-ready"
+    assert not startup_foreground_owner_identity_matches(
+        first_ready["signature"], changed_owner["signature"]
+    )
+    changed_result = tracker.observe(changed_owner)
+    assert not changed_result["ready"]
+    assert changed_result["stable_samples"] == 1
+    assert changed_result["reason"] == "startup-stable-owner-identity-changed"
+    assert not startup_foreground_two_sample_guard(
+        first_ready["signature"], changed_owner["signature"], 2, 2
+    )
+
+    # Missing owner generation cannot create a signature and must fail closed.
+    missing_signature = startup_foreground_stable_signature(
+        25020, "", 181474258, activity_line, current_focus, focused_app,
+        markers, ("logo-view-1",),
+    )
+    assert missing_signature is None
+    tracker = StartupForegroundTracker()
+    missing_result = tracker.observe({"state": "start-page-ready", "signature": None})
+    assert not missing_result["ready"]
+    assert missing_result["reason"] == "startup-stable-signature-missing"
+    assert not startup_foreground_two_sample_guard(None, first_ready["signature"], 2, 2)
+
+    # A rendered page change under the same Activity is not a repeated page signature.
+    tracker = StartupForegroundTracker()
+    assert not tracker.observe(first_ready)["ready"]
+    changed_page = classify(page_signature=("logo-view-1", "search-view-3", "window-root-7"))
+    assert startup_foreground_owner_identity_matches(first_ready["signature"], changed_page["signature"])
+    page_result = tracker.observe(changed_page)
+    assert not page_result["ready"]
+    assert page_result["reason"] == "startup-stable-page-or-focus-signature-changed"
 
     tracker = StartupForegroundTracker()
     foreign_focus = (
@@ -265,9 +451,9 @@ def run_startup_foreground_fixtures():
     assert focus_changed["state"] == "foreign-window-focus"
     tracker.observe(focus_changed)
     assert tracker.observe(first_ready)["stable_samples"] == 1
-    assert tracker.observe(focus_changed)["stable_samples"] == 0
+    assert not tracker.observe(focus_changed)["ready"]
     assert tracker.observe(first_ready)["stable_samples"] == 1
-    assert tracker.observe(first_ready)["ready"] is True
+    assert tracker.observe(first_ready)["ready"]
 
     tracker = StartupForegroundTracker()
     incomplete_markers = dict(markers)
@@ -278,19 +464,11 @@ def run_startup_foreground_fixtures():
     tracker.observe(wrong)
     assert startup_foreground_deadline_outcome(wrong["state"], tracker)[0] == "FAIL_ASSERT"
 
-    tracker = StartupForegroundTracker()
-    changing_attributes = dict(attributes)
-    changing_attributes["activity-instance-id"] = "181474259"
-    changed_owner = classify(attrs=changing_attributes)
-    assert tracker.observe(first_ready)["stable_samples"] == 1
-    assert tracker.observe(changed_owner)["stable_samples"] == 1
-    assert tracker.observe(first_ready)["ready"] is False
-
     assert classify(pid="25021")["state"] == "process-not-live-or-changing"
     assert startup_foreground_deadline_outcome("unverified-ui-source", StartupForegroundTracker())[0] == "TIMEOUT_UI_OBSERVATION"
     print(
-        "[startup-foreground-policy] PASS repeated-unverified-window; delayed-Activity-resume; "
-        "focus-transition-resets-stability; two-identical-home-proofs; identity-change-resets; "
-        "persistent-wrong-page-fail-closed",
+        "[startup-foreground-policy] PASS stable-signature; same-owner-two-samples; "
+        "changed-owner-rejected; missing-signature-rejected; one-sample-rejected; "
+        "page-change-resets; focus-transition-resets; persistent-wrong-page-fail-closed",
         flush=True,
     )

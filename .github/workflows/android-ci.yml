@@ -68,7 +68,7 @@ jobs:
       - name: Test menu state classifier and AST mutations before build
         run: python3 .github/scripts/menu_state_contract_preflight.py
 
-      - name: Test startup foreground owner/focus and home readiness before build
+      - name: Validate startup foreground contract before build/launch
         run: python3 .github/scripts/startup_foreground_preflight.py
 
       - name: Execute embedded readiness-marker AtomicFile preflight
@@ -1279,6 +1279,13 @@ jobs:
               "read_startup_foreground_window_state(",
               "classify_startup_foreground_sample(",
               "startup_foreground_deadline_outcome(",
+              "startup_foreground_stable_signature,",
+              "startup_foreground_owner_identity_matches,",
+              "startup_foreground_two_sample_guard,",
+              "startup_foreground_runtime_contract_violations(embedded)",
+              "startup_foreground_policy_contract_violations(policy_source)",
+              "run_policy_mutation_fixtures(policy_source)",
+              "run_startup_foreground_runtime_mutations(embedded)",
               "[acceptance][startup-foreground-contract] PASS",
               "menu_scroll_vertical_gesture(",
               "menu_scroll_reset_progress_for_direction(",
@@ -1529,6 +1536,41 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
+          startup_foreground_policy = Path(".github/scripts/startup_foreground_policy.py").read_text(encoding="utf-8")
+          startup_foreground_preflight = Path(".github/scripts/startup_foreground_preflight.py").read_text(encoding="utf-8")
+          startup_policy_contract = (
+              "def startup_foreground_stable_signature(",
+              "startup_foreground_stable_signature(",
+              "def startup_foreground_owner_identity_matches(",
+              "startup_foreground_owner_identity_matches(",
+              "def startup_foreground_two_sample_guard(",
+              "startup_foreground_two_sample_guard(",
+              "stable_samples < required_samples",
+              "previous_signature == current_signature",
+              "startup_foreground_owner_identity_matches(previous_signature, current_signature)",
+              "startup-stable-owner-identity-changed",
+              "startup-stable-signature-missing",
+              "startup-stable-owner-two-sample-required",
+          )
+          startup_preflight_contract = (
+              "def policy_contract_violations(source):",
+              "startup-stable-owner-signature-call-missing",
+              "startup-stable-owner-identity-guard-missing",
+              "startup-stable-owner-two-sample-call-missing",
+              "startup-stable-owner-snapshot-reset-call-missing",
+              "remove-stable-owner-signature-call",
+              "remove-stable-owner-identity-guard",
+              "remove-two-sample-guard-call",
+              "run_policy_mutation_fixtures(policy_source)",
+              "run_mutation_fixtures(embedded)",
+          )
+          missing_startup_policy = [item for item in startup_policy_contract if item not in startup_foreground_policy]
+          missing_startup_preflight = [item for item in startup_preflight_contract if item not in startup_foreground_preflight]
+          if missing_startup_policy or missing_startup_preflight:
+              raise SystemExit(
+                  "Startup foreground stable-owner policy/preflight mismatch: "
+                  + repr({"policy": missing_startup_policy, "preflight": missing_startup_preflight})
+              )
           policy = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
           policy_contract = (
               "def menu_transition_observation_plan(",
