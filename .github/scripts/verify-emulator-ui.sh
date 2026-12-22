@@ -8802,21 +8802,113 @@ def _test_ui_observation_budget_1071():
                 for target in node.targets
             )
         ]
-        expected_deadline_expression = (
+        expected_primary_deadline_expression = (
             "progress_started + min(14.0, progress_timeout)" if visual
             else "progress_started + progress_timeout"
         )
-        expected_deadline = ast.parse(
-            expected_deadline_expression, mode="eval"
+        expected_primary_deadline = ast.parse(
+            expected_primary_deadline_expression, mode="eval"
         ).body
-        if (
-            len(progress_deadlines) != 1
-            or ast.dump(progress_deadlines[0], include_attributes=False)
-                != ast.dump(expected_deadline, include_attributes=False)
-        ):
+        primary_deadlines = [
+            value for value in progress_deadlines
+            if ast.dump(value, include_attributes=False)
+                == ast.dump(expected_primary_deadline, include_attributes=False)
+        ]
+        if len(primary_deadlines) != 1:
             raise AssertionError(
                 "app-view snapshot progress deadline must derive from the original bounded timeout"
             )
+
+        if visual:
+            if len(progress_deadlines) != 1:
+                raise AssertionError(
+                    "visual app-view must retain one operation-deadline-bound progress window"
+                )
+        else:
+            # The normal app-owned path has one primary observation and one narrowly
+            # budgeted render-stall retry. The retry's time budget is derived from the
+            # same absolute operation deadline; its second progress_deadline is not an
+            # independent extension of the caller's allowance.
+            expected_retry_deadline = ast.parse(
+                "retry_progress_started + retry_progress_timeout", mode="eval"
+            ).body
+            retry_deadlines = [
+                value for value in progress_deadlines
+                if ast.dump(value, include_attributes=False)
+                    == ast.dump(expected_retry_deadline, include_attributes=False)
+            ]
+            if len(progress_deadlines) != 2 or len(retry_deadlines) != 1:
+                raise AssertionError(
+                    "app-view snapshot retry deadline must derive from its bounded retry timeout"
+                )
+
+            retry_timeout_assignments = [
+                node.value for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "retry_progress_timeout"
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "app_view_snapshot_progress_timeout"
+            ]
+            if len(retry_timeout_assignments) != 1:
+                raise AssertionError(
+                    "app-view snapshot retry must use one shared bounded progress policy"
+                )
+            retry_budget_call = retry_timeout_assignments[0]
+            expected_retry_remaining = ast.parse(
+                "deadline - retry_progress_started", mode="eval"
+            ).body
+            if (
+                not retry_budget_call.args
+                or ast.dump(retry_budget_call.args[0], include_attributes=False)
+                    != ast.dump(expected_retry_remaining, include_attributes=False)
+            ):
+                raise AssertionError(
+                    "app-view snapshot retry progress must derive its timeout from the remaining original operation deadline"
+                )
+            retry_result_reserve = next(
+                (
+                    keyword.value for keyword in retry_budget_call.keywords
+                    if keyword.arg == "result_read_reserve_seconds"
+                ),
+                None,
+            )
+            expected_retry_reserve = ast.Name(
+                id="APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS",
+                ctx=ast.Load(),
+            )
+            if retry_result_reserve is None or ast.dump(
+                retry_result_reserve, include_attributes=False
+            ) != ast.dump(expected_retry_reserve, include_attributes=False):
+                raise AssertionError(
+                    "app-view snapshot retry must preserve its dedicated result-read reserve"
+                )
+
+            progress_wait_calls = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "_wait_for_published_snapshot_progress"
+            ]
+            if len(progress_wait_calls) != 2:
+                raise AssertionError(
+                    "app-view snapshot retry must use exactly one primary and one retry progress wait"
+                )
+            expected_wait_timeout = ast.parse(
+                "max(0.0, progress_deadline - time.monotonic())", mode="eval"
+            ).body
+            for call in progress_wait_calls:
+                timeout_values = [
+                    keyword.value for keyword in call.keywords if keyword.arg == "timeout"
+                ]
+                if len(timeout_values) != 1 or ast.dump(
+                    timeout_values[0], include_attributes=False
+                ) != ast.dump(expected_wait_timeout, include_attributes=False):
+                    raise AssertionError(
+                        "app-view snapshot primary and retry waits must share their bounded progress deadline"
+                    )
         reserve = next(
             (
                 keyword.value for keyword in budget_call.keywords
@@ -10262,6 +10354,45 @@ def _test_ui_observation_budget_1071():
         "Snapshot progress four-second reserve regression",
         "app-view snapshot progress must derive its timeout from the original live operation deadline",
     )
+    mutated_snapshot_retry_budget = mutate_exactly_once(
+        fallback_member,
+        "                deadline - retry_progress_started,",
+        "                deadline + retry_progress_started,",
+        "Snapshot retry escapes original deadline",
+    )
+    require_mutation_rejected_by(
+        mutated_snapshot_retry_budget,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "Snapshot retry escapes original deadline",
+        "app-view snapshot retry progress must derive its timeout from the remaining original operation deadline",
+    )
+
+    mutated_snapshot_retry_deadline = mutate_exactly_once(
+        fallback_member,
+        "            progress_deadline = retry_progress_started + retry_progress_timeout",
+        "            progress_deadline = retry_progress_started + APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS",
+        "Snapshot retry progress deadline bypasses bounded timeout",
+    )
+    require_mutation_rejected_by(
+        mutated_snapshot_retry_deadline,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "Snapshot retry progress deadline bypasses bounded timeout",
+        "app-view snapshot retry deadline must derive from its bounded retry timeout",
+    )
+
+    mutated_snapshot_retry_reserve = mutate_exactly_once(
+        fallback_member,
+        "result_read_reserve_seconds=APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,",
+        "result_read_reserve_seconds=0.0,",
+        "Snapshot retry result-read reserve removed",
+    )
+    require_mutation_rejected_by(
+        mutated_snapshot_retry_reserve,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "Snapshot retry result-read reserve removed",
+        "app-view snapshot retry must preserve its dedicated result-read reserve",
+    )
+
     mutated_app_snapshot_progress_reader = mutate_exactly_once(
         app_snapshot_progress_reader_member,
         "        result = bounded_adb_command(",
@@ -10391,6 +10522,9 @@ def _test_ui_observation_budget_1071():
         "Owner probe hard deadline",
         "Owner probe hidden ADB retries",
         "Snapshot progress four-second reserve regression",
+        "Snapshot retry escapes original deadline",
+        "Snapshot retry progress deadline bypasses bounded timeout",
+        "Snapshot retry result-read reserve removed",
         "Snapshot progress hidden ADB retries",
         "Visual snapshot result-read reserve",
         "Visual snapshot reader removed",
@@ -10411,9 +10545,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 50 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 53 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 50 unique live-source mutations: "
+            "Harness mutation matrix must reject all 53 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -10427,7 +10561,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=50; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=53; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
