@@ -1338,18 +1338,41 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
         and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
         and node.comparators[0].value == "baseline_dispatch_id"
     ]
+    baseline_assignment_filter_expressions = (
+        "isinstance(node, ast.Assign)",
+        "len(node.targets) == 1",
+        "isinstance(node.targets[0], ast.Name)",
+        "node.targets[0].id == 'baseline_dispatch_id'",
+        "isinstance(node.value, ast.Call)",
+        "isinstance(node.value.func, ast.Name)",
+        "node.value.func.id == 'latest_menu_action_dispatch_id'",
+        "len(node.value.args) == 2",
+        "isinstance(node.value.args[0], ast.Name)",
+        "node.value.args[0].id == 'label'",
+        "isinstance(node.value.args[1], ast.Name)",
+        "node.value.args[1].id == 'destination_deadline'",
+    )
+    baseline_assignment_filter_dumps = {
+        ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)
+        for expression in baseline_assignment_filter_expressions
+    }
     baseline_assignments = [
         node for node in nodes
         if isinstance(node, ast.Assign)
-        and any(named(target, "baseline_assignments") for target in node.targets)
+        and len(node.targets) == 1
+        and named(node.targets[0], "baseline_assignments")
         and isinstance(node.value, ast.ListComp)
-        and any(
-            isinstance(call, ast.Call) and named(call.func, "latest_menu_action_dispatch_id")
-            and len(call.args) == 2
-            and named(call.args[0], "label")
-            and named(call.args[1], "destination_deadline")
-            for call in ast.walk(node.value)
-        )
+        and len(node.value.generators) == 1
+        and named(node.value.generators[0].target, "node")
+        and exact_expression(node.value.generators[0].iter, "ast.walk(tree)")
+        and len(node.value.generators[0].ifs) == 1
+        and isinstance(node.value.generators[0].ifs[0], ast.BoolOp)
+        and isinstance(node.value.generators[0].ifs[0].op, ast.And)
+        and len(node.value.generators[0].ifs[0].values) == len(baseline_assignment_filter_dumps)
+        and {
+            ast.dump(condition, include_attributes=False)
+            for condition in node.value.generators[0].ifs[0].values
+        } == baseline_assignment_filter_dumps
     ]
     baseline_count_guard = [
         node for node in nodes
@@ -1454,22 +1477,56 @@ def run_menu_action_route_acceptance_mutations(source: str) -> None:
             raise AssertionError("Baseline order mutation expected one baseline-before-tap guard")
         matches[0].ops[0] = ast.Gt()
 
-    for label, mutation, expected in (
-        ("remove-three-argument-destination-guard", remove_three_argument_guard,
-         "menu-action-route-destination-must-require-three-arguments"),
-        ("remove-fresh-baseline-forward-guard", remove_baseline_forward_guard,
-         "menu-action-route-must-forward-the-fresh-dispatch-baseline"),
-        ("remove-baseline-before-tap-guard", remove_baseline_order_guard,
-         "menu-action-route-must-capture-baseline-before-tap"),
+    def replace_baseline_assignment_filter(helper, current, replacement):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value == current
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Baseline-reader mutation expected one exact filter expression: " + current)
+        matches[0].value = replacement
+
+    for label, current, replacement in (
+        (
+            "wrong-baseline-reader-function",
+            "node.value.func.id == 'latest_menu_action_dispatch_id'",
+            "node.value.func.id == 'wait_for_menu_action_dispatch'",
+        ),
+        (
+            "wrong-baseline-reader-arity",
+            "len(node.value.args) == 2",
+            "len(node.value.args) == 3",
+        ),
+        (
+            "wrong-baseline-reader-label",
+            "node.value.args[0].id == 'label'",
+            "node.value.args[0].id == 'action_label'",
+        ),
+        (
+            "wrong-baseline-reader-deadline",
+            "node.value.args[1].id == 'destination_deadline'",
+            "node.value.args[1].id == 'menu_close_deadline'",
+        ),
+        (
+            "wrong-baseline-assignment-target",
+            "node.targets[0].id == 'baseline_dispatch_id'",
+            "node.targets[0].id == 'stale_dispatch_id'",
+        ),
     ):
-        mutated = mutate_helper(mutation)
+        mutated = mutate_helper(
+            lambda helper, current=current, replacement=replacement:
+                replace_baseline_assignment_filter(helper, current, replacement)
+        )
         problems = menu_action_route_acceptance_helper_violations(mutated)
+        expected = "menu-action-route-must-validate-the-live-baseline-reader"
         if expected not in problems:
-            raise AssertionError(label + " escaped its exact route mutation; got=" + repr(problems))
+            raise AssertionError(label + " escaped its exact baseline-reader mutation; got=" + repr(problems))
 
     print(
-        "[preflight][menu-action-route-acceptance] PASS three-argument destination + fresh baseline "
-        "+ pre-tap ordering; mutations=3/3",
+        "[preflight][menu-action-route-acceptance] PASS destination arity=3; exact fresh baseline "
+        "reader/function/label/deadline/target; forwarded baseline; baseline-before-tap; mutations=8/8",
         flush=True,
     )
 
