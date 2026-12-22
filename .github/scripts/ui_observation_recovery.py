@@ -30,10 +30,12 @@ LAUNCHER_MAX_GESTURES = 2
 # A complete generic hierarchy attempt must include dump + pull + XML parse.
 # The 3.25s floor is backed by the measured 2.359s dump plus pull/parse overhead.
 UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS
-# The fallback has a 2s foreground-owner probe and at least 2.75s for
+# The fallback has a hard 2s foreground-owner probe and at least 2.75s for
 # pidof + receiver marker + resumed-Activity marker, plus a small command margin.
+# Fast dumpsys reads must keep polling through an Activity handoff without ending
+# the owner phase early; the absolute owner deadline remains the controlling bound.
 APP_VIEW_OWNER_PROBE_MAX_SECONDS = 2.0
-APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 2
+APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12
 APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS = 0.90
 APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS = 0.10
 APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75
@@ -220,14 +222,14 @@ def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
 def app_view_owner_probe_attempt_timeout(
     remaining_seconds: float, attempts_remaining: int
 ) -> float | None:
-    """Bound one owner read while reserving the retry backoff inside the same 2s phase."""
+    """Bound one one-shot owner read and its next poll inside the same 2s phase."""
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("app-view owner probe budgets must be finite")
     if type(attempts_remaining) is not int:
         raise TypeError("owner probe attempts remaining must be an integer")
     if attempts_remaining < 0 or attempts_remaining > APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS:
-        raise ValueError("owner probe attempts remaining is outside the two-attempt policy")
+        raise ValueError("owner probe attempts remaining is outside the 12-poll policy")
     if attempts_remaining == 0 or remaining <= 0.05:
         return None
     retry_reserve = (
@@ -3376,23 +3378,30 @@ def run_fixtures() -> int:
     assert ui_observation_grace_seconds(0.223, grace_available=False) is None
     assert ui_observation_grace_seconds(0.036, grace_available=False) is None
     assert app_view_owner_probe_timeout(2.74) is None
-    assert APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS == 2
+    assert APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS == 12
     assert abs(APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS - 0.90) < 0.001
     assert abs(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS - 0.10) < 0.001
-    assert abs(app_view_owner_probe_attempt_timeout(2.0, 2) - 0.90) < 0.001
-    assert abs(app_view_owner_probe_attempt_timeout(0.95, 2) - 0.85) < 0.001
+    assert abs(app_view_owner_probe_attempt_timeout(2.0, 12) - 0.90) < 0.001
+    assert abs(app_view_owner_probe_attempt_timeout(0.95, 12) - 0.85) < 0.001
     assert abs(app_view_owner_probe_attempt_timeout(0.90, 1) - 0.90) < 0.001
-    assert app_view_owner_probe_attempt_timeout(0.15, 2) is None
+    assert app_view_owner_probe_attempt_timeout(0.15, 12) is None
     assert app_view_owner_probe_attempt_timeout(1.0, 0) is None
+    try:
+        app_view_owner_probe_attempt_timeout(2.0, 13)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("owner poll count above 12 must be rejected")
 
-    # Simulate one timed-out owner read followed by a successful independent read.
-    # Both attempts and their backoff fit inside the original 2s owner phase.
+    # Model the #1298 Activity handoff: dumpsys is fast while PrivateActivity
+    # remains in mStartingProcessActivities, so 10 observations have no resumed
+    # owner and the 11th obtains the exact resumed owner. Polls remain one-shot.
     owner_probe_fallback_deadline = 104.75
     owner_probe_deadline_fixture = app_view_owner_probe_deadline(100.0, owner_probe_fallback_deadline)
     assert abs(owner_probe_deadline_fixture - 102.0) < 0.001
     owner_probe_now = 100.0
     owner_probe_timeouts = []
-    owner_probe_outcomes = ("timeout", "resumed-owner")
+    owner_probe_outcomes = ("no-resumed-Activity",) * 10 + ("resumed-owner",)
     owner_probe_observed = []
     for owner_attempt in range(APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS):
         owner_remaining = min(
@@ -3401,18 +3410,76 @@ def run_fixtures() -> int:
         )
         attempts_left = APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_attempt
         attempt_timeout = app_view_owner_probe_attempt_timeout(owner_remaining, attempts_left)
-        assert attempt_timeout is not None
+        if attempt_timeout is None:
+            break
         owner_probe_timeouts.append(attempt_timeout)
-        owner_probe_now += attempt_timeout
+        owner_probe_now += 0.06  # bounded fast dumpsys observation
         owner_probe_observed.append(owner_probe_outcomes[owner_attempt])
         if owner_probe_outcomes[owner_attempt] == "resumed-owner":
             break
         if owner_attempt + 1 < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS:
-            owner_probe_now += min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_probe_deadline_fixture - owner_probe_now)
-    assert owner_probe_observed == ["timeout", "resumed-owner"]
-    assert owner_probe_timeouts == [0.90, 0.90]
+            owner_probe_now += min(
+                APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS,
+                owner_probe_deadline_fixture - owner_probe_now,
+            )
+    assert owner_probe_observed == ["no-resumed-Activity"] * 10 + ["resumed-owner"]
+    assert len(owner_probe_timeouts) == 11 and all(0.05 < value <= 0.90 for value in owner_probe_timeouts)
     assert owner_probe_now <= owner_probe_deadline_fixture + 0.000001
     assert owner_probe_fallback_deadline - owner_probe_now >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+    # Persistent absence never becomes a guessed owner or a success; all 12
+    # bounded polls stop inside the same 2s deadline and retain the marker window.
+    no_owner_now = 200.0
+    no_owner_deadline = app_view_owner_probe_deadline(200.0, 204.75)
+    no_owner_observations = []
+    for owner_attempt in range(APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS):
+        remaining = min(
+            no_owner_deadline - no_owner_now,
+            204.75 - no_owner_now - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+        )
+        attempts_left = APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_attempt
+        attempt_timeout = app_view_owner_probe_attempt_timeout(remaining, attempts_left)
+        if attempt_timeout is None:
+            break
+        no_owner_observations.append("no-resumed-Activity")
+        no_owner_now += 0.06
+        if owner_attempt + 1 < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS:
+            no_owner_now += min(
+                APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS,
+                no_owner_deadline - no_owner_now,
+            )
+    assert len(no_owner_observations) == 12
+    assert set(no_owner_observations) == {"no-resumed-Activity"}
+    assert no_owner_now <= no_owner_deadline + 0.000001
+    assert 204.75 - no_owner_now >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+    # A slow/timed-out first read still recovers through a second independent read.
+    timeout_now = 300.0
+    timeout_deadline = app_view_owner_probe_deadline(300.0, 304.75)
+    timeout_results = ("timeout", "resumed-owner")
+    timeout_observed = []
+    timeout_budgets = []
+    for owner_attempt in range(APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS):
+        remaining = min(
+            timeout_deadline - timeout_now,
+            304.75 - timeout_now - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+        )
+        attempts_left = APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_attempt
+        attempt_timeout = app_view_owner_probe_attempt_timeout(remaining, attempts_left)
+        if attempt_timeout is None:
+            break
+        timeout_budgets.append(attempt_timeout)
+        timeout_observed.append(timeout_results[owner_attempt])
+        if timeout_results[owner_attempt] == "resumed-owner":
+            timeout_now += 0.06
+            break
+        timeout_now += attempt_timeout
+        if owner_attempt + 1 < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS:
+            timeout_now += min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, timeout_deadline - timeout_now)
+    assert timeout_observed == ["timeout", "resumed-owner"]
+    assert timeout_budgets == [0.90, 0.90]
+    assert timeout_now <= timeout_deadline + 0.000001
+    assert 304.75 - timeout_now >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
 
     # Exact Emulator #1086 budget: the first observation was seen at 7.318s;
     # the following observation arrived at 6.797s after the old one-shot grace
@@ -3886,19 +3953,38 @@ def run_fixtures() -> int:
         owner_probe_attempt_cap_reason,
     )
 
-    mutated_owner_probe_attempt_count = policy_mutation(
+    mutated_owner_probe_early_stop = policy_mutation(
+        "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
         "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 2",
-        "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 3",
-        "owner-probe-attempt-count",
+        "owner-probe-early-stop",
     )
-    owner_probe_attempt_count_reason = "foreground-owner probing must stay limited to two attempts"
+    owner_probe_early_stop_reason = (
+        "fast Activity handoff polling must allow up to 12 one-shot reads inside the existing 2s cap"
+    )
     expect_policy_rejection(
-        "owner-probe-attempt-count", mutated_owner_probe_attempt_count,
+        "owner-probe-early-stop", mutated_owner_probe_early_stop,
         lambda policy: require_policy(
-            policy["APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS"] == 2,
-            owner_probe_attempt_count_reason,
+            policy["APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS"] == 12,
+            owner_probe_early_stop_reason,
         ),
-        owner_probe_attempt_count_reason,
+        owner_probe_early_stop_reason,
+    )
+
+    mutated_owner_probe_attempt_overflow = policy_mutation(
+        "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
+        "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 13",
+        "owner-probe-attempt-overflow",
+    )
+    owner_probe_attempt_overflow_reason = (
+        "foreground-owner polling must reject an attempt cap above 12"
+    )
+    expect_policy_rejection(
+        "owner-probe-attempt-overflow", mutated_owner_probe_attempt_overflow,
+        lambda policy: require_policy(
+            policy["APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS"] == 12,
+            owner_probe_attempt_overflow_reason,
+        ),
+        owner_probe_attempt_overflow_reason,
     )
 
     mutated_owner_probe_retry_backoff = policy_mutation(
@@ -4266,12 +4352,13 @@ def run_fixtures() -> int:
         "app-view-required-dom", "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
         "launcher-ps-process-match", "launcher-pidof-conflict",
         "owner-probe-cumulative-cap", "owner-probe-marker-reserve",
-        "owner-probe-attempt-cap", "owner-probe-attempt-count", "owner-probe-retry-backoff",
+        "owner-probe-attempt-cap", "owner-probe-early-stop",
+        "owner-probe-attempt-overflow", "owner-probe-retry-backoff",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
         "menu-transition-ui-automator-route", "menu-transition-floor",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 27:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 28:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -4477,7 +4564,8 @@ def run_fixtures() -> int:
         raise AssertionError("unbounded owner-probe mutation did not exceed its two-second cap")
     print(
         "[ui-observation-policy] PASS cumulative owner probe <=2.00s; "
-        "marker reserve preserved; unbounded owner-probe mutation rejected",
+        "fast-Activity-transition-poll=11/12; persistent-no-owner-fail-closed; "
+        "marker reserve=2.75s preserved; early-stop and overflow mutations rejected",
         flush=True,
     )
 
@@ -4492,7 +4580,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=27/27 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=28/28 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )

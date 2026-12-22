@@ -396,7 +396,10 @@ from browser_chrome_visibility_policy import (
     run_fixtures as run_browser_chrome_visibility_fixtures,
 )
 from menu_state_observation_policy import (
+    MENU_CLOSED_STABLE_SAMPLES,
+    MenuStateObservationTracker,
     classify_menu_state_observation,
+    menu_transition_deadline_outcome,
     run_fixtures as run_menu_state_observation_fixtures,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -5627,6 +5630,59 @@ def _test_acceptance_channel_readiness_retry_fixtures():
 _test_acceptance_channel_readiness_retry_fixtures()
 
 
+APP_VIEW_SNAPSHOT_METADATA_READ_TIMEOUT_SECONDS = 1.2
+APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS = 2
+APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS = 0.08
+APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS = 0.05
+
+
+def _read_app_view_snapshot_metadata_with_retry(
+    read_once, deadline, operation, clock=None, sleeper=None,
+):
+    """Retry one timed-out owner-metadata read on the same nonce/path inside its original deadline."""
+    clock = clock or time.monotonic
+    sleeper = sleeper or time.sleep
+    deadline = float(deadline)
+    if not math.isfinite(deadline):
+        raise ValueError("app-view metadata deadline must be finite")
+    failures = []
+    for attempt in range(1, APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS + 1):
+        remaining = deadline - clock()
+        if remaining <= APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS * 2:
+            break
+        timeout = min(
+            APP_VIEW_SNAPSHOT_METADATA_READ_TIMEOUT_SECONDS,
+            remaining - APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS,
+        )
+        if timeout <= APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS:
+            break
+        try:
+            return read_once(timeout)
+        except BoundedAdbCommandTimeout as error:
+            failures.append("attempt=" + str(attempt) + "; timeout=" + f"{timeout:.3f}s; error=" + repr(error))
+            if attempt >= APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS:
+                break
+            retry_remaining = deadline - clock()
+            if retry_remaining <= (
+                APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS
+                + APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS * 2
+            ):
+                break
+            sleeper(min(
+                APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS,
+                retry_remaining - APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS * 2,
+            ))
+    remaining = max(0.0, deadline - clock())
+    raise BoundedAdbCommandTimeout(
+        "app-owned-ui-tree-metadata-read-timeout: "
+        + "operation=" + str(operation)
+        + "; attempts=" + str(len(failures))
+        + "; remaining=" + f"{remaining:.3f}s"
+        + "; originalDeadlinePreserved=true"
+        + "; failures=" + repr(failures)
+    )
+
+
 def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, require_web_dom=False):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     effective_timeout = min(float(timeout), check_acceptance_deadline("app-view-fallback-budget:" + str(reason)))
@@ -6022,17 +6078,19 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         )
 
     metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
-    metadata_remaining = deadline - time.monotonic()
-    if metadata_remaining <= 0.05:
-        raise UiObservationUnavailableError(
-            "uiautomator-app-snapshot-metadata-read-budget-exhausted: "
-            f"remaining={max(0.0, metadata_remaining):.3f}s"
+
+    def read_owner_metadata(timeout):
+        return bounded_adb_command(
+            ["shell", "run-as", package, "cat", metadata_path],
+            timeout=timeout,
+            check=False,
+            return_result=True,
         )
-    metadata_result = bounded_adb_command(
-        ["shell", "run-as", package, "cat", metadata_path],
-        timeout=min(0.25, metadata_remaining),
-        check=False,
-        return_result=True,
+
+    metadata_result = _read_app_view_snapshot_metadata_with_retry(
+        read_owner_metadata,
+        deadline=deadline,
+        operation="uiautomator-app-snapshot request=" + request_id + " path=" + metadata_path,
     )
     metadata_output = metadata_result.stdout if isinstance(metadata_result.stdout, str) else ""
     if metadata_result.returncode != 0:
@@ -8747,7 +8805,7 @@ def _test_ui_observation_budget_1071():
                 != ast.dump(expected_deadline, include_attributes=False)
         ):
             raise AssertionError("app-view owner probe must have one hard cumulative deadline")
-        attempt_contract_reason = "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline"
+        attempt_contract_reason = "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline"
         expected_loop = ast.parse(
             "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
             "and time.monotonic() < owner_probe_deadline",
@@ -8928,7 +8986,7 @@ def _test_ui_observation_budget_1071():
         ]:
             raise AssertionError("owner-probe attempt timeout must bind remaining budget and attempt count")
         required = (
-            "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 2",
+            "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
             "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS = 0.90",
             "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS = 0.10",
             "type(attempts_remaining) is not int",
@@ -8939,7 +8997,7 @@ def _test_ui_observation_budget_1071():
         missing = [token for token in required if token not in actual]
         if missing:
             raise AssertionError(
-                "owner-probe attempt policy must preserve its two 0.90s reads and 0.10s retry reserve: "
+                "owner-probe attempt policy must preserve up to twelve 0.90s reads, 0.10s poll backoff, and the same 2s cumulative cap: "
                 + repr(missing)
             )
 
@@ -9963,6 +10021,17 @@ def _test_ui_observation_budget_1071():
     )
     require_marker_minimum_contract(marker_policy)
     require_menu_transition_policy(menu_transition_policy)
+    # Negative fixture: the adjacent general planner must not satisfy the menu contract.
+    try:
+        require_menu_transition_policy(planner_policy)
+    except AssertionError as error:
+        if str(error) != "menu transition policy must have one live definition":
+            raise AssertionError(
+                "menu transition policy binding mutation rejected for the wrong reason: "
+                + str(error)
+            ) from error
+    else:
+        raise AssertionError("menu transition policy binding mutation was accepted")
     for menu_remaining in (10.0, 8.75, 5.50):
         if menu_transition_observation_plan(menu_remaining) != ("app-view", 0.0):
             raise AssertionError("Menu transition must select app-owned observation at/above 5.50s")
@@ -10635,7 +10704,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_owner_probe_attempt_count, require_app_view_owner_probe_contract,
         "Owner probe attempt count exceeded",
-        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
     )
 
     mutated_owner_probe_retry_attempt_cap = mutate_exactly_once(
@@ -10647,7 +10716,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_owner_probe_retry_attempt_cap, require_app_view_owner_probe_contract,
         "Owner probe retry backoff guard exceeds attempt cap",
-        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
     )
 
     mutated_owner_probe_attempt_budget = mutate_exactly_once(
@@ -10659,7 +10728,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_owner_probe_attempt_budget, require_app_view_owner_probe_contract,
         "Owner probe attempt budget bypassed",
-        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
     )
 
     mutated_owner_probe_retry_backoff = mutate_exactly_once(
@@ -10671,7 +10740,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_owner_probe_retry_backoff, require_app_view_owner_probe_contract,
         "Owner probe retry backoff unbounded",
-        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
     )
 
     mutated_snapshot_progress_deadline = mutate_exactly_once(
@@ -11152,6 +11221,448 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     )
     if skipped != ["fresh"] or source != "app-owned-fresh-nonce":
         raise AssertionError("Spent UIAutomator fallback budget was reused: " + repr(skipped))
+
+    # Owner metadata can be slow to read after its snapshot is published. Retry
+    # only this idempotent cat, with the exact same nonce/path and original deadline.
+    metadata_clock = {"now": 0.0, "sleeps": []}
+    metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
+    metadata_reads = []
+    valid_metadata = {
+        "requestId": request_id,
+        "kind": "ui-tree",
+        "treeFileName": "nqv-ui-tree-" + request_id + ".json",
+        "activity": "MainActivity",
+        "processName": package,
+        "processInstanceId": receipt["processInstanceId"],
+        "activityResumed": True,
+        "activityForeground": True,
+        "activityInstanceId": receipt["instance"],
+        "processId": receipt["pid"],
+    }
+
+    def metadata_read_after_one_timeout(timeout):
+        metadata_reads.append((metadata_path, timeout))
+        if len(metadata_reads) == 1:
+            metadata_clock["now"] += timeout
+            raise BoundedAdbCommandTimeout("fixture delayed owner metadata read")
+        return valid_metadata
+
+    def metadata_sleeper(seconds):
+        metadata_clock["sleeps"].append(seconds)
+        metadata_clock["now"] += seconds
+
+    metadata_value = _read_app_view_snapshot_metadata_with_retry(
+        metadata_read_after_one_timeout,
+        deadline=4.0,
+        operation="fixture same-nonce metadata",
+        clock=lambda: metadata_clock["now"],
+        sleeper=metadata_sleeper,
+    )
+    if (
+        metadata_value != valid_metadata
+        or len(metadata_reads) != 2
+        or any(path != metadata_path for path, _timeout in metadata_reads)
+        or any(timeout <= 0.05 or timeout > 1.2 for _path, timeout in metadata_reads)
+        or metadata_clock["sleeps"] != [0.08]
+    ):
+        raise AssertionError(
+            "Owner metadata timeout must retry exactly once on the same path within its original deadline: "
+            + repr((metadata_value, metadata_reads, metadata_clock))
+        )
+
+    wrong_nonce_metadata = dict(valid_metadata, requestId="fixture-stale-owner-metadata")
+    wrong_nonce_problems = _validate_ui_tree_metadata(
+        wrong_nonce_metadata, request_id, "nqv-ui-tree-" + request_id + ".json",
+        "MainActivity", package, receipt,
+    )
+    if "metadata-nonce-mismatch" not in wrong_nonce_problems:
+        raise AssertionError(
+            "Retried owner metadata with a different nonce must remain rejected: "
+            + repr(wrong_nonce_problems)
+        )
+
+    exhausted_clock = {"now": 0.0, "reads": 0}
+    def metadata_read_past_deadline(timeout):
+        exhausted_clock["reads"] += 1
+        exhausted_clock["now"] += timeout
+        raise BoundedAdbCommandTimeout("fixture owner metadata timeout at original deadline")
+    try:
+        _read_app_view_snapshot_metadata_with_retry(
+            metadata_read_past_deadline,
+            deadline=1.25,
+            operation="fixture exhausted metadata",
+            clock=lambda: exhausted_clock["now"],
+            sleeper=lambda seconds: exhausted_clock.__setitem__(
+                "now", exhausted_clock["now"] + seconds
+            ),
+        )
+    except BoundedAdbCommandTimeout as error:
+        if "originalDeadlinePreserved=true" not in str(error):
+            raise AssertionError(
+                "Owner metadata retry lost original-deadline evidence: " + repr(error)
+            ) from error
+    else:
+        raise AssertionError("Owner metadata reader must fail closed when no same-deadline retry fits")
+    if exhausted_clock["reads"] != 1 or exhausted_clock["now"] > 1.25:
+        raise AssertionError(
+            "Owner metadata retry exceeded its original deadline: " + repr(exhausted_clock)
+        )
+
+    harness_source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+    embedded_match = re.search(
+        r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$",
+        harness_source,
+    )
+    if not embedded_match:
+        raise AssertionError("Owner metadata retry contract could not locate live acceptance Python")
+    embedded_runtime = embedded_match.group(1)
+    runtime_tree = ast.parse(embedded_runtime)
+    runtime_functions = {
+        node.name: node for node in runtime_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    metadata_reader_node = runtime_functions.get("_read_app_view_snapshot_metadata_with_retry")
+    if metadata_reader_node is None:
+        raise AssertionError("Same-nonce owner metadata retry helper is missing from live runtime")
+    metadata_reader_member = ast.get_source_segment(embedded_runtime, metadata_reader_node) or ""
+
+    policy_required = (
+        "APP_VIEW_SNAPSHOT_METADATA_READ_TIMEOUT_SECONDS = 1.2",
+        "APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS = 2",
+        "APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS = 0.08",
+        "APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS = 0.05",
+    )
+    policy_missing = tuple(token for token in policy_required if token not in embedded_runtime)
+    if policy_missing:
+        raise AssertionError("Owner metadata read policy changed without its contract: " + repr(policy_missing))
+
+    def metadata_reader_contract_violations(candidate):
+        violations = []
+        try:
+            candidate_tree = ast.parse(candidate, filename="<owner-metadata-reader>")
+        except SyntaxError as error:
+            return ("metadata-reader-syntax:" + str(error),)
+
+        required = (
+            "remaining = deadline - clock()",
+            "APP_VIEW_SNAPSHOT_METADATA_READ_TIMEOUT_SECONDS",
+            "return read_once(timeout)",
+            "except BoundedAdbCommandTimeout as error:",
+            "retry_remaining = deadline - clock()",
+            "APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS",
+            "originalDeadlinePreserved=true",
+        )
+        violations.extend(
+            "missing:" + token for token in required if token not in candidate
+        )
+
+        timeout_assignments = [
+            node.value for node in ast.walk(candidate_tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "timeout"
+        ]
+        expected_timeout = ast.parse(
+            "min(APP_VIEW_SNAPSHOT_METADATA_READ_TIMEOUT_SECONDS, "
+            "remaining - APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS)",
+            mode="eval",
+        ).body
+        if (
+            len(timeout_assignments) != 1
+            or ast.dump(timeout_assignments[0], include_attributes=False)
+                != ast.dump(expected_timeout, include_attributes=False)
+        ):
+            violations.append("per-attempt-timeout-reserve")
+
+        attempt_loops = [
+            node for node in ast.walk(candidate_tree)
+            if isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "attempt"
+        ]
+        expected_attempts = ast.parse(
+            "range(1, APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS + 1)",
+            mode="eval",
+        ).body
+        if (
+            len(attempt_loops) != 1
+            or ast.dump(attempt_loops[0].iter, include_attributes=False)
+                != ast.dump(expected_attempts, include_attributes=False)
+        ):
+            violations.append("bounded-two-attempt-loop")
+
+        retry_reads = [
+            node for node in ast.walk(candidate_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "read_once"
+        ]
+        if (
+            len(retry_reads) != 1
+            or len(retry_reads[0].args) != 1
+            or not isinstance(retry_reads[0].args[0], ast.Name)
+            or retry_reads[0].args[0].id != "timeout"
+        ):
+            violations.append("single-same-operation-reader")
+
+        sleepers = [
+            node for node in ast.walk(candidate_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "sleeper"
+        ]
+        expected_backoff = ast.parse(
+            "min(APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS, "
+            "retry_remaining - APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS * 2)",
+            mode="eval",
+        ).body
+        if (
+            len(sleepers) != 1
+            or len(sleepers[0].args) != 1
+            or ast.dump(sleepers[0].args[0], include_attributes=False)
+                != ast.dump(expected_backoff, include_attributes=False)
+        ):
+            violations.append("retry-backoff-reserve")
+
+        if any(token in candidate for token in ("adb(", "broadcast", "request_id", "time.monotonic() +")):
+            violations.append("no-rebroadcast-or-new-deadline")
+        return tuple(violations)
+
+    current_reader_violations = metadata_reader_contract_violations(metadata_reader_member)
+    if current_reader_violations:
+        raise AssertionError(
+            "Owner metadata reader must retry same-nonce reads only within the original bounded deadline: "
+            + repr(current_reader_violations)
+        )
+
+    no_retry_mutation = metadata_reader_member.replace(
+        "APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS + 1",
+        "1",
+        1,
+    )
+    if "bounded-two-attempt-loop" not in metadata_reader_contract_violations(no_retry_mutation):
+        raise AssertionError(
+            "Removing the owner-metadata retry attempt escaped its bounded state-machine mutation"
+        )
+
+    deadline_reserve_anchor = (
+        "\n            remaining - APP_VIEW_SNAPSHOT_METADATA_READ_MINIMUM_REMAINING_SECONDS,\n"
+    )
+    if metadata_reader_member.count(deadline_reserve_anchor) != 1:
+        raise AssertionError(
+            "Owner metadata attempt timeout reserve must have one exact executable AST anchor"
+        )
+    deadline_bypass_mutation = metadata_reader_member.replace(
+        deadline_reserve_anchor,
+        "\n            remaining,\n",
+        1,
+    )
+    if (
+        "per-attempt-timeout-reserve"
+        not in metadata_reader_contract_violations(deadline_bypass_mutation)
+    ):
+        raise AssertionError(
+            "Removing the final original-deadline reserve escaped its owner-metadata budget mutation"
+        )
+
+    retry_backoff_anchor = (
+        "                APP_VIEW_SNAPSHOT_METADATA_READ_RETRY_BACKOFF_SECONDS,\n"
+    )
+    if metadata_reader_member.count(retry_backoff_anchor) != 1:
+        raise AssertionError("Owner metadata retry backoff must have one exact executable AST anchor")
+    no_backoff_mutation = metadata_reader_member.replace(
+        retry_backoff_anchor,
+        "                0.0,\n",
+        1,
+    )
+    if "retry-backoff-reserve" not in metadata_reader_contract_violations(no_backoff_mutation):
+        raise AssertionError("Removing the owner-metadata retry backoff escaped its state-machine mutation")
+
+    def metadata_callsite_violations(candidate, deadline_name, visual=False):
+        violations = []
+        required = [
+            'metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"',
+            "def read_owner_metadata(timeout):",
+            '"cat", metadata_path',
+            "_read_app_view_snapshot_metadata_with_retry(",
+            "read_owner_metadata,",
+            "deadline=" + deadline_name,
+            "operation=",
+        ]
+        required.append(
+            'timeout, "read-ui-tree-owner-metadata"'
+            if visual else "timeout=timeout"
+        )
+        violations.extend(token for token in required if token not in candidate)
+        try:
+            tree = ast.parse(candidate, filename="<app-owned-snapshot-metadata-callsite>")
+        except SyntaxError as error:
+            return tuple(violations + ["callsite-syntax:" + str(error)])
+        metadata_paths = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "metadata_path"
+        ]
+        expected_path = ast.parse(
+            '"cache/nqv-ui-tree-meta-" + request_id + ".json"',
+            mode="eval",
+        ).body
+        if (
+            len(metadata_paths) != 1
+            or ast.dump(metadata_paths[0], include_attributes=False)
+                != ast.dump(expected_path, include_attributes=False)
+        ):
+            violations.append("metadata-path-must-bind-live-request-nonce")
+        helper_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_read_app_view_snapshot_metadata_with_retry"
+        ]
+        if len(helper_calls) != 1:
+            violations.append("one-metadata-retry-callsite")
+        else:
+            call = helper_calls[0]
+            deadline_values = [
+                keyword.value for keyword in call.keywords if keyword.arg == "deadline"
+            ]
+            if (
+                len(call.args) != 1
+                or not isinstance(call.args[0], ast.Name)
+                or call.args[0].id != "read_owner_metadata"
+                or len(deadline_values) != 1
+                or not isinstance(deadline_values[0], ast.Name)
+                or deadline_values[0].id != deadline_name
+            ):
+                violations.append("metadata-reader-must-use-original-operation-deadline")
+        callbacks = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "read_owner_metadata"
+        ]
+        if len(callbacks) != 1:
+            violations.append("one-nonce-bound-metadata-adb-reader")
+        else:
+            adb_function = "run_bounded" if visual else "bounded_adb_command"
+            adb_calls = [
+                node for node in ast.walk(callbacks[0])
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == adb_function
+            ]
+            if len(adb_calls) != 1:
+                violations.append("one-bounded-metadata-cat")
+        return tuple(violations)
+
+    normal_snapshot_node = runtime_functions.get("application_ui_tree_snapshot")
+    visual_snapshot_node = runtime_functions.get("visual_application_ui_tree_snapshot")
+    if normal_snapshot_node is None or visual_snapshot_node is None:
+        raise AssertionError("Normal and visual app-owned snapshot readers must both remain present")
+    normal_snapshot_member = ast.get_source_segment(embedded_runtime, normal_snapshot_node) or ""
+    visual_snapshot_member = ast.get_source_segment(embedded_runtime, visual_snapshot_node) or ""
+    if metadata_callsite_violations(normal_snapshot_member, "deadline"):
+        raise AssertionError(
+            "Normal snapshot metadata reader must preserve its nonce path and menu/section deadline: "
+            + repr(metadata_callsite_violations(normal_snapshot_member, "deadline"))
+        )
+    if metadata_callsite_violations(visual_snapshot_member, "operation_deadline", visual=True):
+        raise AssertionError(
+            "Visual matrix metadata reader must preserve its nonce path and visual operation deadline: "
+            + repr(metadata_callsite_violations(visual_snapshot_member, "operation_deadline", visual=True))
+        )
+
+    metadata_path_anchor = 'metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"'
+    stale_metadata_path_binding = 'metadata_path = "cache/nqv-ui-tree-meta-stale.json"'
+    for label, member, deadline_name, visual in (
+        ("normal", normal_snapshot_member, "deadline", False),
+        ("visual", visual_snapshot_member, "operation_deadline", True),
+    ):
+        if member.count(metadata_path_anchor) != 1:
+            raise AssertionError(
+                "Owner metadata nonce path must have one executable anchor in " + label
+            )
+        stale_nonce_binding_mutation = member.replace(
+            metadata_path_anchor, stale_metadata_path_binding, 1
+        )
+        path_binding_violations = metadata_callsite_violations(
+            stale_nonce_binding_mutation, deadline_name, visual=visual
+        )
+        if "metadata-path-must-bind-live-request-nonce" not in path_binding_violations:
+            raise AssertionError(
+                "Replacing the request-bound owner metadata path escaped its AST mutation in "
+                + label + ": " + repr(path_binding_violations)
+            )
+
+    def mutate_metadata_callsite_deadline(candidate, deadline_name):
+        tree = ast.parse(candidate, filename="<metadata-deadline-mutation>")
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_read_app_view_snapshot_metadata_with_retry"
+        ]
+        if len(calls) != 1:
+            raise AssertionError(
+                "Deadline mutation requires exactly one owner-metadata retry callsite"
+            )
+        deadline_keywords = [
+            keyword for keyword in calls[0].keywords if keyword.arg == "deadline"
+        ]
+        if (
+            len(deadline_keywords) != 1
+            or not isinstance(deadline_keywords[0].value, ast.Name)
+            or deadline_keywords[0].value.id != deadline_name
+        ):
+            raise AssertionError(
+                "Deadline mutation requires the exact original operation-deadline AST binding"
+            )
+        value_node = deadline_keywords[0].value
+        source_lines = candidate.splitlines(keepends=True)
+        start_line = value_node.lineno - 1
+        end_line = value_node.end_lineno - 1
+        start_prefix = source_lines[start_line].encode("utf-8")[:value_node.col_offset].decode("utf-8")
+        end_prefix = source_lines[end_line].encode("utf-8")[:value_node.end_col_offset].decode("utf-8")
+        start_offset = sum(len(line) for line in source_lines[:start_line]) + len(start_prefix)
+        end_offset = sum(len(line) for line in source_lines[:end_line]) + len(end_prefix)
+        return candidate[:start_offset] + "time.monotonic() + 8.0" + candidate[end_offset:]
+
+    visual_extended_deadline_mutation = mutate_metadata_callsite_deadline(
+        visual_snapshot_member, "operation_deadline"
+    )
+    if "external_deadline=operation_deadline" not in visual_extended_deadline_mutation:
+        raise AssertionError(
+            "Visual deadline mutation changed the foreground-owner readiness deadline decoy"
+        )
+    if not metadata_callsite_violations(
+        visual_extended_deadline_mutation, "operation_deadline", visual=True
+    ):
+        raise AssertionError("Extending the visual owner-metadata deadline escaped its regression mutation")
+
+
+    wrong_path_mutation = normal_snapshot_member.replace(
+        '"cat", metadata_path', '"cat", "cache/nqv-ui-tree-meta-stale.json"', 1
+    )
+    if not metadata_callsite_violations(wrong_path_mutation, "deadline"):
+        raise AssertionError("Changing the owner metadata nonce path escaped its regression mutation")
+    extended_deadline_mutation = mutate_metadata_callsite_deadline(
+        normal_snapshot_member, "deadline"
+    )
+    if "external_deadline=deadline" not in extended_deadline_mutation:
+        raise AssertionError(
+            "Normal deadline mutation changed the foreground-owner readiness deadline decoy"
+        )
+    if not metadata_callsite_violations(extended_deadline_mutation, "deadline"):
+        raise AssertionError("Extending the owner metadata deadline escaped its regression mutation")
+
+    print(
+        "[acceptance][app-view-metadata-read-fixtures] PASS same-nonce-timeout-retry=2x1.2s; "
+        "80ms-backoff; original-deadline-preserved; stale-nonce-rejected; "
+        "deadline-exhaustion-fail-closed; no-new-dispatch",
+        flush=True,
+    )
 
     print(
         "[acceptance][app-owned-ui-recovery-fixtures] PASS primary-success-no-exception; "
@@ -14437,9 +14948,17 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 f"request={request_id}; announcedDom={announced_dom}; records={len(records)}"
             )
         metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
-        metadata_output = run_bounded(
-            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", metadata_path),
-            1.2, "read-ui-tree-owner-metadata",
+
+        def read_owner_metadata(timeout):
+            return run_bounded(
+                ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", metadata_path),
+                timeout, "read-ui-tree-owner-metadata",
+            )
+
+        metadata_output = _read_app_view_snapshot_metadata_with_retry(
+            read_owner_metadata,
+            deadline=operation_deadline,
+            operation="visual-ui-tree request=" + request_id + " path=" + metadata_path,
         )
         try:
             metadata = json.loads(metadata_output)
@@ -15538,8 +16057,23 @@ def menu_button_is_visible(root):
     return False
 
 
+def menu_title_only_transition(root):
+    """A visible menu title without its action-list marker is still transitional."""
+    if menu_is_open(root):
+        return False
+    return any(
+        (
+            node.attrib.get("text", "").strip().casefold() == "menu nqv browser"
+            or node.attrib.get("content-desc", "").strip().casefold() == "menu nqv browser"
+        )
+        and node.attrib.get("visible-to-user", "true").lower() != "false"
+        and node.attrib.get("clickable", "false").lower() != "true"
+        for node in root.iter("node")
+    )
+
+
 def menu_state_observation(root, app_owned_verified=False):
-    """Keep a sparse UIAutomator root unknown; trust only the validated app-owned root."""
+    """Keep sparse and title-only UIAutomator roots unknown."""
     verified_app_owned = (
         app_owned_verified
         and root.attrib.get("source") == "app-native-view-plus-webview-dom"
@@ -15548,10 +16082,191 @@ def menu_state_observation(root, app_owned_verified=False):
         menu_is_open(root),
         menu_button_is_visible(root),
         app_owned_verified=verified_app_owned,
+        title_only=menu_title_only_transition(root),
+    )
+
+
+def menu_closed_evidence_signature(root, app_owned_verified=False):
+    """Return a stable fingerprint only for positively observed closed evidence."""
+    if menu_title_only_transition(root):
+        return None
+
+    def stable_node_fields(node):
+        keys = (
+            "class", "text", "content-desc", "visible-to-user",
+            "clickable", "bounds", "scrollable",
+        )
+        return tuple((key, node.attrib.get(key, "")) for key in keys)
+
+    visible_buttons = tuple(
+        stable_node_fields(node)
+        for node in root.iter("node")
+        if (
+            any(
+                label.casefold() == "menu nqv browser"
+                for label in (
+                    node.attrib.get("content-desc", "").strip(),
+                    node.attrib.get("text", "").strip(),
+                )
+            )
+            and node.attrib.get("visible-to-user", "").lower() == "true"
+            and node.attrib.get("clickable", "").lower() == "true"
+            and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4
+        )
+    )
+    if visible_buttons and menu_button_is_visible(root):
+        return ("visible-menu-button", visible_buttons)
+
+    if (
+        app_owned_verified
+        and root.attrib.get("source") == "app-native-view-plus-webview-dom"
+    ):
+        complete_tree = tuple(
+            (node.tag, stable_node_fields(node))
+            for node in root.iter("node")
+        )
+        if complete_tree:
+            return ("verified-app-owned-tree", complete_tree)
+    return None
+
+
+def _menu_state_absolute_deadline(requested_deadline=None):
+    """Clamp menu observations to the existing section and suite deadlines."""
+    deadlines = [float(suite_deadline)]
+    if active_section_deadline is not None:
+        deadlines.append(float(active_section_deadline))
+    if requested_deadline is not None:
+        deadlines.append(float(requested_deadline))
+    if any(not math.isfinite(value) for value in deadlines):
+        raise ValueError("menu observation deadlines must be finite monotonic timestamps")
+    return min(deadlines)
+
+
+def wait_for_menu_observation_until_decisive(
+    initial_root,
+    target,
+    absolute_deadline,
+    tracker=None,
+    observation_deadline=None,
+    expected_state=None,
+    initial_error=None,
+):
+    """Poll fresh snapshots until open, stable-closed, or the original deadline."""
+    deadline = _menu_state_absolute_deadline(absolute_deadline)
+    if expected_state not in (None, "open", "closed"):
+        raise ValueError("expected menu state must be open, closed, or None")
+    tracker = tracker or MenuStateObservationTracker()
+    root = initial_root
+    last_state = "unknown"
+    stable_state = "unknown"
+    last_xml = ""
+    last_ui = ""
+    last_error = repr(initial_error) if initial_error is not None else ""
+    samples = []
+
+    while time.monotonic() < deadline:
+        if root is not None:
+            app_owned_verified = (
+                root.attrib.get("source") == "app-native-view-plus-webview-dom"
+            )
+            last_state = menu_state_observation(
+                root,
+                app_owned_verified=app_owned_verified,
+            )
+            signature = (
+                menu_closed_evidence_signature(
+                    root,
+                    app_owned_verified=app_owned_verified,
+                )
+                if last_state == "closed" else None
+            )
+            stable_state = tracker.observe(last_state, signature)
+            last_xml = ET.tostring(root, encoding="unicode")
+            last_ui = ui_text(root)
+            sample = {
+                "sample": len(samples) + 1,
+                "rawState": last_state,
+                "stableState": stable_state,
+                "nodeCount": sum(1 for _ in root.iter("node")),
+                "xmlBytes": len(last_xml.encode("utf-8")),
+                "uiText": last_ui[-1200:],
+            }
+            samples.append(sample)
+            poll_marker = (
+                "menu-title-only-transition-poll"
+                if menu_title_only_transition(root)
+                else "menu-state-poll"
+            )
+            print(
+                "[acceptance][" + poll_marker + "] "
+                + f"target={target!r} raw={last_state} stable={stable_state} "
+                + f"sample={len(samples)} xmlBytes={sample['xmlBytes']}",
+                flush=True,
+            )
+            if stable_state == "open":
+                if expected_state in (None, "open"):
+                    return stable_state, root, samples
+                # Open is an interim observation while waiting for dismissal.
+            elif stable_state == "closed":
+                return stable_state, root, samples
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            if observation_deadline is None:
+                root = ui_tree(observation_chain_item=target)
+            else:
+                root = ui_tree(
+                    observation_chain_item=target,
+                    observation_deadline=min(deadline, float(observation_deadline)),
+                )
+            last_error = ""
+        except UiObservationUnavailableError as error:
+            root = None
+            last_error = repr(error)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.2, remaining))
+
+    # menu-partial-snapshot-deadline-exhausted maps through the shared policy
+    # helper to TIMEOUT_UI_OBSERVATION; it is never promoted to FAIL_ASSERT.
+    classification, reason = menu_transition_deadline_outcome(last_state, stable_state)
+    evidence = {
+        "classification": classification,
+        "reason": reason,
+        "target": target,
+        "expectedState": expected_state,
+        "lastRawState": last_state,
+        "lastStableState": stable_state,
+        "deadlineMonotonic": deadline,
+        "sampleCount": len(samples),
+        "samples": samples[-12:],
+        "lastObservationError": last_error,
+        "lastUiText": last_ui,
+        "lastXml": last_xml,
+    }
+    evidence_path = out / "menu-state-transition-deadline-exhausted.json"
+    evidence_path.write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    if classification == "FAIL_ASSERT":
+        raise RuntimeError(
+            "menu-state-transition-opposite-state-at-deadline: "
+            + f"expected={expected_state}; observed={last_state}; "
+            + f"target={target!r}; evidence=screenshots/{evidence_path.name}"
+        )
+    raise UiObservationUnavailableError(
+        "TIMEOUT_UI_OBSERVATION: " + reason
+        + f"; target={target!r}; expected={expected_state}; "
+        + f"lastState={last_state}; samples={len(samples)}; "
+        + f"deadline={deadline:.3f}; evidence=screenshots/{evidence_path.name}"
     )
 
 
 def _test_menu_state_observation_hierarchy_fixtures():
+    run_menu_state_observation_fixtures()
     open_root = ET.fromstring(
         '<hierarchy><node text="Danh sách thao tác trong menu" /></hierarchy>'
     )
@@ -15589,6 +16304,33 @@ def _test_menu_state_observation_hierarchy_fixtures():
         raise AssertionError("A nonce/owner-verified app-owned tree did not classify closed state")
     if menu_state_observation(unverified_root, app_owned_verified=True) != "unknown":
         raise AssertionError("An app-owned verification flag without its exact root source marker was trusted")
+
+    title_only_root = ET.fromstring(
+        '<hierarchy><node text="Menu NQV Browser" class="android.widget.TextView" '
+        'visible-to-user="true" clickable="false" bounds="[410,180][670,240]" />'
+        '<node content-desc="Menu NQV Browser" clickable="true" '
+        'visible-to-user="true" bounds="[900,2100][1010,2250]" /></hierarchy>'
+    )
+    if menu_state_observation(title_only_root) != "unknown":
+        raise AssertionError("A title-only partial menu snapshot was treated as closed")
+
+    transition_tracker = MenuStateObservationTracker()
+    if transition_tracker.observe(menu_state_observation(title_only_root)) != "unknown":
+        raise AssertionError("A title-only snapshot must remain transitional")
+    if transition_tracker.observe(menu_state_observation(open_root)) != "open":
+        raise AssertionError("A full menu after a title-only snapshot did not recover to open")
+
+    closed_tracker = MenuStateObservationTracker()
+    closed_signature = menu_closed_evidence_signature(closed_root)
+    if closed_tracker.observe(menu_state_observation(closed_root), closed_signature) != "unknown":
+        raise AssertionError("One closed snapshot was accepted without stability")
+    if closed_tracker.observe(menu_state_observation(closed_root), closed_signature) != "closed":
+        raise AssertionError("Two identical positive closed snapshots did not confirm closure")
+
+    partial_tracker = MenuStateObservationTracker()
+    partial_states = [partial_tracker.observe("unknown") for _ in range(4)]
+    if partial_states != ["unknown"] * 4:
+        raise AssertionError("Persistent partial menu snapshots were promoted before deadline")
 
     activity_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
@@ -15716,23 +16458,155 @@ def _test_menu_state_observation_hierarchy_fixtures():
             or lazy_route.orelse.value != "app-view"
         ):
             return ("menu-transition-bypasses-section-grace-allocator",)
-        required_tree_tokens = (
-            "menu_transition_observation_plan(transition_remaining)",
-            "fallback_remaining = min(fallback_remaining,",
-            "float(observation_deadline) - time.monotonic()",
-            "reserved_after_seconds=(\n"
-            "                    APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
-            "                )",
+        expected_fallback = ast.parse(
+            "min(fallback_remaining, max(0.0, float(observation_deadline) - time.monotonic()))",
+            mode="eval",
+        ).body
+        fallback_clamps = [
+            node for node in ast.walk(tree_node)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "fallback_remaining"
+                    for target in node.targets)
+            and ast.dump(node.value, include_attributes=False)
+                == ast.dump(expected_fallback, include_attributes=False)
+        ]
+        fallback_clamp_valid = len(fallback_clamps) == 1
+        snapshot_calls = [
+            node for node in ast.walk(tree_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "uiautomator_snapshot"
+        ]
+        reserved_values = [
+            keyword.value for call in snapshot_calls for keyword in call.keywords
+            if keyword.arg == "reserved_after_seconds"
+        ]
+        expected_reserved = ast.parse(
+            "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS",
+            mode="eval",
+        ).body
+        marker_reserve_valid = (
+            len(reserved_values) == 1
+            and ast.dump(reserved_values[0], include_attributes=False)
+                == ast.dump(expected_reserved, include_attributes=False)
         )
-        missing_tree_tokens = tuple(token for token in required_tree_tokens if token not in tree_source)
-        if missing_tree_tokens:
-            return ("menu-transition-budget-reserve-missing:" + repr(missing_tree_tokens),)
-        if (
-            "app_owned_verified = (" not in wait_source
-            or 'last_root.attrib.get("source") == "app-native-view-plus-webview-dom"' not in wait_source
-            or "app_owned_verified=app_owned_verified" not in wait_source
-        ):
+        if not tree_source or not fallback_clamp_valid or not marker_reserve_valid:
+            return ("menu-transition-budget-reserve-missing",)
+        owner_assignments = [
+            node for node in wait_node.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "app_owned_verified"
+                    for target in node.targets)
+        ]
+        owner_value_valid = False
+        if len(owner_assignments) == 1:
+            owner_value = owner_assignments[0].value
+            has_source_owner_check = any(
+                isinstance(node, ast.Compare)
+                and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
+                and len(node.comparators) == 1
+                and isinstance(node.comparators[0], ast.Constant)
+                and node.comparators[0].value == "app-native-view-plus-webview-dom"
+                and isinstance(node.left, ast.Call)
+                and isinstance(node.left.func, ast.Attribute)
+                and node.left.func.attr == "get"
+                and isinstance(node.left.func.value, ast.Attribute)
+                and node.left.func.value.attr == "attrib"
+                and isinstance(node.left.func.value.value, ast.Name)
+                and node.left.func.value.value.id == "last_root"
+                and len(node.left.args) == 1
+                and isinstance(node.left.args[0], ast.Constant)
+                and node.left.args[0].value == "source"
+                for node in ast.walk(owner_value)
+            )
+            has_non_null_root = any(
+                isinstance(node, ast.Compare)
+                and isinstance(node.left, ast.Name) and node.left.id == "last_root"
+                and len(node.ops) == 1 and isinstance(node.ops[0], ast.IsNot)
+                and len(node.comparators) == 1
+                and isinstance(node.comparators[0], ast.Constant)
+                and node.comparators[0].value is None
+                for node in ast.walk(owner_value)
+            )
+            owner_value_valid = (
+                isinstance(owner_value, ast.BoolOp)
+                and isinstance(owner_value.op, ast.And)
+                and has_source_owner_check
+                and has_non_null_root
+            )
+        owner_forward_calls = [
+            node for node in ast.walk(wait_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "menu_state_observation"
+            and any(
+                keyword.arg == "app_owned_verified"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "app_owned_verified"
+                for keyword in node.keywords
+            )
+        ]
+        if not owner_value_valid or len(owner_forward_calls) != 1:
             return ("verified-app-owned-menu-state-source-not-preserved",)
+
+        classifier_node = definitions.get("menu_state_observation")
+        if classifier_node is None:
+            return ("menu-title-only-marker-not-forwarded",)
+        classifier_calls = [
+            node for node in ast.walk(classifier_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "classify_menu_state_observation"
+        ]
+        title_only_keywords = [
+            keyword for call in classifier_calls for keyword in call.keywords
+            if keyword.arg == "title_only"
+            and isinstance(keyword.value, ast.Call)
+            and isinstance(keyword.value.func, ast.Name)
+            and keyword.value.func.id == "menu_title_only_transition"
+            and len(keyword.value.args) == 1
+            and isinstance(keyword.value.args[0], ast.Name)
+            and keyword.value.args[0].id == "root"
+        ]
+        if len(classifier_calls) != 1 or len(title_only_keywords) != 1:
+            return ("menu-title-only-marker-not-forwarded",)
+
+        scroll_node = definitions.get("scroll_menu_until_visible")
+        observer_node = definitions.get("wait_for_menu_observation_until_decisive")
+        if scroll_node is None or observer_node is None:
+            return ("menu-transition-state-observer-missing",)
+        scroll_source = ast.get_source_segment(candidate, scroll_node) or ""
+        observer_source = ast.get_source_segment(candidate, observer_node) or ""
+        scroll_polls = [
+            node for node in ast.walk(scroll_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "wait_for_menu_observation_until_decisive"
+        ]
+        if (
+            len(scroll_polls) != 2
+            or "if not menu_is_open(root)" in scroll_source
+            or 'menu_state != "open"' not in scroll_source
+        ):
+            return ("menu-transition-partial-snapshot-not-polled",)
+        helper_imports = [
+            alias.name
+            for node in candidate_tree.body
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "menu_state_observation_policy"
+            for alias in node.names
+        ]
+        if (
+            "menu_transition_deadline_outcome" not in helper_imports
+            or "MenuStateObservationTracker()" not in wait_source
+            or "wait_for_menu_observation_until_decisive(" not in wait_source
+            or "expected_state=expected_state" not in wait_source
+            or "menu_closed_evidence_signature(" not in observer_source
+            or "tracker.observe(last_state, signature)" not in observer_source
+            or "menu_transition_deadline_outcome(last_state, stable_state)" not in observer_source
+            or "while time.monotonic() < deadline" not in observer_source
+        ):
+            return ("menu-closed-evidence-not-stabilized-or-partial-deadline-not-honored",)
         return ()
 
     if menu_transition_contract_violations(embedded_source):
@@ -15754,66 +16628,330 @@ def _test_menu_state_observation_hierarchy_fixtures():
                 + str(remaining)
             )
 
-    menu_mutations = (
-        (
-            "remove-menu-deadline-forwarding",
-            "last_root = ui_tree(" + "observation_deadline=deadline)",
-            "last_root = ui_tree()",
-            "menu-deadline-not-forwarded-to-ui-tree",
-        ),
-        (
-            "grant-menu-transition-grace",
-            "menu_transition_observation_plan(transition_remaining)",
-            "menu_transition_observation_plan(transition_remaining, True)",
-            "menu-transition-ui-automator-not-allowed",
-        ),
-        (
-            "consume-menu-fallback-reserve",
-            "menu_transition_observation_plan(transition_remaining)",
-            "menu_transition_observation_plan(max(0.0, transition_remaining - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS))",
-            "menu-transition-ui-automator-not-allowed",
-        ),
-        (
-            "allow-menu-uiAutomator-route",
-            "menu_transition_observation_plan(transition_remaining)",
-            "ui_observation_plan(transition_remaining, grace_available=False)[0]",
-            "menu-transition-ui-automator-not-allowed",
-        ),
-        (
-            "ignore-menu-deadline-in-fallback",
-            "fallback_remaining = min(fallback_remaining, " + "max(0.0, float(observation_deadline) - time.monotonic()))",
-            "fallback_remaining = fallback_remaining",
-            "menu-transition-budget-reserve-missing:",
-        ),
-        (
-            "run-section-grace-allocator-on-menu-path",
-            'observation_route = reserve_ui_observation_budget(' + 'observation_operation) if observation_deadline is None else "app-view"',
-            "observation_route = reserve_ui_observation_budget(observation_operation)",
-            "menu-transition-bypasses-section-grace-allocator",
-        ),
-        (
-            "discard-owned-hierarchy-source",
-            "app_owned_verified = " + "(" + '\n            last_root.attrib.get("source") == "app-native-view-plus-webview-dom"' + "\n        )",
-            "app_owned_verified = False",
-            "verified-app-owned-menu-state-source-not-preserved",
-        ),
-    )
-    for label, before, after, expected_reason in menu_mutations:
-        if embedded_source.count(before) != 1:
+    def mutate_menu_transition_member(candidate, function_name, before, after, label):
+        """Replace one live anchor inside its named top-level function, not fixture decoys."""
+        try:
+            candidate_tree = ast.parse(candidate)
+        except SyntaxError as error:
+            raise AssertionError(label + " mutation candidate is not valid Python") from error
+        members = [
+            node for node in candidate_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(members) != 1:
             raise AssertionError(
-                "Menu transition mutation anchor must be unique: " + label
+                label + " mutation expected one live function " + function_name
+                + ", found " + str(len(members))
             )
-        mutated_source = embedded_source.replace(before, after, 1)
+        member_node = members[0]
+        source_lines = candidate.splitlines(keepends=True)
+        line_starts = []
+        cursor = 0
+        for source_line in source_lines:
+            line_starts.append(cursor)
+            cursor += len(source_line)
+
+        def absolute_source_offset(line_number, byte_column):
+            source_line = source_lines[line_number - 1]
+            try:
+                char_column = len(
+                    source_line.encode("utf-8")[:byte_column].decode("utf-8")
+                )
+            except UnicodeDecodeError as error:
+                raise AssertionError(
+                    label + " mutation AST range splits a UTF-8 character"
+                ) from error
+            return line_starts[line_number - 1] + char_column
+
+        member_start = absolute_source_offset(
+            member_node.lineno, member_node.col_offset
+        )
+        member_end = absolute_source_offset(
+            member_node.end_lineno, member_node.end_col_offset
+        )
+        live_member_source = candidate[member_start:member_end]
+        live_matches = live_member_source.count(before)
+        if live_matches != 1:
+            raise AssertionError(
+                label + " mutation expected one in-scope " + function_name
+                + " anchor, found " + str(live_matches)
+            )
+        mutated_member_source = live_member_source.replace(before, after, 1)
+        if mutated_member_source == live_member_source:
+            raise AssertionError(label + " mutation did not change its live function")
+        changed = (
+            candidate[:member_start]
+            + mutated_member_source
+            + candidate[member_end:]
+        )
+        changed_tree = ast.parse(changed, filename="<" + label + ">")
+        changed_members = [
+            node for node in changed_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(changed_members) != 1:
+            raise AssertionError(label + " mutation changed live function uniqueness")
+        return changed
+
+    def mutate_menu_transition_ast_member(candidate, function_name, mutation_kind, label):
+        """Mutate one live semantic AST node in the selected top-level function."""
+        try:
+            candidate_tree = ast.parse(candidate)
+        except SyntaxError as error:
+            raise AssertionError(label + " candidate is not valid Python") from error
+        functions = [
+            node for node in candidate_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(functions) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live function " + function_name
+                + ", found " + str(len(functions))
+            )
+        function = functions[0]
+
+        def assignments_for(name):
+            return [
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name
+                        for target in node.targets)
+            ]
+
+        if mutation_kind == "bypass-title-only-marker":
+            calls = [
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "classify_menu_state_observation"
+            ]
+            keywords = [
+                keyword for call in calls for keyword in call.keywords
+                if keyword.arg == "title_only"
+                and isinstance(keyword.value, ast.Call)
+                and isinstance(keyword.value.func, ast.Name)
+                and keyword.value.func.id == "menu_title_only_transition"
+            ]
+            if len(calls) != 1 or len(keywords) != 1:
+                raise AssertionError(label + " AST mutation could not identify one live title_only argument")
+            keywords[0].value = ast.Constant(value=False)
+
+        elif mutation_kind == "discard-owned-source":
+            assignments = assignments_for("app_owned_verified")
+            if len(assignments) != 1:
+                raise AssertionError(label + " AST mutation expected one live owner assignment")
+            assignments[0].value = ast.Constant(value=False)
+
+        elif mutation_kind == "bypass-menu-poller":
+            calls = [
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "wait_for_menu_observation_until_decisive"
+            ]
+            if len(calls) != 2:
+                raise AssertionError(label + " AST mutation expected two live poller calls; found " + str(len(calls)))
+            for call in calls:
+                call.func = ast.Name(id="menu_transition_observation_plan", ctx=ast.Load())
+
+        elif mutation_kind == "remove-menu-deadline-forwarding":
+            calls = [
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "ui_tree"
+            ]
+            keywords = [
+                keyword for call in calls for keyword in call.keywords
+                if keyword.arg == "observation_deadline"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "deadline"
+            ]
+            if len(calls) != 1 or len(keywords) != 1:
+                raise AssertionError(label + " AST mutation expected one deadline-forwarded UI tree call")
+            keywords[0].arg = "removed_observation_deadline"
+
+        elif mutation_kind in (
+            "grant-menu-transition-grace",
+            "consume-menu-fallback-reserve",
+            "allow-menu-uiAutomator-route",
+        ):
+            calls = [
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "menu_transition_observation_plan"
+            ]
+            if len(calls) != 1 or len(calls[0].args) != 1:
+                raise AssertionError(label + " AST mutation expected one live menu transition planner call")
+            call = calls[0]
+            if mutation_kind == "grant-menu-transition-grace":
+                call.args.append(ast.Constant(value=True))
+            elif mutation_kind == "consume-menu-fallback-reserve":
+                call.args[0] = ast.Call(
+                    func=ast.Name(id="max", ctx=ast.Load()),
+                    args=[
+                        ast.Constant(value=0.0),
+                        ast.BinOp(
+                            left=ast.Name(id="transition_remaining", ctx=ast.Load()),
+                            op=ast.Sub(),
+                            right=ast.Name(id="APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS", ctx=ast.Load()),
+                        ),
+                    ],
+                    keywords=[],
+                )
+            else:
+                call.func = ast.Name(id="ui_observation_plan", ctx=ast.Load())
+                call.keywords.append(
+                    ast.keyword(arg="grace_available", value=ast.Constant(value=False))
+                )
+
+        elif mutation_kind == "ignore-menu-deadline-in-fallback":
+            assignments = assignments_for("fallback_remaining")
+            matches = [
+                node for node in assignments
+                if isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "min"
+                and any(
+                    isinstance(child, ast.Name) and child.id == "observation_deadline"
+                    for child in ast.walk(node.value)
+                )
+            ]
+            if len(matches) != 1:
+                raise AssertionError(label + " AST mutation expected one live deadline-clamped fallback assignment")
+            matches[0].value = ast.Name(id="fallback_remaining", ctx=ast.Load())
+
+        elif mutation_kind == "run-section-grace-allocator":
+            assignments = assignments_for("observation_route")
+            matches = [node for node in assignments if isinstance(node.value, ast.IfExp)]
+            if len(matches) != 1:
+                raise AssertionError(label + " AST mutation expected one lazy menu route assignment")
+            matches[0].value = ast.Call(
+                func=ast.Name(id="reserve_ui_observation_budget", ctx=ast.Load()),
+                args=[ast.Name(id="observation_operation", ctx=ast.Load())],
+                keywords=[],
+            )
+
+        else:
+            raise AssertionError(label + " unknown AST mutation kind: " + mutation_kind)
+
+        ast.fix_missing_locations(candidate_tree)
+        changed = ast.unparse(candidate_tree)
+        try:
+            ast.parse(changed, filename="<" + label + ">")
+            compile(changed, "<" + label + ">", "exec")
+        except SyntaxError as error:
+            raise AssertionError(label + " AST mutation produced invalid Python") from error
+        if changed == candidate:
+            raise AssertionError(label + " AST mutation made no change")
+        return changed
+
+    # A decoy outside ui_tree intentionally duplicates the raw call text.
+    # The AST-scoped mutator must still select only ui_tree's live call.
+    grant_before = "menu_transition_observation_plan(transition_remaining)"
+    grant_after = "menu_transition_observation_plan(transition_remaining, True)"
+    duplicate_anchor_decoy = (
+        "\n\ndef _menu_transition_anchor_decoy():\n"
+        "    return \"menu_transition_observation_plan(transition_remaining)\"\n"
+    )
+    duplicate_anchor_source = embedded_source + duplicate_anchor_decoy
+    if duplicate_anchor_source.count(grant_before) <= 1:
+        raise AssertionError("duplicate-anchor-decoy fixture did not create a global decoy")
+    duplicate_anchor_mutation = mutate_menu_transition_member(
+        duplicate_anchor_source,
+        "ui_tree",
+        grant_before,
+        grant_after,
+        "duplicate-anchor-decoy",
+    )
+    if (
+        not duplicate_anchor_mutation.endswith(duplicate_anchor_decoy)
+        or not any(
+            reason.startswith("menu-transition-ui-automator-not-allowed")
+            for reason in menu_transition_contract_violations(duplicate_anchor_mutation)
+        )
+    ):
+        raise AssertionError(
+            "duplicate-anchor-decoy mutation did not isolate and reject the live ui_tree call"
+        )
+
+    # A duplicate inside the selected production function remains ambiguous and
+    # must be rejected; AST scoping is not permission to choose one of two calls.
+    live_menu_assignment = (
+        "        observation_route = menu_transition_observation_plan(transition_remaining)"
+    )
+    duplicate_live_menu_assignment = (
+        live_menu_assignment
+        + "\n        duplicate_transition_probe = "
+        + grant_before
+    )
+    duplicate_in_scope_source = embedded_source.replace(
+        live_menu_assignment, duplicate_live_menu_assignment, 1
+    )
+    if duplicate_in_scope_source == embedded_source:
+        raise AssertionError("duplicate-in-scope-anchor fixture did not alter ui_tree")
+    try:
+        mutate_menu_transition_member(
+            duplicate_in_scope_source,
+            "ui_tree",
+            grant_before,
+            grant_after,
+            "duplicate-in-scope-anchor",
+        )
+    except AssertionError as error:
+        expected_duplicate_error = (
+            "duplicate-in-scope-anchor mutation expected one in-scope "
+            "ui_tree anchor, found 2"
+        )
+        if str(error) != expected_duplicate_error:
+            raise AssertionError(
+                "duplicate-in-scope-anchor rejected for the wrong reason: "
+                + str(error)
+            ) from error
+    else:
+        raise AssertionError(
+            "duplicate-in-scope-anchor mutation was not rejected as ambiguous"
+        )
+
+    menu_ast_mutations = (
+        ("bypass-menu-transition-state-poller", "scroll_menu_until_visible", "bypass-menu-poller",
+         "menu-transition-partial-snapshot-not-polled"),
+        ("discard-owned-hierarchy-source", "wait_for_menu_state", "discard-owned-source",
+         "verified-app-owned-menu-state-source-not-preserved"),
+        ("menu-title-only-classifier-bypass", "menu_state_observation", "bypass-title-only-marker",
+         "menu-title-only-marker-not-forwarded"),
+        ("remove-menu-deadline-forwarding", "wait_for_menu_state", "remove-menu-deadline-forwarding",
+         "menu-deadline-not-forwarded-to-ui-tree"),
+        ("grant-menu-transition-grace", "ui_tree", "grant-menu-transition-grace",
+         "menu-transition-ui-automator-not-allowed"),
+        ("consume-menu-fallback-reserve", "ui_tree", "consume-menu-fallback-reserve",
+         "menu-transition-ui-automator-not-allowed"),
+        ("allow-menu-uiAutomator-route", "ui_tree", "allow-menu-uiAutomator-route",
+         "menu-transition-ui-automator-not-allowed"),
+        ("ignore-menu-deadline-in-fallback", "ui_tree", "ignore-menu-deadline-in-fallback",
+         "menu-transition-budget-reserve-missing:"),
+        ("run-section-grace-allocator-on-menu-path", "ui_tree", "run-section-grace-allocator",
+         "menu-transition-bypasses-section-grace-allocator"),
+    )
+    for label, function_name, mutation_kind, expected_reason in menu_ast_mutations:
+        mutated_source = mutate_menu_transition_ast_member(
+            embedded_source, function_name, mutation_kind, label
+        )
         reasons = menu_transition_contract_violations(mutated_source)
         if not any(reason.startswith(expected_reason) for reason in reasons):
             raise AssertionError(
-                "Menu transition mutation escaped its contract: "
+                "Menu transition AST mutation escaped its live contract: "
                 + label + "; violations=" + repr(reasons)
             )
+
     print(
         "[acceptance][menu-transition-observation-contract] PASS local-deadline-forwarding; "
         "10.0s/8.75s/5.50s app-owned-direct; no UIAutomator deadline consumption; "
-        "5.499s/2.096s fail-closed; seven deadline/source mutations rejected",
+        "5.499s/2.096s fail-closed; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
         flush=True,
     )
 
@@ -15935,14 +17073,20 @@ def start_page_is_active(root=None):
         and "NQV Browser" in visible
         and has_home_search_control(root)
         and "Tab đã mở" not in visible
-        and not menu_is_open(root)
+        and menu_state_observation(
+            root,
+            app_owned_verified=(root.attrib.get("source") == "app-native-view-plus-webview-dom"),
+        ) == "closed"
     )
 
 def destination_is_active(label, root=None):
     root = root if root is not None else ui_tree()
     visible = ui_text(root)
     folded = visible.casefold()
-    if menu_is_open(root):
+    if menu_state_observation(
+        root,
+        app_owned_verified=(root.attrib.get("source") == "app-native-view-plus-webview-dom"),
+    ) != "closed":
         return False
     key = label.casefold()
     if key == "trang chủ":
@@ -15968,137 +17112,111 @@ def destination_is_active(label, root=None):
     return False
 
 def wait_for_menu_state(expected_open, timeout=8.0):
-    """Wait for a menu transition using only positive state evidence or a verified app tree."""
-    deadline = time.monotonic() + timeout
+    """Wait for the requested menu state with stable closure and one original deadline."""
+    if type(expected_open) is not bool:
+        raise TypeError("expected_open must be bool")
+    if not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
+        raise ValueError("menu transition timeout must be finite and positive")
+    deadline = _menu_state_absolute_deadline(time.monotonic() + float(timeout))
     expected_state = "open" if expected_open else "closed"
     last_root = None
-    last_state = "unknown"
-    last_source = "none"
-    while time.monotonic() < deadline:
-        try:
-            last_root = ui_tree(observation_deadline=deadline)
-        except UiObservationUnavailableError as error:
-            remaining = max(0.0, deadline - time.monotonic())
-            evidence_path = out / "menu-state-observation-unavailable.txt"
-            evidence_path.write_text(
-                "menu-transition-deadline-reserve-unavailable\n"
-                + f"expected={expected_state} remaining={remaining:.3f}s\n"
-                + "appOwnedFallbackError=" + repr(error) + "\n"
-                + "classification=TIMEOUT_UI_OBSERVATION\n"
-                + "uiautomatorTree=" + (
-                    ET.tostring(last_root, encoding="unicode")
-                    if last_root is not None else "<not-observed>"
-                ),
-                encoding="utf-8",
-            )
-            raise UiObservationUnavailableError(
-                "menu-state-transition-deadline-reserve-unavailable: "
-                + f"expected={expected_state}; remaining={remaining:.3f}s; "
-                + repr(error) + "; evidence=screenshots/" + evidence_path.name
-            ) from error
-        app_owned_verified = (
-            last_root.attrib.get("source") == "app-native-view-plus-webview-dom"
-        )
-        last_state = menu_state_observation(
-            last_root,
-            app_owned_verified=app_owned_verified,
-        )
-        last_source = (
-            "app-owned-nonce-owner-receipt" if app_owned_verified else "uiautomator"
-        )
-        if last_state == "unknown":
-            remaining = max(0.0, deadline - time.monotonic())
-            observation_reason = (
-                "menu-state-uiautomator-hierarchy-incomplete:"
-                + " expected=" + expected_state
-                + "; visibleMenuButton=" + str(menu_button_is_visible(last_root)).lower()
-                + "; menuOpenMarker=" + str(menu_is_open(last_root)).lower()
-                + "; remaining=" + f"{remaining:.3f}s"
-            )
-            if not app_view_fallback_budget_ready(remaining):
-                evidence_path = out / "menu-state-observation-unavailable.txt"
-                evidence_path.write_text(
-                    observation_reason + "\n"
-                    + "classification=TIMEOUT_UI_OBSERVATION\n"
-                    + "uiautomatorTree=" + ET.tostring(last_root, encoding="unicode"),
-                    encoding="utf-8",
-                )
-                raise UiObservationUnavailableError(
-                    observation_reason
-                    + "; a complete 5.00s owner/marker app-view observation no longer fits "
-                    + "the original menu deadline; refusing to interpret unknown as closed; "
-                    + "evidence=screenshots/" + evidence_path.name
-                )
-            try:
-                last_root = application_ui_tree_snapshot(
-                    reason="menu-state-uiautomator-hierarchy-incomplete",
-                    timeout=remaining,
-                )
-            except Exception as error:
-                evidence_path = out / "menu-state-observation-unavailable.txt"
-                evidence_path.write_text(
-                    observation_reason + "\n"
-                    + "appOwnedFallbackError=" + repr(error) + "\n"
-                    + "classification=TIMEOUT_UI_OBSERVATION\n"
-                    + "uiautomatorTree=" + ET.tostring(last_root, encoding="unicode"),
-                    encoding="utf-8",
-                )
-                raise UiObservationUnavailableError(
-                    observation_reason + "; nonce/owner-bound app-owned snapshot failed: "
-                    + repr(error) + "; evidence=screenshots/" + evidence_path.name
-                ) from error
-            last_state = menu_state_observation(last_root, app_owned_verified=True)
-            last_source = "app-owned-nonce-owner-receipt"
-            print(
-                "[acceptance][menu-state-observation] "
-                + f"expected={expected_state} observed={last_state} source={last_source}",
-                flush=True,
-            )
-        if time.monotonic() >= deadline:
-            evidence_path = out / "menu-state-observation-unavailable.txt"
-            evidence_path.write_text(
-                "menu-state-observation-returned-after-original-deadline\n"
-                + f"expected={expected_state} observed={last_state} source={last_source} "
-                + f"timeoutSeconds={timeout:.3f}\n"
-                + ET.tostring(last_root, encoding="unicode"),
-                encoding="utf-8",
-            )
-            raise UiObservationUnavailableError(
-                "menu-state observation completed after the original "
-                + f"{timeout:.1f}s transition deadline; observed={last_state}; source={last_source}; "
-                + "evidence=screenshots/" + evidence_path.name
-            )
-        if last_state == expected_state:
-            return last_root
-        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
-    state = "open" if expected_open else "closed"
-    capture("menu-state-transition-failed.png")
-    (out / "menu-state-transition-failed.txt").write_text(
-        f"Expected menu {state}.\n"
-        + f"Observed menuState={last_state} source={last_source}.\n"
-        + f"Observed menu_open={menu_is_open(last_root)}.\n"
-        + ui_text(last_root) + "\n\n"
-        + ET.tostring(last_root, encoding="unicode"),
-        encoding="utf-8"
+    initial_error = None
+    try:
+        last_root = ui_tree(observation_deadline=deadline)
+    except UiObservationUnavailableError as error:
+        initial_error = error
+
+    app_owned_verified = (
+        last_root is not None
+        and last_root.attrib.get("source") == "app-native-view-plus-webview-dom"
     )
-    raise RuntimeError(f"Menu did not become {state} within {timeout:.1f}s.")
+    initial_state = (
+        menu_state_observation(last_root, app_owned_verified=app_owned_verified)
+        if last_root is not None else "unknown"
+    )
+    print(
+        "[acceptance][menu-state-transition] "
+        + f"expected={expected_state} initial={initial_state} "
+        + f"source={'app-owned-nonce-owner-receipt' if app_owned_verified else 'uiautomator-or-unavailable'}",
+        flush=True,
+    )
+    settled_state, last_root, samples = wait_for_menu_observation_until_decisive(
+        last_root,
+        "menu-state:" + expected_state,
+        deadline,
+        tracker=MenuStateObservationTracker(),
+        observation_deadline=deadline,
+        expected_state=expected_state,
+        initial_error=initial_error,
+    )
+    if settled_state != expected_state:
+        evidence_path = out / "menu-state-transition-opposite-stable-state.json"
+        evidence_path.write_text(
+            json.dumps({
+                "classification": "FAIL_ASSERT",
+                "reason": "menu-state-transition-opposite-stable-state",
+                "expectedState": expected_state,
+                "observedState": settled_state,
+                "samples": samples[-12:],
+                "uiText": ui_text(last_root),
+                "xml": ET.tostring(last_root, encoding="unicode"),
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError(
+            f"Menu remained {settled_state} while waiting for {expected_state}; "
+            + "positive menu-state evidence; evidence=screenshots/" + evidence_path.name
+        )
+    return last_root
 
 
 def ensure_menu_open():
+    """Open the menu only after two stable closed observations prove it is closed."""
+    menu_deadline = _menu_state_absolute_deadline()
     root = ui_tree()
-    if menu_is_open(root):
-        print("[acceptance][state] menu already open; reusing current sheet", flush=True)
+    menu_state, root, _ = wait_for_menu_observation_until_decisive(
+        root,
+        "ensure-menu-open-initial",
+        menu_deadline,
+        tracker=MenuStateObservationTracker(),
+    )
+    if menu_state == "open":
+        print("[acceptance][state] menu open after transition polling; reusing current sheet", flush=True)
         return root
+
     x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
     root = ui_tree()
-    if menu_is_open(root):
+    menu_state, root, _ = wait_for_menu_observation_until_decisive(
+        root,
+        "ensure-menu-open-after-toolbar",
+        menu_deadline,
+        tracker=MenuStateObservationTracker(),
+    )
+    if menu_state == "open":
         return root
+
     point = visible_accessibility_center(root, "Menu NQV Browser")
     if point is None:
         x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
+        root = ui_tree()
+        menu_state, root, _ = wait_for_menu_observation_until_decisive(
+            root,
+            "ensure-menu-open-before-toggle",
+            menu_deadline,
+            tracker=MenuStateObservationTracker(),
+        )
+        if menu_state == "open":
+            return root
+        point = visible_accessibility_center(root, "Menu NQV Browser")
+        if point is None:
+            raise RuntimeError(
+                "Menu is positively closed but its fresh actionable dock button has no safe bounds"
+            )
+        x, y = point
     else:
         x, y = point
-    print(f"[acceptance][menu] opening from fresh bounds ({x},{y})", flush=True)
+
+    print(f"[acceptance][menu] opening from fresh stable-closed bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y))
     return wait_for_menu_state(True, timeout=10.0)
 
@@ -16171,7 +17289,11 @@ def tap_menu_action(label, attempts=8):
         exact_only=True,
         return_observation=True,
     )
-    if point is None or not menu_is_open(latest_root):
+    latest_menu_state = menu_state_observation(
+        latest_root,
+        app_owned_verified=(latest_root.attrib.get("source") == "app-native-view-plus-webview-dom"),
+    )
+    if point is None or latest_menu_state != "open":
         capture("menu-action-pre-tap-state-failed.png")
         (out / "menu-action-pre-tap-state-failed.txt").write_text(
             f"target={label!r}\\nmenu_open={menu_is_open(latest_root)}\\n" +
@@ -17154,12 +18276,34 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
     no_progress_by_direction = {-1: 0, 1: 0}
     last_swipe_direction = None
     direction = 1
+    menu_deadline = _menu_state_absolute_deadline()
+    menu_tracker = MenuStateObservationTracker()
 
     for attempt in range(max_swipes + 1):
         root = ui_tree(observation_chain_item=needle)
-        if not menu_is_open(root):
+        menu_state, root, menu_samples = wait_for_menu_observation_until_decisive(
+            root, needle, menu_deadline, tracker=menu_tracker, target=needle,
+            expected_state="open",
+        )
+        if menu_state != "open":
+            evidence_path = out / "menu-closed-confirmed-during-scroll.json"
+            evidence_path.write_text(
+                json.dumps({
+                    "classification": "FAIL_ASSERT",
+                    "reason": "menu-closed-confirmed-stable",
+                    "target": needle,
+                    "stableClosedSamples": MENU_CLOSED_STABLE_SAMPLES,
+                    "samples": menu_samples[-12:],
+                    "uiText": ui_text(root),
+                    "xml": ET.tostring(root, encoding="unicode"),
+                }, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
             raise RuntimeError(
-                "Menu closed while searching for " + needle + "; current UI=" + ui_text(root)[-1800:]
+                "Menu closed while searching for " + needle
+                + "; stableClosedSamples=" + str(MENU_CLOSED_STABLE_SAMPLES)
+                + "; current UI=" + ui_text(root)[-1800:]
+                + "; evidence=screenshots/" + evidence_path.name
             )
         scroll_view = _menu_scroll_view(root, needle)
         bounds = tuple(int(value) for value in re.findall(r"-?\d+", scroll_view.attrib.get("bounds", "")))
@@ -17290,8 +18434,29 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
         time.sleep(0.65)
 
     root = ui_tree(observation_chain_item=needle)
-    if not menu_is_open(root):
-        raise RuntimeError("Menu closed at the end of bounded menu scroll lookup: " + needle)
+    final_menu_state, root, final_menu_samples = wait_for_menu_observation_until_decisive(
+        root, needle, menu_deadline, tracker=menu_tracker, target=needle + ":final",
+        expected_state="open",
+    )
+    if final_menu_state != "open":
+        evidence_path = out / "menu-closed-confirmed-during-scroll.json"
+        evidence_path.write_text(
+            json.dumps({
+                "classification": "FAIL_ASSERT",
+                "reason": "menu-closed-confirmed-stable-at-final-observation",
+                "target": needle,
+                "stableClosedSamples": MENU_CLOSED_STABLE_SAMPLES,
+                "samples": final_menu_samples[-12:],
+                "uiText": ui_text(root),
+                "xml": ET.tostring(root, encoding="unicode"),
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError(
+            "Menu closed at the end of bounded menu scroll lookup: " + needle
+            + "; stableClosedSamples=" + str(MENU_CLOSED_STABLE_SAMPLES)
+            + "; evidence=screenshots/" + evidence_path.name
+        )
     scroll_view = _menu_scroll_view(root, needle)
     bounds = tuple(int(value) for value in re.findall(r"-?\d+", scroll_view.attrib.get("bounds", "")))
     screen_size = parse_wm_size(adb("shell", "wm", "size"))

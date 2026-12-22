@@ -52,11 +52,16 @@ jobs:
             .github/scripts/navigation_revision_advance_contract.py \
             .github/scripts/dock_page_host_preflight.py \
             .github/scripts/animation_scale_restore.py \
-            .github/scripts/acceptance_readiness_marker_preflight.py
+            .github/scripts/acceptance_readiness_marker_preflight.py \
+            .github/scripts/menu_state_observation_policy.py \
+            .github/scripts/menu_state_contract_preflight.py
 
       - name: Validate Gradle watchdog Bash syntax
         shell: bash
         run: bash -n .github/scripts/run-gradle-with-watchdog.sh
+
+      - name: Test menu state classifier and AST mutations before build
+        run: python3 .github/scripts/menu_state_contract_preflight.py
 
       - name: Execute embedded readiness-marker AtomicFile preflight
         run: python3 .github/scripts/acceptance_readiness_marker_preflight.py
@@ -1285,7 +1290,8 @@ jobs:
               "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS",
               "app_view_owner_probe_attempt_timeout",
               "require_app_view_owner_probe_attempt_policy",
-              "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+              "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
+              "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
               "Owner probe attempt count exceeded",
               "Owner probe retry backoff guard exceeds attempt cap",
               "Owner probe attempt budget bypassed",
@@ -1297,9 +1303,21 @@ jobs:
               "require_app_view_owner_probe_contract",
               "menu_transition_observation_plan",
               "menu-transition-ui-automator-not-allowed",
-              "menu_transition_policy = member(policy_source,",
+              "def mutate_menu_transition_member(",
+              "duplicate-anchor-decoy",
+              "duplicate-in-scope-anchor",
+              "_read_app_view_snapshot_metadata_with_retry",
+              "APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS",
+              "per-attempt-timeout-reserve",
+              "retry-backoff-reserve",
+              "metadata-path-must-bind-live-request-nonce",
+              "mutate_metadata_callsite_deadline",
+              "[acceptance][app-view-metadata-read-fixtures] PASS",
+              "menu_transition_policy = member(\n        policy_source,",
               "def require_menu_transition_policy(actual):",
               "require_menu_transition_policy(menu_transition_policy)",
+              "require_menu_transition_policy(planner_policy)",
+              "menu transition policy binding mutation was accepted",
               "mutate_unique_while_test",
               "shouldRetryAppliedWindowLiftObservation",
               "shouldPrioritizeInitialGeometrySettle",
@@ -1384,6 +1402,15 @@ jobs:
               "adb(\"shell\", \"input\", \"tap\", str(x), str(y))",
               "wait_for_menu_state(False, timeout=10.0)",
               "def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):",
+              "def wait_for_menu_observation_until_decisive(",
+              "MenuStateObservationTracker()",
+              "MENU_CLOSED_STABLE_SAMPLES",
+              "menu_closed_evidence_signature(",
+              "menu-title-only-transition-poll",
+              "menu-partial-snapshot-deadline-exhausted",
+              "menu_transition_deadline_outcome(last_state, stable_state)",
+              "mutate_menu_transition_ast_member(",
+              "AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
               "menu_scroll_vertical_gesture(",
               "menu_scroll_reset_progress_for_direction(",
               "menu_action_target_center(",
@@ -1657,10 +1684,31 @@ jobs:
               "def menu_transition_observation_plan(",
               "def policy_ast_mutation_if_test(",
               "menu-transition-floor",
-              "len(policy_mutations_rejected) != 27",
-              "policy-mutations=27/27 exact-live-policy-match/correct-contract-rejection;",
+              "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
+              "fast-Activity-transition-poll=11/12",
+              "persistent-no-owner-fail-closed",
+              "len(policy_mutations_rejected) != 28",
+              "policy-mutations=28/28 exact-live-policy-match/correct-contract-rejection;",
               "app_view_snapshot_progress_timeout(legacy_menu_progress_remaining) is None",
           )
+          menu_state_policy = Path(".github/scripts/menu_state_observation_policy.py").read_text(encoding="utf-8")
+          menu_state_policy_contract = (
+              "MENU_CLOSED_STABLE_SAMPLES = 2",
+              "class MenuStateObservationTracker:",
+              "title-only-menu-is-unknown",
+              "stable-closed-observations=2",
+              "partial-menu-deadline-fail-closed",
+              "menu_transition_deadline_outcome",
+              "menu-state-mutations=3/3",
+          )
+          missing_menu_state_policy = [
+              item for item in menu_state_policy_contract if item not in menu_state_policy
+          ]
+          if missing_menu_state_policy:
+              raise SystemExit(
+                  "Menu transition policy/fixture contract is incomplete: "
+                  + repr(missing_menu_state_policy)
+              )
           missing_policy_contract = [item for item in policy_contract if item not in policy]
           if missing_policy_contract:
               raise SystemExit("Menu observation policy/mutation contract is incomplete: " + repr(missing_policy_contract))
