@@ -136,20 +136,37 @@ def contract_violations(source):
     functions = {
         node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    marker_details = functions.get("startup_page_marker_details")
-    marker_source = ast.get_source_segment(source, marker_details) if marker_details else ""
-    if not marker_source or '"home_copyright"' not in marker_source or "© Nông Quang Vinh" not in marker_source:
-        return ("startup-home-copyright-extractor-missing",)
-    active_home = functions.get("start_page_is_active")
-    active_home_source = ast.get_source_segment(source, active_home) if active_home else ""
-    if "© Nông Quang Vinh" not in active_home_source:
-        return ("startup-home-copyright-active-page-gate-missing",)
     wait = functions.get("wait_for_start_page_until_ready")
     if wait is None:
         return ("startup-readiness-wait-function-missing",)
     app_calls = _calls(wait, "application_ui_tree_snapshot")
     if len(app_calls) != 1:
         return ("startup-requires-app-owned-snapshot",)
+
+    # Inspect the actual AST literals rather than source quote style. ast.unparse()
+    # normalizes quotes, so text matching '"home_copyright"' falsely reported this
+    # invariant as broken for unrelated runtime mutations.
+    marker_details = functions.get("startup_page_marker_details")
+    home_copyright_entries = [
+        (key, value)
+        for node in ast.walk(marker_details) if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values)
+        if isinstance(key, ast.Constant) and key.value == "home_copyright"
+    ] if marker_details else []
+    has_copyright_literal = bool(marker_details) and any(
+        isinstance(node, ast.Constant) and node.value == "© Nông Quang Vinh"
+        for node in ast.walk(marker_details)
+    )
+    if len(home_copyright_entries) != 1 or not has_copyright_literal:
+        return ("startup-home-copyright-extractor-missing",)
+
+    active_home = functions.get("start_page_is_active")
+    has_active_copyright_gate = bool(active_home) and any(
+        isinstance(node, ast.Constant) and node.value == "© Nông Quang Vinh"
+        for node in ast.walk(active_home)
+    )
+    if not has_active_copyright_gate:
+        return ("startup-home-copyright-active-page-gate-missing",)
     if not any(
         keyword.arg == "require_web_dom" and isinstance(keyword.value, ast.Constant)
         and keyword.value.value is True for keyword in app_calls[0].keywords
@@ -308,6 +325,32 @@ def _mutate_call(source, function_name, predicate, mutate):
     return ast.unparse(tree)
 
 
+def _remove_dict_entry(source, function_name, key_name):
+    tree = ast.parse(source)
+    scopes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    ]
+    if len(scopes) != 1:
+        raise AssertionError("startup dict mutation expected one scope " + function_name)
+    entries = [
+        (dictionary, index)
+        for dictionary in ast.walk(scopes[0]) if isinstance(dictionary, ast.Dict)
+        for index, key in enumerate(dictionary.keys)
+        if isinstance(key, ast.Constant) and key.value == key_name
+    ]
+    if len(entries) != 1:
+        raise AssertionError(
+            "startup dict mutation expected one " + key_name
+            + " entry in " + function_name + "; actualMatches=" + str(len(entries))
+        )
+    dictionary, index = entries[0]
+    del dictionary.keys[index]
+    del dictionary.values[index]
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
 def run_mutation_fixtures(source):
     def replace_keyword_value(call, keyword_name, expression):
         matches = [item for item in call.keywords if item.arg == keyword_name]
@@ -356,6 +399,43 @@ def run_mutation_fixtures(source):
                 label + " escaped startup runtime contract; actual=" + repr(observed)
                 + "; expected=" + repr(expected)
             )
+
+    copyright_extractor_mutant = _remove_dict_entry(
+        source, "startup_page_marker_details", "home_copyright"
+    )
+    copyright_extractor_actual = contract_violations(copyright_extractor_mutant)
+    copyright_extractor_expected = "startup-home-copyright-extractor-missing"
+    print(
+        "[preflight][startup-runtime-mutation] label=remove-home-copyright-extractor "
+        + " actual=" + repr(copyright_extractor_actual)
+        + " expected=" + repr(copyright_extractor_expected),
+        flush=True,
+    )
+    if not any(item.startswith(copyright_extractor_expected) for item in copyright_extractor_actual):
+        raise AssertionError(
+            "Removing the home_copyright extractor entry escaped startup runtime contract; "
+            + "actual=" + repr(copyright_extractor_actual)
+        )
+
+    active_copyright_mutant = _mutate_string_literal(
+        source,
+        "start_page_is_active",
+        "© Nông Quang Vinh",
+        "NQV Browser",
+    )
+    active_copyright_actual = contract_violations(active_copyright_mutant)
+    active_copyright_expected = "startup-home-copyright-active-page-gate-missing"
+    print(
+        "[preflight][startup-runtime-mutation] label=remove-home-copyright-active-page-gate "
+        + " actual=" + repr(active_copyright_actual)
+        + " expected=" + repr(active_copyright_expected),
+        flush=True,
+    )
+    if not any(item.startswith(active_copyright_expected) for item in active_copyright_actual):
+        raise AssertionError(
+            "Removing the active-home copyright gate escaped startup runtime contract; "
+            + "actual=" + repr(active_copyright_actual)
+        )
 
     window_mutant = _mutate_string_literal(
         source,
@@ -541,7 +621,7 @@ def main():
     print(
         "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; visible hero copyright/extractor HTML/CSS mutations; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
-        "policy mutations=15/15 runtime mutations=8/8",
+        "policy mutations=15/15 runtime mutations=10/10 (app-owned+copyright AST mutations=2/2)",
         flush=True,
     )
 

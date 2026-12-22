@@ -1617,9 +1617,12 @@ jobs:
               "replace-window-displays-with-windows-list",
               "replace-live-pidof-with-receiver-cache",
               "force-live-pidof-success",
-              "policy mutations=15/15 runtime mutations=8/8",
+              "policy mutations=15/15 runtime mutations=10/10 (app-owned+copyright AST mutations=2/2)",
               "home_hero_branding_violations",
               "startup-home-copyright-extractor-missing",
+              "startup-home-copyright-active-page-gate-missing",
+              "remove-home-copyright-extractor",
+              "remove-home-copyright-active-page-gate",
               "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )
