@@ -10482,6 +10482,28 @@ def _test_ui_observation_budget_1071():
         "Menu destination deadline must stay function-scoped",
         menu_scroll_contract_reason("tap_single_point_and_dismiss"),
     )
+    mutated_menu_destination_baseline = mutate_exactly_once(
+        tap_menu_member,
+        "    wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    wait_for_menu_destination(label, destination_deadline, 0)\n",
+        "Menu destination must forward the per-tap dispatch baseline",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_destination_baseline, require_menu_action_route_contract,
+        "Menu destination must forward the per-tap dispatch baseline",
+        menu_scroll_contract_reason("tap_single_point_and_dismiss"),
+    )
+    mutated_menu_baseline_reader = mutate_exactly_once(
+        tap_menu_member,
+        "    baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)\n",
+        "    baseline_dispatch_id = 0\n",
+        "Menu destination must read the callback baseline before tap",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_baseline_reader, require_menu_action_route_contract,
+        "Menu destination must read the callback baseline before tap",
+        menu_scroll_contract_reason("tap_single_point_and_dismiss"),
+    )
 
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
     # checks. Each mutation must change exactly one code block and preserve its error tag.
@@ -11101,6 +11123,8 @@ def _test_ui_observation_budget_1071():
         "Menu tap bypasses measured viewport",
         "Menu destination dispatch must be unconditional",
         "Menu destination deadline must stay function-scoped",
+        "Menu destination must forward the per-tap dispatch baseline",
+        "Menu destination must read the callback baseline before tap",
         "Stale process owner",
         "Activity instance",
         "Stale active tab",
@@ -11142,9 +11166,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 63 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 65 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 63 unique live-source mutations: "
+            "Harness mutation matrix must reject all 65 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -11158,7 +11182,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=63; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=65; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "

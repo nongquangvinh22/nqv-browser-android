@@ -1855,6 +1855,47 @@ def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
     )
 
 
+def mutate_tap_menu_action_ast(source: str, mutation: str) -> str:
+    """Mutate only the live tap_menu_action AST, never an earlier fixture literal."""
+    tree = ast.parse(source)
+    tap_functions = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "tap_menu_action"
+    ]
+    if len(tap_functions) != 1:
+        raise AssertionError("AST baseline mutation expected one live tap_menu_action")
+    tap_action = tap_functions[0]
+
+    if mutation == "destination-baseline-forwarding":
+        destination_calls = [
+            node for node in ast.walk(tap_action)
+            if isinstance(node, ast.Call)
+            and named(node.func, "wait_for_menu_destination")
+        ]
+        if len(destination_calls) != 1 or len(destination_calls[0].args) != 3:
+            raise AssertionError("AST destination-baseline mutation expected one three-argument live call")
+        destination_calls[0].args[2] = ast.copy_location(
+            ast.Constant(value=0), destination_calls[0].args[2]
+        )
+    elif mutation == "baseline-reader-assignment":
+        baseline_reader_assignments = [
+            node for node in tap_action.body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and named(node.targets[0], "baseline_dispatch_id")
+        ]
+        if len(baseline_reader_assignments) != 1:
+            raise AssertionError("AST baseline-reader mutation expected one direct live assignment")
+        baseline_reader_assignments[0].value = ast.copy_location(
+            ast.Constant(value=0), baseline_reader_assignments[0].value
+        )
+    else:
+        raise AssertionError("Unknown tap_menu_action AST mutation: " + repr(mutation))
+
+    return ast.unparse(ast.fix_missing_locations(tree))
+
+
 def run_destination_dispatch_contract_mutations(source: str) -> None:
     removed_dispatch_wait = source.replace(
         "dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)",
@@ -1878,10 +1919,8 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     ):
         raise AssertionError("Removing action-specific idempotent skip policy escaped mutation")
 
-    baseline_not_forwarded = source.replace(
-        "wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)",
-        "wait_for_menu_destination(label, destination_deadline, 0)",
-        1,
+    baseline_not_forwarded = mutate_tap_menu_action_ast(
+        source, "destination-baseline-forwarding"
     )
     if (
         baseline_not_forwarded == source
@@ -1889,10 +1928,8 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     ):
         raise AssertionError("Replacing the per-tap callback baseline with a constant escaped mutation")
 
-    removed_baseline = source.replace(
-        "baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)",
-        "baseline_dispatch_id = 0",
-        1,
+    removed_baseline = mutate_tap_menu_action_ast(
+        source, "baseline-reader-assignment"
     )
     if (
         removed_baseline == source
@@ -1989,6 +2026,12 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
                 "Removing the exact " + diagnostic + " callback terminal marker escaped mutation"
             )
 
+    print(
+        "[preflight][menu-destination-dispatch-mutations] PASS fresh dispatch wait; "
+        "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
+        "stale ID rejection; typed failed/rejected markers; mutations=8/8",
+        flush=True,
+    )
 
 
 def main() -> None:
