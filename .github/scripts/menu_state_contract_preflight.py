@@ -618,6 +618,7 @@ def main() -> None:
     run_embedded_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
 
+    menu_scroll_tree = ast.parse(MENU_SCROLL_POLICY.read_text(encoding="utf-8"))
     menu_scroll_binding_violations = direct_call_binding_violations(menu_scroll_tree)
     if menu_scroll_binding_violations:
         raise AssertionError(
