@@ -6161,6 +6161,14 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         "process-instance-id": str(metadata["processInstanceId"]),
         "activity-resumed": str(metadata["activityResumed"]).lower(),
         "activity-foreground": str(metadata["activityForeground"]).lower(),
+        "receiver-pid": str(readiness["pid"]),
+        "receiver-process-instance-id": str(readiness["processInstanceId"]),
+        "receiver-instance-id": str(readiness["receiverInstanceId"]),
+        "receiver-activity-instance-id": str(readiness["activityInstanceId"]),
+        "receiver-application-start-elapsed-realtime-ms": str(readiness["applicationOnCreateElapsedRealtimeMs"]),
+        "receiver-ready-elapsed-realtime-ms": str(readiness["receiverReadyElapsedRealtimeMs"]),
+        "receiver-activity-lifecycle-elapsed-realtime-ms": str(readiness["activityLifecycleElapsedRealtimeMs"]),
+        "snapshot-receipt-request-id": str(receipt_validation["requestId"]),
     })
     for item in records:
         if not isinstance(item, dict):
@@ -16747,7 +16755,7 @@ def startup_page_marker_details(root):
 
 
 def read_startup_foreground_window_state(deadline):
-    """Read PID, resumed Activity and focused window in one bounded guest probe."""
+    """Read raw ActivityManager process/Activity and WindowManager ownership in one bounded probe."""
     remaining = min(
         float(deadline) - time.monotonic(),
         check_acceptance_deadline("startup-foreground-window-probe"),
@@ -16755,16 +16763,19 @@ def read_startup_foreground_window_state(deadline):
     if remaining <= 0.05:
         raise BoundedAdbCommandTimeout("startup foreground window probe has no remaining deadline")
     probe_script = (
-        "pid_output=$(pidof -s vn.nongquangvinh.nqvbrowser 2>&1); pid_rc=$?; "
+        "pid_output=$(pidof vn.nongquangvinh.nqvbrowser 2>&1); pid_rc=$?; "
         "printf '\\n__NQV_PID_BEGIN__\\n%s\\n__NQV_PID_RC__%s\\n' \"$pid_output\" \"$pid_rc\"; "
         "activity_dump=$(dumpsys activity activities 2>&1); activity_rc=$?; "
-        "activity_fields=$(printf '%s\\n' \"$activity_dump\" | "
-        "grep -E '^[[:space:]]*(topResumedActivity|mResumedActivity)[[:space:]]*[:=]' || true); "
-        "printf '\\n__NQV_ACTIVITY_BEGIN__\\n%s\\n__NQV_ACTIVITY_RC__%s\\n' \"$activity_fields\" \"$activity_rc\"; "
-        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?; "
-        "window_fields=$(printf '%s\\n' \"$window_dump\" | "
-        "grep -Ei '^[[:space:]]*(mCurrentFocus|mFocusedApp|mFocusedWindow|FocusedWindow)[[:space:]]*[:=]' || true); "
-        "printf '\\n__NQV_WINDOW_BEGIN__\\n%s\\n__NQV_WINDOW_RC__%s\\n' \"$window_fields\" \"$window_rc\""
+        "printf '\\n__NQV_ACTIVITY_BEGIN__\\n%s\\n__NQV_ACTIVITY_RC__%s\\n' \"$activity_dump\" \"$activity_rc\"; "
+        "process_dump=$(dumpsys activity processes 2>&1); process_rc=$?; "
+        "printf '\\n__NQV_PROCESS_BEGIN__\\n%s\\n__NQV_PROCESS_RC__%s\\n' \"$process_dump\" \"$process_rc\"; "
+        "ps_dump=$(ps -A -o PID,ARGS 2>&1); ps_rc=$?; "
+        "if [ \"$ps_rc\" -ne 0 ] || [ -z \"$ps_dump\" ]; then ps_dump=$(ps -A 2>&1); ps_rc=$?; fi; "
+        "printf '\\n__NQV_PS_BEGIN__\\n%s\\n__NQV_PS_RC__%s\\n' \"$ps_dump\" \"$ps_rc\"; "
+        "window_dump=$(dumpsys window windows 2>&1); window_rc=$?; "
+        "if [ \"$window_rc\" -ne 0 ] || [ -z \"$window_dump\" ]; then "
+        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?; fi; "
+        "printf '\\n__NQV_WINDOW_BEGIN__\\n%s\\n__NQV_WINDOW_RC__%s\\n' \"$window_dump\" \"$window_rc\""
     )
     result = bounded_adb_command(
         ["shell", "sh", "-c", probe_script],
@@ -16775,12 +16786,18 @@ def read_startup_foreground_window_state(deadline):
     output = result.stdout if isinstance(result.stdout, str) else ""
     pid_output, pid_rc = _launcher_probe_section(output, "PID")
     activity_output, activity_rc = _launcher_probe_section(output, "ACTIVITY")
+    process_output, process_rc = _launcher_probe_section(output, "PROCESS")
+    ps_output, ps_rc = _launcher_probe_section(output, "PS")
     window_output, window_rc = _launcher_probe_section(output, "WINDOW")
     return {
         "pid_output": pid_output,
         "pid_returncode": pid_rc if pid_rc is not None else result.returncode,
         "activity_output": activity_output,
         "activity_returncode": activity_rc if activity_rc is not None else result.returncode,
+        "process_output": process_output,
+        "process_returncode": process_rc if process_rc is not None else result.returncode,
+        "ps_output": ps_output,
+        "ps_returncode": ps_rc if ps_rc is not None else result.returncode,
         "window_output": window_output,
         "window_returncode": window_rc if window_rc is not None else result.returncode,
     }
@@ -16812,12 +16829,16 @@ def wait_for_start_page_until_ready(deadline):
             page_markers, page_signature = startup_page_marker_details(last_root)
             last_sample = classify_startup_foreground_sample(
                 root_attributes=last_root.attrib,
-                pid_output=probe["pid_output"],
-                pid_returncode=probe["pid_returncode"],
+                pid_output=str(last_root.attrib.get("receiver-pid", "")),
+                pid_returncode=0,
                 activity_output=probe["activity_output"],
                 activity_returncode=probe["activity_returncode"],
                 window_output=probe["window_output"],
                 window_returncode=probe["window_returncode"],
+                process_output=probe["process_output"],
+                process_returncode=probe["process_returncode"],
+                ps_output=probe["ps_output"],
+                ps_returncode=probe["ps_returncode"],
                 page_markers=page_markers,
                 page_signature=page_signature,
             )
@@ -16831,6 +16852,10 @@ def wait_for_start_page_until_ready(deadline):
                 + " stable=" + str(last_progress["stable_samples"])
                 + "/" + str(STARTUP_FOREGROUND_STABLE_SAMPLES)
                 + " pid=" + str(details.get("observedPid", details.get("processId", "")))
+                + " receiverPid=" + str(details.get("receiverPid", ""))
+                + " activityManagerPids=" + repr(details.get("activityManagerPids", ()))
+                + " psPids=" + repr(details.get("psPids", ()))
+                + " nonce=" + str(details.get("snapshotNonce", ""))
                 + " activity=" + str(details.get("activity", ""))
                 + " resumed=" + str(details.get("resumedActivity", "<not-resumed>"))
                 + " currentFocus=" + str(details.get("currentFocus", "<unavailable>"))

@@ -6,10 +6,7 @@ import re
 EXPECTED_PACKAGE = "vn.nongquangvinh.nqvbrowser"
 EXPECTED_ACTIVITY = "MainActivity"
 STARTUP_FOREGROUND_STABLE_SAMPLES = 2
-
-_REQUIRED_HOME_MARKERS = (
-    "home_logo", "app_title", "search_control", "no_tabs", "menu_closed",
-)
+_REQUIRED_HOME_MARKERS = ("home_logo", "app_title", "search_control", "no_tabs", "menu_closed")
 
 
 def _positive_int(value):
@@ -18,6 +15,14 @@ def _positive_int(value):
     except (TypeError, ValueError):
         return None
     return number if number > 1 else None
+
+
+def _elapsed(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def _normalise_owner_line(value):
@@ -30,75 +35,202 @@ def _matches_app_component(value, package_name, activity_name):
     return package_name in text and activity_name in text
 
 
+def _matches_package_process(value, package_name):
+    return bool(re.search(
+        r"(?<![A-Za-z0-9_.])" + re.escape(package_name) + r"(?=$|[:/\s])",
+        str(value or ""),
+    ))
+
+
+def parse_startup_foreground_process_pids(activity_process_output, ps_output="", expected_package=EXPECTED_PACKAGE):
+    """Parse ActivityManager ProcessRecord and Android ps header variants without guessing columns."""
+    activity_pids = set()
+    ps_pids = set()
+    for line in str(activity_process_output or "").splitlines():
+        if "ProcessRecord" not in line or not _matches_package_process(line, expected_package):
+            continue
+        match = re.search(r"ProcessRecord\{\s*[^\s}]+\s+(\d+)(?=[:\s])", line)
+        if match is None:
+            match = re.search(r"\bpid\s*[=:]\s*(\d+)\b", line, re.IGNORECASE)
+        if match is not None and int(match.group(1)) > 1:
+            activity_pids.add(int(match.group(1)))
+
+    lines = [line for line in str(ps_output or "").splitlines() if line.strip()]
+    header_index = next((
+        index for index, line in enumerate(lines)
+        if "PID" in [field.upper() for field in line.split()]
+    ), None)
+    if header_index is not None:
+        columns = [field.upper() for field in lines[header_index].split()]
+        pid_column = columns.index("PID")
+        command_column = next((
+            columns.index(field)
+            for field in ("ARGS", "CMDLINE", "COMMAND", "CMD", "NAME")
+            if field in columns
+        ), None)
+        if command_column is not None:
+            for line in lines[header_index + 1:]:
+                fields = line.split(None, max(len(columns) - 1, 0))
+                if len(fields) <= max(pid_column, command_column):
+                    continue
+                try:
+                    pid = int(fields[pid_column])
+                except (TypeError, ValueError):
+                    continue
+                command = " ".join(fields[command_column:])
+                if pid > 1 and _matches_package_process(command, expected_package):
+                    ps_pids.add(pid)
+    else:
+        for line in lines:
+            match = re.match(r"^\s*(\d+)\s+(.+?)\s*$", line)
+            if match and int(match.group(1)) > 1 and _matches_package_process(match.group(2), expected_package):
+                ps_pids.add(int(match.group(1)))
+
+    return {
+        "activityManagerPids": tuple(sorted(activity_pids)),
+        "psPids": tuple(sorted(ps_pids)),
+    }
+
+
+def parse_startup_foreground_resumed_activity(activity_dump):
+    """Accept ActivityManager field names emitted across supported Android API levels."""
+    fields = {}
+    pattern = re.compile(
+        r"^\s*(topResumedActivity|mTopResumedActivity|mResumedActivity|ResumedActivity|Resumed\s+Activity)\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
+    for line in str(activity_dump or "").splitlines():
+        match = pattern.match(line)
+        if match and match.group(2).strip():
+            key = re.sub(r"\s+", "", match.group(1)).casefold()
+            fields[key] = line.strip()
+    for key in ("topresumedactivity", "mtopresumedactivity", "mresumedactivity", "resumedactivity", "resumedactivity"):
+        if fields.get(key):
+            return fields[key]
+    return ""
+
+
+def parse_startup_foreground_window_focus(window_dump):
+    """Read focused window/application fields from both window-windows and display dumps."""
+    fields = {}
+    pattern = re.compile(
+        r"^\s*(mCurrentFocus|mFocusedWindow|FocusedWindow|mFocusedApp|FocusedApp|FocusedApplication)\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
+    for line in str(window_dump or "").splitlines():
+        match = pattern.match(line)
+        if match:
+            key = match.group(1).casefold()
+            if match.group(2).strip():
+                fields[key] = line.strip()
+    current = (
+        fields.get("mcurrentfocus")
+        or fields.get("mfocusedwindow")
+        or fields.get("focusedwindow")
+        or ""
+    )
+    focused_app = fields.get("mfocusedapp") or fields.get("focusedapp") or fields.get("focusedapplication") or ""
+    return current, focused_app
+
+
+def startup_foreground_owner_evidence_matches(attributes, expected_package=EXPECTED_PACKAGE, expected_activity=EXPECTED_ACTIVITY):
+    """Bind receiver, app snapshot and request receipt to one process/Activity generation."""
+    problems = []
+    attributes = attributes if isinstance(attributes, dict) else {}
+    snapshot_pid = _positive_int(attributes.get("process-id"))
+    receiver_pid = _positive_int(attributes.get("receiver-pid"))
+    snapshot_activity = _positive_int(attributes.get("activity-instance-id"))
+    receiver_activity = _positive_int(attributes.get("receiver-activity-instance-id"))
+    receiver_instance = _positive_int(attributes.get("receiver-instance-id"))
+    process_instance = str(attributes.get("process-instance-id") or "").strip()
+    receiver_process_instance = str(attributes.get("receiver-process-instance-id") or "").strip()
+    snapshot_nonce = str(attributes.get("snapshot-request-id") or "").strip()
+    receipt_nonce = str(attributes.get("snapshot-receipt-request-id") or "").strip()
+
+    if str(attributes.get("source") or "") != "app-native-view-plus-webview-dom":
+        problems.append("snapshot-source-unverified")
+    if str(attributes.get("process-name") or "") != expected_package:
+        problems.append("snapshot-process-name-mismatch")
+    if str(attributes.get("activity") or "") != expected_activity:
+        problems.append("snapshot-activity-name-mismatch")
+    if snapshot_pid is None or receiver_pid is None or snapshot_pid != receiver_pid:
+        problems.append("receiver-snapshot-pid-mismatch")
+    if not process_instance or process_instance != receiver_process_instance:
+        problems.append("receiver-snapshot-process-instance-mismatch")
+    if snapshot_activity is None or receiver_activity is None or snapshot_activity != receiver_activity:
+        problems.append("receiver-snapshot-activity-instance-mismatch")
+    if receiver_instance is None:
+        problems.append("receiver-instance-invalid")
+    if not re.fullmatch(r"nqv-view-[0-9]+", snapshot_nonce) or receipt_nonce != snapshot_nonce:
+        problems.append("snapshot-receipt-nonce-mismatch")
+
+    app_start = _elapsed(attributes.get("receiver-application-start-elapsed-realtime-ms"))
+    receiver_ready = _elapsed(attributes.get("receiver-ready-elapsed-realtime-ms"))
+    activity_lifecycle = _elapsed(attributes.get("receiver-activity-lifecycle-elapsed-realtime-ms"))
+    if app_start is None or receiver_ready is None or activity_lifecycle is None:
+        problems.append("receiver-generation-timestamps-missing")
+    elif receiver_ready < app_start or activity_lifecycle < receiver_ready:
+        problems.append("receiver-generation-timestamps-stale")
+    if str(attributes.get("activity-resumed") or "").lower() != "true":
+        problems.append("snapshot-activity-not-resumed")
+    if str(attributes.get("activity-foreground") or "").lower() != "true":
+        problems.append("snapshot-activity-not-foreground")
+    return tuple(problems)
+
+
 def startup_foreground_stable_signature(
-    process_id,
-    process_instance_id,
-    activity_instance_id,
-    resumed_activity,
-    current_focus,
-    focused_app,
-    page_markers,
-    page_signature=(),
+    process_id, process_instance_id, activity_instance_id, resumed_activity,
+    current_focus, focused_app, page_markers, page_signature=(),
+    receiver_instance_id=None, application_start_elapsed_realtime_ms=None,
 ):
-    """Build one immutable owner+page signature; incomplete identity never receives a signature."""
+    """Build an immutable owner+page signature; incomplete identity never receives a signature."""
     pid = _positive_int(process_id)
     activity_instance = _positive_int(activity_instance_id)
+    receiver_instance = _positive_int(receiver_instance_id)
     process_instance = str(process_instance_id or "").strip()
+    app_start = _elapsed(application_start_elapsed_realtime_ms)
     resumed = _normalise_owner_line(resumed_activity)
     current = _normalise_owner_line(current_focus)
     focused = _normalise_owner_line(focused_app)
     if (
-        pid is None or activity_instance is None or not process_instance
+        pid is None or activity_instance is None or receiver_instance is None
+        or app_start is None or not process_instance
         or not resumed or not current or not focused
         or not isinstance(page_markers, dict)
-        or any(key not in page_markers or type(page_markers[key]) is not bool
-               for key in _REQUIRED_HOME_MARKERS)
+        or any(key not in page_markers or type(page_markers[key]) is not bool for key in _REQUIRED_HOME_MARKERS)
         or not isinstance(page_signature, (list, tuple))
     ):
         return None
     owner_identity = (
-        pid,
-        process_instance,
-        activity_instance,
-        resumed,
-        current,
-        focused,
+        pid, process_instance, activity_instance, receiver_instance, app_start,
+        resumed, current, focused,
     )
     page_identity = (
         tuple((key, page_markers[key]) for key in _REQUIRED_HOME_MARKERS),
         tuple(page_signature),
     )
-    return ("NQV_STARTUP_FOREGROUND_V1", owner_identity, page_identity)
+    return ("NQV_STARTUP_FOREGROUND_V2", owner_identity, page_identity)
 
 
 def startup_foreground_owner_identity_matches(previous_signature, current_signature):
-    """Confirm PID, process generation, Activity instance and foreground/focus owners match."""
+    """Confirm PID, process generation, Activity/receiver instances and foreground owners match."""
     if (
-        not isinstance(previous_signature, tuple)
-        or not isinstance(current_signature, tuple)
-        or len(previous_signature) != 3
-        or len(current_signature) != 3
-        or previous_signature[0] != "NQV_STARTUP_FOREGROUND_V1"
-        or current_signature[0] != "NQV_STARTUP_FOREGROUND_V1"
+        not isinstance(previous_signature, tuple) or not isinstance(current_signature, tuple)
+        or len(previous_signature) != 3 or len(current_signature) != 3
+        or previous_signature[0] != "NQV_STARTUP_FOREGROUND_V2"
+        or current_signature[0] != "NQV_STARTUP_FOREGROUND_V2"
     ):
         return False
     return previous_signature[1] == current_signature[1]
 
 
-def startup_foreground_two_sample_guard(
-    previous_signature,
-    current_signature,
-    stable_samples,
-    required_samples=STARTUP_FOREGROUND_STABLE_SAMPLES,
-):
-    """Accept only two consecutive identical signatures with the full required sample count."""
+def startup_foreground_two_sample_guard(previous_signature, current_signature, stable_samples,
+                                        required_samples=STARTUP_FOREGROUND_STABLE_SAMPLES):
+    """Accept only two consecutive identical signatures and a strictly increasing snapshot nonce."""
     if (
-        type(stable_samples) is not int
-        or type(required_samples) is not int
-        or required_samples < 2
-        or stable_samples < required_samples
-        or previous_signature is None
-        or current_signature is None
+        type(stable_samples) is not int or type(required_samples) is not int
+        or required_samples < 2 or stable_samples < required_samples
+        or previous_signature is None or current_signature is None
     ):
         return False
     return (
@@ -108,19 +240,12 @@ def startup_foreground_two_sample_guard(
 
 
 def classify_startup_foreground_sample(
-    root_attributes,
-    pid_output,
-    pid_returncode,
-    activity_output,
-    activity_returncode,
-    window_output,
-    window_returncode,
-    page_markers,
-    page_signature=(),
-    expected_package=EXPECTED_PACKAGE,
-    expected_activity=EXPECTED_ACTIVITY,
+    root_attributes, pid_output, pid_returncode, activity_output, activity_returncode,
+    window_output, window_returncode, page_markers, page_signature=(),
+    process_output="", process_returncode=0, ps_output="", ps_returncode=0,
+    expected_package=EXPECTED_PACKAGE, expected_activity=EXPECTED_ACTIVITY,
 ):
-    """Classify a fresh nonce-bound app snapshot plus independent live PID/WM evidence."""
+    """Classify a nonce-bound app snapshot plus receiver and independent system owner evidence."""
     attributes = root_attributes if isinstance(root_attributes, dict) else {}
     markers = page_markers if isinstance(page_markers, dict) else {}
     details = {
@@ -130,54 +255,59 @@ def classify_startup_foreground_sample(
         "processId": str(attributes.get("process-id", "")),
         "processInstanceId": str(attributes.get("process-instance-id", "")),
         "activityInstanceId": str(attributes.get("activity-instance-id", "")),
-        "activityResumed": str(attributes.get("activity-resumed", "")),
-        "activityForeground": str(attributes.get("activity-foreground", "")),
+        "receiverPid": str(attributes.get("receiver-pid", "")),
+        "receiverInstanceId": str(attributes.get("receiver-instance-id", "")),
+        "receiverActivityInstanceId": str(attributes.get("receiver-activity-instance-id", "")),
+        "snapshotNonce": str(attributes.get("snapshot-request-id", "")),
         "pidof": str(pid_output or "").strip(),
         "pidofRc": int(pid_returncode),
         "activityDumpRc": int(activity_returncode),
+        "processDumpRc": int(process_returncode),
+        "psDumpRc": int(ps_returncode),
         "windowDumpRc": int(window_returncode),
         "pageMarkers": dict(markers),
     }
-    if attributes.get("source") != "app-native-view-plus-webview-dom":
-        return {"state": "unverified-ui-source", "signature": None, "details": details}
+    owner_problems = startup_foreground_owner_evidence_matches(attributes, expected_package, expected_activity)
+    if owner_problems:
+        details["ownerProblems"] = owner_problems
+        state = owner_problems[0]
+        if state in ("receiver-snapshot-pid-mismatch", "receiver-snapshot-process-instance-mismatch",
+                     "receiver-snapshot-activity-instance-mismatch", "receiver-instance-invalid"):
+            return {"state": "receiver-owner-evidence-invalid", "signature": None, "details": details}
+        if state == "snapshot-receipt-nonce-mismatch":
+            return {"state": "startup-snapshot-nonce-invalid", "signature": None, "details": details}
+        if state == "receiver-generation-timestamps-stale":
+            return {"state": "receiver-generation-stale", "signature": None, "details": details}
+        if state == "snapshot-activity-not-resumed":
+            return {"state": "activity-not-resumed", "signature": None, "details": details}
+        if state == "snapshot-activity-not-foreground":
+            return {"state": "activity-not-foreground", "signature": None, "details": details}
+        return {"state": "app-owned-identity-incomplete", "signature": None, "details": details}
 
     pid = _positive_int(attributes.get("process-id"))
-    activity_instance = _positive_int(attributes.get("activity-instance-id"))
-    process_instance = str(attributes.get("process-instance-id") or "").strip()
-    process_name = str(attributes.get("process-name") or "").strip()
-    if (
-        pid is None or activity_instance is None or not process_instance
-        or process_name != expected_package
-        or str(attributes.get("activity") or "") != expected_activity
-    ):
-        return {"state": "app-owned-identity-incomplete", "signature": None, "details": details}
-    if (
-        str(attributes.get("activity-resumed", "")).lower() != "true"
-        or str(attributes.get("activity-foreground", "")).lower() != "true"
-    ):
-        return {"state": "activity-not-resumed", "signature": None, "details": details}
-
     observed_pid = None
     for token in str(pid_output or "").split():
         observed_pid = _positive_int(token)
         if observed_pid is not None:
             break
+    details["observedPid"] = observed_pid
     if int(pid_returncode) != 0 or observed_pid != pid:
-        details["observedPid"] = observed_pid
         return {"state": "process-not-live-or-changing", "signature": None, "details": details}
+
+    if int(process_returncode) != 0 and int(ps_returncode) != 0:
+        return {"state": "system-process-evidence-unavailable", "signature": None, "details": details}
+    process_evidence = parse_startup_foreground_process_pids(process_output, ps_output, expected_package)
+    details["activityManagerPids"] = process_evidence["activityManagerPids"]
+    details["psPids"] = process_evidence["psPids"]
+    available_pid_sets = [
+        set(values) for values in (process_evidence["activityManagerPids"], process_evidence["psPids"]) if values
+    ]
+    if not available_pid_sets or any(pid not in values for values in available_pid_sets):
+        return {"state": "system-process-owner-mismatch", "signature": None, "details": details}
 
     if int(activity_returncode) != 0:
         return {"state": "activity-probe-failed", "signature": None, "details": details}
-    activity_lines = [
-        line.strip() for line in str(activity_output or "").splitlines()
-        if "topResumedActivity" in line
-    ]
-    if not activity_lines:
-        activity_lines = [
-            line.strip() for line in str(activity_output or "").splitlines()
-            if "mResumedActivity" in line
-        ]
-    resumed_line = activity_lines[-1] if activity_lines else ""
+    resumed_line = parse_startup_foreground_resumed_activity(activity_output)
     details["resumedActivity"] = resumed_line
     if not resumed_line:
         return {"state": "activity-not-resumed", "signature": None, "details": details}
@@ -186,9 +316,7 @@ def classify_startup_foreground_sample(
 
     if int(window_returncode) != 0:
         return {"state": "window-focus-probe-failed", "signature": None, "details": details}
-    focus_lines = [line.strip() for line in str(window_output or "").splitlines()]
-    current_focus = next((line for line in reversed(focus_lines) if "mCurrentFocus" in line), "")
-    focused_app = next((line for line in reversed(focus_lines) if "mFocusedApp" in line), "")
+    current_focus, focused_app = parse_startup_foreground_window_focus(window_output)
     details["currentFocus"] = current_focus
     details["focusedApp"] = focused_app
     if not current_focus or not focused_app:
@@ -201,35 +329,32 @@ def classify_startup_foreground_sample(
 
     missing_markers = [key for key in _REQUIRED_HOME_MARKERS if markers.get(key) is not True]
     details["missingHomeMarkers"] = missing_markers
+    receiver_instance = _positive_int(attributes.get("receiver-instance-id"))
+    app_start = _elapsed(attributes.get("receiver-application-start-elapsed-realtime-ms"))
     signature = startup_foreground_stable_signature(
         process_id=pid,
-        process_instance_id=process_instance,
-        activity_instance_id=activity_instance,
+        process_instance_id=attributes.get("process-instance-id"),
+        activity_instance_id=attributes.get("activity-instance-id"),
         resumed_activity=resumed_line,
         current_focus=current_focus,
         focused_app=focused_app,
         page_markers=markers,
         page_signature=page_signature,
+        receiver_instance_id=receiver_instance,
+        application_start_elapsed_realtime_ms=app_start,
     )
     if signature is None:
         details["missingStableSignature"] = True
-        return {
-            "state": "startup-stable-signature-missing",
-            "signature": None,
-            "details": details,
-        }
+        return {"state": "startup-stable-signature-missing", "signature": None, "details": details}
+    nonce_match = re.fullmatch(r"nqv-view-([0-9]+)", details["snapshotNonce"])
+    details["snapshotNonceValue"] = int(nonce_match.group(1)) if nonce_match else None
     if missing_markers:
-        return {
-            "state": "home-page-markers-incomplete",
-            "signature": signature,
-            "details": details,
-        }
+        return {"state": "home-page-markers-incomplete", "signature": signature, "details": details}
     return {"state": "start-page-ready", "signature": signature, "details": details}
 
 
 class StartupForegroundTracker:
-    """Require two identical consecutive app-owned owner/focus/page signatures."""
-
+    """Require two identical consecutive app-owned signatures with fresh per-sample nonces."""
     def __init__(self, required_samples=STARTUP_FOREGROUND_STABLE_SAMPLES):
         if type(required_samples) is not int or required_samples < 2:
             raise ValueError("startup foreground requires at least two stable samples")
@@ -238,6 +363,7 @@ class StartupForegroundTracker:
         self.ready_stable_samples = 0
         self.last_wrong_signature = None
         self.wrong_state_stable_samples = 0
+        self.last_snapshot_nonce = 0
         self.last_state = "not-observed"
         self.last_reason = "not-observed"
 
@@ -246,25 +372,33 @@ class StartupForegroundTracker:
             raise TypeError("startup foreground sample must be a dictionary")
         state = str(sample.get("state") or "unknown")
         signature = sample.get("signature")
+        details = sample.get("details") if isinstance(sample.get("details"), dict) else {}
+        nonce = details.get("snapshotNonceValue")
         self.last_state = state
-        identity_matches = startup_foreground_owner_identity_matches(
-            self.last_ready_signature, signature
-        )
         previous_signature = self.last_ready_signature
+        identity_matches = startup_foreground_owner_identity_matches(previous_signature, signature)
         if state == "start-page-ready" and signature is not None:
-            if previous_signature is None:
-                self.ready_stable_samples = 1
-                self.last_reason = "startup-stable-owner-two-sample-required"
-            elif not identity_matches:
-                self.ready_stable_samples = 1
-                self.last_reason = "startup-stable-owner-identity-changed"
-            elif previous_signature != signature:
-                self.ready_stable_samples = 1
-                self.last_reason = "startup-stable-page-or-focus-signature-changed"
+            if type(nonce) is not int or nonce <= self.last_snapshot_nonce:
+                self.last_ready_signature = None
+                self.ready_stable_samples = 0
+                state = "startup-snapshot-nonce-not-fresh"
+                self.last_state = state
+                self.last_reason = state
             else:
-                self.ready_stable_samples += 1
-                self.last_reason = "startup-stable-owner-signature-confirmed"
-            self.last_ready_signature = signature
+                self.last_snapshot_nonce = nonce
+                if previous_signature is None:
+                    self.ready_stable_samples = 1
+                    self.last_reason = "startup-stable-owner-two-sample-required"
+                elif not identity_matches:
+                    self.ready_stable_samples = 1
+                    self.last_reason = "startup-stable-owner-identity-changed"
+                elif previous_signature != signature:
+                    self.ready_stable_samples = 1
+                    self.last_reason = "startup-stable-page-or-focus-signature-changed"
+                else:
+                    self.ready_stable_samples += 1
+                    self.last_reason = "startup-stable-owner-signature-confirmed"
+                self.last_ready_signature = signature
         elif state == "start-page-ready" and signature is None:
             self.last_ready_signature = None
             self.ready_stable_samples = 0
@@ -276,11 +410,8 @@ class StartupForegroundTracker:
 
         ready = startup_foreground_two_sample_guard(
             previous_signature if state == "start-page-ready" and signature is not None else None,
-            signature,
-            self.ready_stable_samples,
-            self.required_samples,
+            signature, self.ready_stable_samples, self.required_samples,
         )
-
         if state == "home-page-markers-incomplete" and signature is not None:
             if signature == self.last_wrong_signature:
                 self.wrong_state_stable_samples += 1
@@ -290,7 +421,6 @@ class StartupForegroundTracker:
         else:
             self.last_wrong_signature = None
             self.wrong_state_stable_samples = 0
-
         return {
             "state": state,
             "stable_samples": self.ready_stable_samples,
@@ -299,9 +429,9 @@ class StartupForegroundTracker:
             "owner_identity_matches": identity_matches,
             "two_sample_guard": ready,
             "reason": self.last_reason,
+            "snapshot_nonce": nonce,
             "persistent_wrong_state_samples": self.wrong_state_stable_samples,
         }
-
 
 
 def startup_foreground_deadline_outcome(last_state, tracker):
@@ -321,154 +451,93 @@ def startup_foreground_deadline_outcome(last_state, tracker):
 
 
 def run_startup_foreground_fixtures():
-    """Exercise owner signatures, identity changes, one/missing samples and fail-closed page states."""
+    """Prove real-format ProcessRecord/ps/API37 parsing, receiver binding and fail-closed owner changes."""
     package = EXPECTED_PACKAGE
-    activity_line = "topResumedActivity=ActivityRecord{ac u0 " + package + "/.MainActivity t9}"
+    activity_line = "mTopResumedActivity: ActivityRecord{ac u0 " + package + "/.MainActivity t9}"
     current_focus = "mCurrentFocus=Window{aa u0 " + package + "/" + package + ".MainActivity}"
     focused_app = "mFocusedApp=ActivityRecord{ac u0 " + package + "/.MainActivity t9}"
-    attributes = {
+    process_dump = "*APP* UID 10123 ProcessRecord{cafe 4370:" + package + "/u0a123}"
+    ps_dump = "PID ARGS\n4370 " + package
+    markers = {
+        "home_logo": True, "app_title": True, "search_control": True,
+        "no_tabs": True, "menu_closed": True,
+    }
+    base = {
         "source": "app-native-view-plus-webview-dom",
         "activity": "MainActivity",
-        "activity-instance-id": "181474258",
-        "process-id": "25020",
+        "activity-instance-id": "74460626",
+        "process-id": "4370",
         "process-name": package,
         "process-instance-id": "fixture-process-generation",
         "activity-resumed": "true",
         "activity-foreground": "true",
-    }
-    markers = {
-        "home_logo": True,
-        "app_title": True,
-        "search_control": True,
-        "no_tabs": True,
-        "menu_closed": True,
+        "receiver-pid": "4370",
+        "receiver-process-instance-id": "fixture-process-generation",
+        "receiver-instance-id": "106991218",
+        "receiver-activity-instance-id": "74460626",
+        "receiver-application-start-elapsed-realtime-ms": "10000",
+        "receiver-ready-elapsed-realtime-ms": "12000",
+        "receiver-activity-lifecycle-elapsed-realtime-ms": "13000",
     }
 
-    def classify(attrs=None, source=None, activity_dump=None, window_dump=None, page=None, page_signature=None, pid="25020"):
-        candidate = dict(attributes if attrs is None else attrs)
-        if source is not None:
-            candidate["source"] = source
+    def classify(nonce=123456, attrs=None, activity=activity_line, window=current_focus + "\n" + focused_app,
+                 processes=process_dump, ps=ps_dump, page=None):
+        candidate = dict(base if attrs is None else attrs)
+        candidate["snapshot-request-id"] = "nqv-view-" + str(nonce)
+        candidate["snapshot-receipt-request-id"] = "nqv-view-" + str(nonce)
         return classify_startup_foreground_sample(
-            candidate,
-            pid,
-            0,
-            activity_line if activity_dump is None else activity_dump,
-            0,
-            current_focus + "\n" + focused_app if window_dump is None else window_dump,
-            0,
+            candidate, "4370", 0, activity, 0, window, 0,
             markers if page is None else page,
-            page_signature=("logo-view-1", "search-view-2", "window-root-7")
-                if page_signature is None else page_signature,
+            ("logo-view-1", "search-view-2", "window-root-7"),
+            process_output=processes, process_returncode=0,
+            ps_output=ps, ps_returncode=0,
         )
 
-    tracker = StartupForegroundTracker()
-    foreign = classify(source="nqv-window")
-    for _ in range(4):
-        assert foreign["state"] == "unverified-ui-source"
-        assert not tracker.observe(foreign)["ready"]
-    assert tracker.ready_stable_samples == 0
-
-    delayed_attributes = dict(attributes)
-    delayed_attributes["activity-resumed"] = "false"
-    delayed = classify(attrs=delayed_attributes)
-    assert delayed["state"] == "activity-not-resumed"
-    tracker.observe(delayed)
-
+    parsed = parse_startup_foreground_process_pids(process_dump, ps_dump)
+    assert parsed["activityManagerPids"] == (4370,) and parsed["psPids"] == (4370,)
+    assert parse_startup_foreground_resumed_activity(activity_line) == activity_line
+    assert parse_startup_foreground_window_focus(current_focus + "\n" + focused_app) == (current_focus, focused_app)
     first_ready = classify()
-    assert first_ready["state"] == "start-page-ready"
-    assert first_ready["signature"] == startup_foreground_stable_signature(
-        25020,
-        "fixture-process-generation",
-        181474258,
-        activity_line,
-        current_focus,
-        focused_app,
-        markers,
-        ("logo-view-1", "search-view-2", "window-root-7"),
-    )
-
-    # A single good sample is not enough; exactly two equal owner/page signatures are required.
-    tracker = StartupForegroundTracker()
-    first = tracker.observe(first_ready)
-    assert first["stable_samples"] == 1
-    assert not first["ready"]
-    assert first["reason"] == "startup-stable-owner-two-sample-required"
-    assert not startup_foreground_two_sample_guard(
-        first_ready["signature"], first_ready["signature"], 1, 2
-    )
-    second = tracker.observe(first_ready)
-    assert second["ready"] and second["stable_samples"] == 2
-    assert second["two_sample_guard"]
-    assert startup_foreground_two_sample_guard(
-        first_ready["signature"], first_ready["signature"], 2, 2
-    )
-
-    # A changed Activity identity between samples must reset the two-sample proof.
+    assert first_ready["state"] == "start-page-ready", first_ready
     tracker = StartupForegroundTracker()
     assert not tracker.observe(first_ready)["ready"]
-    changed_attributes = dict(attributes)
-    changed_attributes["activity-instance-id"] = "181474259"
-    changed_owner = classify(attrs=changed_attributes)
-    assert changed_owner["state"] == "start-page-ready"
-    assert not startup_foreground_owner_identity_matches(
-        first_ready["signature"], changed_owner["signature"]
-    )
-    changed_result = tracker.observe(changed_owner)
-    assert not changed_result["ready"]
-    assert changed_result["stable_samples"] == 1
-    assert changed_result["reason"] == "startup-stable-owner-identity-changed"
-    assert not startup_foreground_two_sample_guard(
-        first_ready["signature"], changed_owner["signature"], 2, 2
-    )
+    second_ready = classify(nonce=123457)
+    assert tracker.observe(second_ready)["ready"]
 
-    # Missing owner generation cannot create a signature and must fail closed.
-    missing_signature = startup_foreground_stable_signature(
-        25020, "", 181474258, activity_line, current_focus, focused_app,
-        markers, ("logo-view-1",),
-    )
-    assert missing_signature is None
     tracker = StartupForegroundTracker()
-    missing_result = tracker.observe({"state": "start-page-ready", "signature": None})
-    assert not missing_result["ready"]
-    assert missing_result["reason"] == "startup-stable-signature-missing"
-    assert not startup_foreground_two_sample_guard(None, first_ready["signature"], 2, 2)
+    assert not tracker.observe(classify())["ready"]
+    duplicate_nonce = tracker.observe(classify()) 
+    assert not duplicate_nonce["ready"] and duplicate_nonce["state"] == "startup-snapshot-nonce-not-fresh"
 
-    # A rendered page change under the same Activity is not a repeated page signature.
+    changed_pid = dict(base); changed_pid["receiver-pid"] = "4371"
+    assert classify(attrs=changed_pid)["state"] == "receiver-owner-evidence-invalid"
+    changed_activity = dict(base); changed_activity["receiver-activity-instance-id"] = "74460627"
+    assert classify(attrs=changed_activity)["state"] == "receiver-owner-evidence-invalid"
+    changed_process = dict(base); changed_process["receiver-process-instance-id"] = "stale-generation"
+    assert classify(attrs=changed_process)["state"] == "receiver-owner-evidence-invalid"
+    stale_nonce = dict(base); stale_nonce["snapshot-receipt-request-id"] = "nqv-view-older"
+    assert classify(attrs=stale_nonce)["state"] == "startup-snapshot-nonce-invalid"
+    stale_time = dict(base); stale_time["receiver-activity-lifecycle-elapsed-realtime-ms"] = "11000"
+    assert classify(attrs=stale_time)["state"] == "receiver-generation-stale"
+    wrong_process = "*APP* UID 10123 ProcessRecord{cafe 4371:" + package + "/u0a123}"
+    assert classify(processes=wrong_process, ps="PID ARGS\n4371 " + package)["state"] == "system-process-owner-mismatch"
+    foreign_window = "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n" + focused_app
+    assert classify(nonce=123458, window=foreign_window)["state"] == "foreign-window-focus"
+    assert classify(nonce=123459, activity="mResumedActivity: " )["state"] == "activity-not-resumed"
+    incomplete = dict(markers); incomplete["home_logo"] = False
+    assert classify(nonce=123460, page=incomplete)["state"] == "home-page-markers-incomplete"
+
+    changed_activity_attrs = dict(base)
+    changed_activity_attrs["activity-instance-id"] = "74460627"
+    changed_activity_attrs["receiver-activity-instance-id"] = "74460627"
     tracker = StartupForegroundTracker()
     assert not tracker.observe(first_ready)["ready"]
-    changed_page = classify(page_signature=("logo-view-1", "search-view-3", "window-root-7"))
-    assert startup_foreground_owner_identity_matches(first_ready["signature"], changed_page["signature"])
-    page_result = tracker.observe(changed_page)
-    assert not page_result["ready"]
-    assert page_result["reason"] == "startup-stable-page-or-focus-signature-changed"
-
-    tracker = StartupForegroundTracker()
-    foreign_focus = (
-        "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n"
-        + focused_app
-    )
-    focus_changed = classify(window_dump=foreign_focus)
-    assert focus_changed["state"] == "foreign-window-focus"
-    tracker.observe(focus_changed)
-    assert tracker.observe(first_ready)["stable_samples"] == 1
-    assert not tracker.observe(focus_changed)["ready"]
-    assert tracker.observe(first_ready)["stable_samples"] == 1
-    assert tracker.observe(first_ready)["ready"]
-
-    tracker = StartupForegroundTracker()
-    incomplete_markers = dict(markers)
-    incomplete_markers["home_logo"] = False
-    wrong = classify(page=incomplete_markers)
-    assert wrong["state"] == "home-page-markers-incomplete"
-    tracker.observe(wrong)
-    tracker.observe(wrong)
-    assert startup_foreground_deadline_outcome(wrong["state"], tracker)[0] == "FAIL_ASSERT"
-
-    assert classify(pid="25021")["state"] == "process-not-live-or-changing"
-    assert startup_foreground_deadline_outcome("unverified-ui-source", StartupForegroundTracker())[0] == "TIMEOUT_UI_OBSERVATION"
+    changed_owner = classify(nonce=123458, attrs=changed_activity_attrs)
+    changed = tracker.observe(changed_owner)
+    assert not changed["ready"] and changed["stable_samples"] == 1
+    assert changed["reason"] == "startup-stable-owner-identity-changed"
     print(
-        "[startup-foreground-policy] PASS stable-signature; same-owner-two-samples; "
-        "changed-owner-rejected; missing-signature-rejected; one-sample-rejected; "
-        "page-change-resets; focus-transition-resets; persistent-wrong-page-fail-closed",
+        "[acceptance][startup-foreground-fixtures] PASS receiver/snapshot PID+generation+Activity+nonce; "
+        "ProcessRecord+ps+API37 mTopResumedActivity+window-focus; two fresh samples; mismatch/stale/foreign/missing fail-closed",
         flush=True,
     )

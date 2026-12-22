@@ -1550,7 +1550,15 @@ jobs:
               "startup_foreground_owner_identity_matches(previous_signature, current_signature)",
               "startup-stable-owner-identity-changed",
               "startup-stable-signature-missing",
-              "startup-stable-owner-two-sample-required",
+              "def parse_startup_foreground_process_pids(",
+              "def parse_startup_foreground_resumed_activity(",
+              "def parse_startup_foreground_window_focus(",
+              "mTopResumedActivity",
+              "def startup_foreground_owner_evidence_matches(",
+              "receiver-snapshot-pid-mismatch",
+              "snapshot-receipt-nonce-mismatch",
+              "startup-snapshot-nonce-not-fresh",
+              "ProcessRecord",
           )
           startup_preflight_contract = (
               "def policy_contract_violations(source):",
@@ -1562,6 +1570,13 @@ jobs:
               "remove-stable-owner-identity-guard",
               "remove-two-sample-guard-call",
               "run_policy_mutation_fixtures(policy_source)",
+              "startup-foreground-api37-resumed-parser-missing",
+              "startup-foreground-receiver-pid-binding-missing",
+              "startup-foreground-snapshot-nonce-freshness-missing",
+              "remove-process-pid-parser",
+              "remove-API37-resumed-parser",
+              "remove-receiver-owner-binding",
+              "policy mutations=5/5 runtime mutations=5/5",
               "run_mutation_fixtures(embedded)",
           )
           missing_startup_policy = [item for item in startup_policy_contract if item not in startup_foreground_policy]
