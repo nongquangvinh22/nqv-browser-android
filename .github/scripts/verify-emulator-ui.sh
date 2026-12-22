@@ -9632,8 +9632,12 @@ def _test_ui_observation_budget_1071():
                 "extracted code path, found " + str(count)
             )
         mutated = actual.replace(token, replacement, 1)
-        if mutated == actual or token in mutated:
-            raise AssertionError(label + " mutation did not apply completely at its intended source location")
+        # A negative fixture may intentionally retain the original statement as a nested
+        # child (for example, wrapping an unconditional dispatch in an if). The unique
+        # source-token check above identifies the edit location; substring absence is
+        # therefore not a valid mutation-completion condition.
+        if mutated == actual:
+            raise AssertionError(label + " mutation did not change the live extracted code path")
         return mutated
 
     def replace_ast_source_node(actual, node, replacement):
