@@ -320,6 +320,7 @@ from startup_foreground_preflight import (
     run_mutation_fixtures as run_startup_foreground_runtime_mutations,
     run_policy_mutation_fixtures,
 )
+from menu_state_observation_policy import menu_unknown_stagnation_outcome
 from menu_state_contract_preflight import (
     contract as menu_transition_contract_violations,
     run_embedded_mutation_fixtures,

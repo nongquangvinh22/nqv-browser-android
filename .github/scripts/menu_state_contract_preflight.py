@@ -113,14 +113,35 @@ def contract(source: str) -> tuple[str, ...]:
     ):
         return ("menu-wait-observation-callsite-keyword-only-missing",)
     helper_imports = [
-        alias.name for node in tree.body
+        alias for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "menu_state_observation_policy"
         for alias in node.names
     ]
-    if "menu_transition_deadline_outcome" not in helper_imports:
+    if not any(alias.name == "menu_transition_deadline_outcome" and alias.asname is None
+               for alias in helper_imports):
         return ("menu-deadline-outcome-helper-not-imported",)
-    if "menu_unknown_stagnation_outcome" not in helper_imports:
+    stagnation_imports = [
+        alias for alias in helper_imports
+        if alias.name == "menu_unknown_stagnation_outcome" and alias.asname is None
+    ]
+    if len(stagnation_imports) != 1:
         return ("menu-unknown-stagnation-helper-not-imported",)
+    try:
+        policy_tree = ast.parse(POLICY.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError) as error:
+        return ("menu-unknown-stagnation-policy-source-invalid:" + str(error),)
+    policy_exports = [
+        node for node in policy_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "menu_unknown_stagnation_outcome"
+    ]
+    if len(policy_exports) != 1:
+        return ("menu-unknown-stagnation-policy-export-missing",)
+    stagnation_calls = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.Call) and named(node.func, "menu_unknown_stagnation_outcome")
+    ]
+    if len(stagnation_calls) != 1:
+        return ("menu-unknown-stagnation-guard-missing",)
     wait_source = ast.get_source_segment(source, wait) or ""
     observer_source = ast.get_source_segment(source, observer) or ""
     scroll_source = ast.get_source_segment(source, scroll) or ""
@@ -480,6 +501,29 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
     return changed
 
 
+def mutate_stagnation_import(source: str, mode: str) -> str:
+    tree = ast.parse(source)
+    matches = [
+        (node, alias)
+        for node in tree.body if isinstance(node, ast.ImportFrom)
+        and node.module == "menu_state_observation_policy"
+        for alias in node.names if alias.name == "menu_unknown_stagnation_outcome"
+    ]
+    if len(matches) != 1:
+        raise AssertionError("stagnation import mutation expected one exact policy import")
+    statement, alias = matches[0]
+    if mode == "remove":
+        statement.names.remove(alias)
+        if not statement.names:
+            tree.body.remove(statement)
+    elif mode == "rename":
+        alias.asname = "menu_unknown_stagnation_outcome_renamed"
+    else:
+        raise AssertionError("unknown stagnation import mutation: " + mode)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
 def expect_rejected(source: str, function_name: str, kind: str, expected: str) -> None:
     observed = contract(mutate_embedded(source, function_name, kind))
     if not any(reason.startswith(expected) for reason in observed):
@@ -513,6 +557,12 @@ def run_embedded_mutation_fixtures(source: str) -> None:
     )
     for function_name, kind, expected_reason in mutations:
         expect_rejected(source, function_name, kind, expected_reason)
+
+    for label, mode in (("remove-helper-import", "remove"), ("rename-helper-import-alias", "rename")):
+        observed = contract(mutate_stagnation_import(source, mode))
+        expected = "menu-unknown-stagnation-helper-not-imported"
+        if not any(reason.startswith(expected) for reason in observed):
+            raise AssertionError(label + " escaped the menu helper binding contract; observed=" + repr(observed))
 
 
 def run_live_scroll_menu_target_fixture(source: str) -> None:
@@ -674,7 +724,7 @@ def main() -> None:
         "[preflight][menu-state-contract] PASS live-classifier-title-only-mutation; "
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
-        "AST-mutations=12/12; live-scroll-menu-target-call=PASS",
+        f"AST-mutations=13/13; helper-import-mutations=2/2; live-scroll-menu-target-call=PASS",
         flush=True,
     )
 

@@ -27,6 +27,8 @@ REQUIRED_EMULATOR_APP_SOURCES = {
     "app/src/debug/assets/nqv-browser-fixture.html",
 }
 MENU_SCROLL_POLICY_SOURCE_PATH = Path(".github/scripts/menu_scroll_policy.py")
+MENU_UNKNOWN_POLICY_SOURCE_PATH = Path(".github/scripts/menu_state_observation_policy.py")
+MENU_UNKNOWN_HELPER_NAME = "menu_unknown_stagnation_outcome"
 
 
 def emulator_app_source_path_errors(harness_path):
@@ -540,6 +542,203 @@ def self_test():
     return []
 
 
+
+def menu_unknown_runtime_binding_contract_errors(embedded_source, policy_source, label):
+    """Require one direct runtime import, one policy export, and one intended caller."""
+    try:
+        embedded_tree = ast.parse(embedded_source, filename=label + ":embedded-menu-runtime")
+        policy_tree = ast.parse(policy_source, filename=label + ":menu-policy")
+    except SyntaxError as error:
+        return [f"{label}: menu helper binding source could not parse: {error}"]
+
+    errors = []
+    policy_exports = [
+        node for node in policy_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == MENU_UNKNOWN_HELPER_NAME
+    ]
+    if len(policy_exports) != 1:
+        errors.append(
+            f"{label}: {MENU_UNKNOWN_HELPER_NAME} must be exported exactly once by "
+            f"menu_state_observation_policy.py; found {len(policy_exports)}"
+        )
+
+    direct_imports = [
+        alias for statement in embedded_tree.body
+        if isinstance(statement, ast.ImportFrom)
+        and statement.module == "menu_state_observation_policy"
+        for alias in statement.names
+        if alias.name == MENU_UNKNOWN_HELPER_NAME and alias.asname is None
+    ]
+    if len(direct_imports) != 1:
+        errors.append(
+            f"{label}: embedded menu runtime must directly import "
+            f"{MENU_UNKNOWN_HELPER_NAME} exactly once without renaming; found {len(direct_imports)}"
+        )
+
+    observers = [
+        node for node in embedded_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "wait_for_menu_observation_until_decisive"
+    ]
+    if len(observers) != 1:
+        errors.append(
+            f"{label}: embedded menu runtime must define exactly one "
+            "wait_for_menu_observation_until_decisive"
+        )
+    else:
+        calls = [
+            node for node in ast.walk(observers[0])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == MENU_UNKNOWN_HELPER_NAME
+        ]
+        if len(calls) != 1:
+            errors.append(
+                f"{label}: wait_for_menu_observation_until_decisive must call "
+                f"{MENU_UNKNOWN_HELPER_NAME} exactly once; found {len(calls)}"
+            )
+    return errors
+
+
+def menu_unknown_runtime_binding_mutation_self_test(policy_path, snippets):
+    """Prove import, export, and caller renames are caught by the workflow preflight."""
+    errors = []
+    try:
+        policy_source = policy_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"Menu helper binding self-test could not read live policy: {error}"]
+
+    candidates = [
+        snippet for snippet in snippets
+        if f"{MENU_UNKNOWN_HELPER_NAME}(tracker.unknown_stagnant_samples)" in snippet.source
+    ]
+    if len(candidates) != 1:
+        return [
+            "Menu helper binding self-test expected exactly one embedded runtime caller; "
+            f"found {len(candidates)}"
+        ]
+    runtime = candidates[0]
+    label = runtime.filename + f":line-{runtime.line}"
+    live_errors = menu_unknown_runtime_binding_contract_errors(
+        runtime.source, policy_source, label
+    )
+    if live_errors:
+        return live_errors
+
+    def unparse(tree):
+        ast.fix_missing_locations(tree)
+        return ast.unparse(tree) + "\n"
+
+    def remove_import(source):
+        tree = ast.parse(source)
+        matches = [
+            (statement, alias)
+            for statement in tree.body if isinstance(statement, ast.ImportFrom)
+            and statement.module == "menu_state_observation_policy"
+            for alias in statement.names
+            if alias.name == MENU_UNKNOWN_HELPER_NAME
+        ]
+        if len(matches) != 1:
+            raise AssertionError("menu helper missing-import mutation expected one exact import")
+        statement, alias = matches[0]
+        statement.names.remove(alias)
+        if not statement.names:
+            tree.body.remove(statement)
+        return unparse(tree)
+
+    def rename_import(source):
+        tree = ast.parse(source)
+        aliases = [
+            alias
+            for statement in tree.body if isinstance(statement, ast.ImportFrom)
+            and statement.module == "menu_state_observation_policy"
+            for alias in statement.names if alias.name == MENU_UNKNOWN_HELPER_NAME
+        ]
+        if len(aliases) != 1:
+            raise AssertionError("menu helper alias mutation expected one exact import")
+        aliases[0].asname = MENU_UNKNOWN_HELPER_NAME + "_renamed"
+        return unparse(tree)
+
+    def rename_export(source):
+        tree = ast.parse(source)
+        exports = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == MENU_UNKNOWN_HELPER_NAME
+        ]
+        if len(exports) != 1:
+            raise AssertionError("menu helper export mutation expected one exact definition")
+        exports[0].name = MENU_UNKNOWN_HELPER_NAME + "_renamed"
+        return unparse(tree)
+
+    def rename_caller(source):
+        tree = ast.parse(source)
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == MENU_UNKNOWN_HELPER_NAME
+        ]
+        if len(calls) != 1:
+            raise AssertionError("menu helper caller mutation expected one exact call")
+        calls[0].func.id = MENU_UNKNOWN_HELPER_NAME + "_renamed"
+        return unparse(tree)
+
+    mutations = (
+        ("missing-import", remove_import(runtime.source), policy_source, "must directly import"),
+        ("renamed-import-alias", rename_import(runtime.source), policy_source, "must directly import"),
+        ("renamed-policy-export", runtime.source, rename_export(policy_source), "must be exported exactly once"),
+        ("renamed-runtime-caller", rename_caller(runtime.source), policy_source,
+         "must call menu_unknown_stagnation_outcome exactly once"),
+    )
+    for mutation, embedded_source, mutated_policy, expected in mutations:
+        observed = menu_unknown_runtime_binding_contract_errors(
+            embedded_source, mutated_policy, label + ":" + mutation
+        )
+        if not any(expected in error for error in observed):
+            errors.append(
+                f"Menu helper binding mutation {mutation!r} escaped cross-file contract: {observed!r}"
+            )
+
+    missing_import_lint = lint(
+        Snippet(runtime.filename, runtime.line, "menu-helper-missing-import-mutation",
+                mutations[0][1])
+    )
+    if not any(f"undefined name '{MENU_UNKNOWN_HELPER_NAME}'" in item
+               for item in missing_import_lint):
+        errors.append("Removing the menu helper import did not produce the expected Pyflakes undefined-name diagnostic")
+
+    renamed_alias_lint = lint(
+        Snippet(runtime.filename, runtime.line, "menu-helper-renamed-import-mutation",
+                mutations[1][1])
+    )
+    if not any(f"undefined name '{MENU_UNKNOWN_HELPER_NAME}'" in item
+               for item in renamed_alias_lint):
+        errors.append("Renaming the menu helper import alias did not produce the expected Pyflakes undefined-name diagnostic")
+
+    renamed_caller_lint = lint(
+        Snippet(runtime.filename, runtime.line, "menu-helper-renamed-caller-mutation",
+                mutations[3][1])
+    )
+    if not any(f"undefined name '{MENU_UNKNOWN_HELPER_NAME}_renamed'" in item
+               for item in renamed_caller_lint):
+        errors.append("Renaming the menu helper caller did not produce the expected Pyflakes undefined-name diagnostic")
+
+    positive_runtime_lint = lint(
+        Snippet(runtime.filename, runtime.line, "live-menu-helper-runtime", runtime.source)
+    )
+    if any(f"undefined name '{MENU_UNKNOWN_HELPER_NAME}'" in item for item in positive_runtime_lint):
+        errors.append("Live embedded menu helper import still appears undefined to Pyflakes")
+
+    if not errors:
+        print(
+            "[preflight][menu-unknown-helper-bindings] PASS one policy export, one direct embedded "
+            "import, one observer caller; missing/import-alias/export/caller mutations rejected.",
+            flush=True,
+        )
+    return errors
+
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--paths", nargs="+", required=True)
@@ -579,6 +778,15 @@ def main():
     if MENU_SCROLL_POLICY_SOURCE_PATH in {Path(raw_path) for raw_path in args.paths}:
         errors.extend(menu_scroll_reject_helper_binding_mutation_self_test(MENU_SCROLL_POLICY_SOURCE_PATH))
 
+    required_menu_unknown_inputs = {
+        EMULATOR_HARNESS_SOURCE_PATH,
+        MENU_UNKNOWN_POLICY_SOURCE_PATH,
+    }
+    if required_menu_unknown_inputs.issubset({Path(raw_path) for raw_path in args.paths}):
+        errors.extend(menu_unknown_runtime_binding_mutation_self_test(
+            MENU_UNKNOWN_POLICY_SOURCE_PATH, snippets
+        ))
+
     required_launcher_inputs = {
         Path(".github/scripts/verify-emulator-ui.sh"),
         Path(".github/scripts/ui_observation_recovery.py"),
@@ -600,7 +808,7 @@ def main():
         "PYTHON PREFLIGHT PASS: "
         + str(len(snippets))
         + " embedded Python payload(s) compiled; checked undefined-name and unbound-local diagnostics, "
-        "module-level use-before-import ordering, launcher cross-module bindings, and preflight mutation self-tests."
+        "module-level use-before-import ordering, menu/launcher cross-module bindings, and preflight mutation self-tests."
     )
     for snippet in snippets:
         print(f"  PASS {snippet.filename}:{snippet.line} ({snippet.kind})")
