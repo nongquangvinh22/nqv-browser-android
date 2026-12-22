@@ -8748,6 +8748,16 @@ def _test_ui_observation_budget_1071():
             and isinstance(node.func, ast.Name)
             and node.func.id == "bounded_adb_command"
         ]
+        hidden_retry_reads = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "adb"
+        ]
+        if hidden_retry_reads:
+            raise AssertionError(
+                "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
+            )
         if (
             len(attempt_timeout_assignments) != 1
             or ast.dump(attempt_timeout_assignments[0].value, include_attributes=False)
@@ -8785,13 +8795,7 @@ def _test_ui_observation_budget_1071():
             and isinstance(node.func, ast.Name)
             and node.func.id == "bounded_adb_command"
         ]
-        hidden_retry_reads = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "adb"
-        ]
-        if len(one_shot_reads) != 1 or hidden_retry_reads:
+        if len(one_shot_reads) != 1:
             raise AssertionError(
                 "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
             )
@@ -10533,6 +10537,17 @@ def _test_ui_observation_budget_1071():
         "Owner probe hidden ADB retries",
         "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
     )
+    mutated_owner_probe_hidden_retry_side_call = mutate_exactly_once(
+        fallback_member,
+        "owner_result = bounded_adb_command(",
+        "adb([\"shell\", \"dumpsys\", \"activity\", \"activities\"], timeout=owner_timeout)\n            owner_result = bounded_adb_command(",
+        "Owner probe hidden ADB side retry",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_hidden_retry_side_call, require_app_view_owner_probe_contract,
+        "Owner probe hidden ADB side retry",
+        "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
+    )
 
     mutated_owner_probe_attempt_count = mutate_exactly_once(
         fallback_member,
@@ -10793,6 +10808,7 @@ def _test_ui_observation_budget_1071():
         "Empty hierarchy",
         "Owner probe hard deadline",
         "Owner probe hidden ADB retries",
+        "Owner probe hidden ADB side retry",
         "Owner probe attempt count exceeded",
         "Owner probe attempt budget bypassed",
         "Owner probe retry backoff unbounded",
@@ -10823,9 +10839,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 59 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 60 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 59 unique live-source mutations: "
+            "Harness mutation matrix must reject all 60 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -10839,7 +10855,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=59; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=60; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "

@@ -1236,8 +1236,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 59 unique live-source mutations",
-              "len(harness_mutations_rejected) != 59",
+              "all 60 unique live-source mutations",
+              "len(harness_mutations_rejected) != 60",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1279,6 +1279,7 @@ jobs:
               "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
               "Owner probe hard deadline",
               "Owner probe hidden ADB retries",
+              "Owner probe hidden ADB side retry",
               "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS",
               "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS",
               "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS",
