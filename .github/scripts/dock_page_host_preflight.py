@@ -169,12 +169,14 @@ def main() -> None:
         "fun disposeMenuGeometryObservation()",
         "fun removeMenuGeometryLayoutListener()",
         "fun failMenuGeometryObservation(reason: String, details: String)",
-        "MenuScrollLayoutPolicy.canAttemptWindowLift(",
-        "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(",
+        "MenuScrollLayoutPolicy.canAttemptScrollBottomInset(",
+        "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(",
         "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
         "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)",
-        "params.y = adjustedY.toInt()",
-        "window.attributes = params",
+        "MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(",
+        "sheet.setPadding(",
+        "adjustedSheetBottomPaddingPx",
+        "sheet.requestLayout()",
         "dialogDecor.requestLayout()",
         "override fun onGlobalLayout()",
         "removeMenuGeometryLayoutListener()",
@@ -183,14 +185,14 @@ def main() -> None:
         "val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)",
         "val scrollBottomPx = scrollLocation[1] + scroll.height",
         "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
-        "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
+        "MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(",
         "scroll.requestLayout()",
         "navigationInsetBottomPx",
         '"|scrollBottomPx=" + scrollBottomPx',
         '"|dockClearancePx=" + dockClearancePx',
         '"|dockClearanceRequiredPx=" + dockClearanceRequiredPx',
         '"|navigationInsetBottomPx=" + navigationInsetBottomPx',
-        "MENU_LAYOUT_CORRECTION_REQUESTED|attempt=",
+        "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
         "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
         "if (!geometryPassed) {",
         "android.util.Log.e(",
@@ -201,14 +203,14 @@ def main() -> None:
 
     # One static registration code site is re-executed by the callback-driven measurement loop.
     # The callback body is declared before the registration statement but runs only after the
-    # Window write has caused the next decor global-layout pass.
+    # sheet padding has caused the next decor global-layout pass.
     window_layout_index = menu_method.find("setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)")
     measure_function_index = menu_method.find("fun measureMenuGeometry()", window_layout_index)
     geometry_measure_index = menu_method.find(
         "MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)", measure_function_index
     )
     correction_branch_index = menu_method.find(
-        "if (windowLiftPx > 0 && MenuScrollLayoutPolicy.canAttemptWindowLift(", geometry_measure_index
+        "if (additionalInsetPx > 0 &&", geometry_measure_index
     )
     listener_object_index = menu_method.find(
         "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
@@ -217,15 +219,17 @@ def main() -> None:
     callback_index = menu_method.find("override fun onGlobalLayout()", listener_object_index)
     callback_remove_index = menu_method.find("removeMenuGeometryLayoutListener()", callback_index)
     callback_proof_index = menu_method.find(
-        "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(", callback_index
+        "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(", callback_index
     )
     callback_remeasure_index = menu_method.find("measureMenuGeometry()", callback_proof_index)
     listener_registration_index = menu_method.find(
         "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)", listener_object_index
     )
-    correction_y_index = menu_method.find("params.y = adjustedY.toInt()", listener_registration_index)
-    window_write_index = menu_method.find("window.attributes = params", correction_y_index)
-    request_layout_index = menu_method.find("dialogDecor.requestLayout()", window_write_index)
+    sheet_padding_index = menu_method.find("sheet.setPadding(", listener_registration_index)
+    sheet_padding_value_index = menu_method.find("adjustedSheetBottomPaddingPx", sheet_padding_index)
+    sheet_layout_index = menu_method.find("sheet.requestLayout()", sheet_padding_value_index)
+    scroll_layout_index = menu_method.find("scroll.requestLayout()", sheet_layout_index)
+    request_layout_index = menu_method.find("dialogDecor.requestLayout()", scroll_layout_index)
     geometry_log_index = menu_method.find(
         'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
         geometry_measure_index,
@@ -238,18 +242,20 @@ def main() -> None:
     if min(
         window_layout_index, measure_function_index, geometry_measure_index, correction_branch_index,
         listener_object_index, callback_index, callback_remove_index, callback_proof_index,
-        callback_remeasure_index, listener_registration_index, correction_y_index, window_write_index,
-        request_layout_index, geometry_log_index, invalid_branch_index, invalid_log_index
+        callback_remeasure_index, listener_registration_index, sheet_padding_index, sheet_padding_value_index,
+        sheet_layout_index, scroll_layout_index, request_layout_index, geometry_log_index, invalid_branch_index, invalid_log_index
     ) < 0:
-        fail("menu geometry must have a live measured Window correction and a fresh decor-layout proof")
+        fail("menu geometry must have a live measured ScrollView inset correction and a fresh decor-layout proof")
     if not (
         window_layout_index < measure_function_index < geometry_measure_index < correction_branch_index
         < listener_object_index < callback_index < callback_remove_index < callback_proof_index
-        < callback_remeasure_index < listener_registration_index < correction_y_index
-        < window_write_index < request_layout_index < geometry_log_index < invalid_branch_index
-        < invalid_log_index
+        < callback_remeasure_index < listener_registration_index < sheet_padding_index
+        < sheet_padding_value_index < sheet_layout_index < scroll_layout_index < request_layout_index < geometry_log_index
+        < invalid_branch_index < invalid_log_index
     ):
-        fail("menu listener object/callback/register/y/Window-write/fresh-measure ordering is invalid")
+        fail("menu listener callback/register/sheet-padding/layout/fresh-measure ordering is invalid")
+    if "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method or "window.attributes = params" in menu_method:
+        fail("menu measured correction must not fall back to WindowManager y-offset writes")
     # All three initial-observation entry points converge on one idempotent,
     # deadline-bounded settle gate. The animation callback must request fresh
     # layout and publish an explicit completion state; only the gate may measure.
@@ -472,8 +478,8 @@ def main() -> None:
         )
     if menu_method.count("dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)") != 1:
         fail("menu must use one dynamic per-correction global-layout registration callsite")
-    if menu_method.count("MenuScrollLayoutPolicy.requiredWindowLiftPx(") != 1:
-        fail("menu Dialog must calculate one exact measured dock-window correction")
+    if menu_method.count("MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(") != 1:
+        fail("menu Dialog must calculate one exact measured ScrollView inset correction")
     if "scroll.post menuMeasure@{" in menu_method:
         fail("menu geometry must use completed decor layout, not post-only remeasurement")
 
@@ -502,11 +508,13 @@ def main() -> None:
         fail("menu geometry listener/deadline cleanup must cover complete, error and dismiss")
 
     required_menu_layout_policy = (
-        "const val MAX_WINDOW_LIFT_ATTEMPTS = 4",
+        "const val MAX_SCROLL_BOTTOM_INSET_ATTEMPTS = 4",
         "const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L",
-        "correctionCount in 0 until MAX_WINDOW_LIFT_ATTEMPTS",
+        "correctionCount in 0 until MAX_SCROLL_BOTTOM_INSET_ATTEMPTS",
         "elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS",
-        "fun acceptsAppliedWindowLift(",
+        "fun canAttemptScrollBottomInset(",
+        "fun acceptsAppliedScrollBottomInset(",
+        "fun shouldRetryAppliedScrollBottomInsetObservation(",
         "fun canMeasureInitialGeometry(",
         "layoutReady && animationStarted && animationFinished",
         "fun hasStableInitialGeometry(",
@@ -520,7 +528,7 @@ def main() -> None:
     )
     missing_menu_layout_policy = [item for item in required_menu_layout_policy if item not in menu_scroll_policy]
     if missing_menu_layout_policy:
-        fail("menu Window correction policy is incomplete or unbounded: " + repr(missing_menu_layout_policy))
+        fail("menu ScrollView inset policy is incomplete or unbounded: " + repr(missing_menu_layout_policy))
 
     required_menu_policy = (
         "const val CONTENT_BOTTOM_CLEARANCE_DP = 32",
@@ -540,8 +548,10 @@ def main() -> None:
         "scrollHeightPx <= sheetHeightPx",
         "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
         "const val DOCK_CLEARANCE_DP = 16",
-        "fun requiredWindowLiftPx(",
+        "fun requiredScrollBottomInsetPx(",
         "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
+        "fun correctedSheetBottomPaddingPx(",
+        "correctedPadding <= Int.MAX_VALUE.toLong()",
         "dockClearanceRequiredPx >= 1",
         "navigationInsetBottomPx >= 0",
         "acceptsMenuDockClearance(scrollBottomPx, dockTopPx, dockClearanceRequiredPx)",
@@ -557,14 +567,15 @@ def main() -> None:
         "menuAtEndCanRevealLastRowWithoutClippingItsBottom",
         "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
         "menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds",
-        "menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates",
-        "menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted",
-        "menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds",
+        "menuScrollBottomInsetUsesActualDockTopAndNavigationInsetCoordinates",
+        "menuScrollBottomInsetMustBeAppliedBeforeFreshGeometryIsAccepted",
+        "menuScrollBottomInsetCorrectionHasFiniteAttemptAndDeadlineBounds",
         "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
         "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation",
         "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples",
         "initialGeometrySettleStopsAtDeadline",
-        "menuRejectsFifteenPixelDockOverlapAndComputesExactLift",
+        "menuRejectsFifteenPixelDockOverlapAndAddsExactMeasuredSheetInset",
+        "correctedSheetBottomPaddingRejectsNegativeAndOverflowingValues",
     )
     missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_test_fixtures)
     if missing_menu_tests:
@@ -577,16 +588,20 @@ def main() -> None:
         "hasStableInitialGeometry(\"bounds-A\", \"bounds-A\", 1)",
         "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
         "shouldRetryInitialGeometrySettle(1_500, 1_500, false)",
-        "requiredWindowLiftPx(menuBottomPx, dockTopPx, requiredClearancePx)",
-        "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
-        "requiredWindowLiftPx(2115, 2114, requiredGap)",
-        "requiredWindowLiftPx(2129, 2114, requiredGap)",
-        "requiredWindowLiftPx(2129, 2144, requiredGap)",
-        "acceptsAppliedWindowLift(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx)",
-        "acceptsAppliedWindowLift(beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx)",
-        "canAttemptWindowLift(3, 1_499)",
-        "canAttemptWindowLift(4, 0)",
-        "requiredWindowLiftPx(scrollBottomPx, gestureInsetDockTopPx, 44)",
+        "requiredScrollBottomInsetPx(beforeScrollBottomPx, dockTopPx, requiredClearancePx)",
+        "MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(",
+        "requiredScrollBottomInsetPx(2115, 2114, requiredGap)",
+        "requiredScrollBottomInsetPx(2129, 2114, requiredGap)",
+        "requiredScrollBottomInsetPx(2129, 2144, requiredGap)",
+        "MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(",
+        "currentSheetBottomPaddingPx, additionalInsetPx",
+        "            87,",
+        "correctedSheetBottomPaddingRejectsNegativeAndOverflowingValues",
+        "acceptsAppliedScrollBottomInset(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx)",
+        "acceptsAppliedScrollBottomInset(beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx)",
+        "canAttemptScrollBottomInset(3, 1_499)",
+        "canAttemptScrollBottomInset(4, 0)",
+        "requiredScrollBottomInsetPx(scrollBottomPx, gestureInsetDockTopPx, 44)",
         "acceptsMenuDockClearance(2129, 2180, 44)",
         "dockClearancePx = -1",
         "dockClearancePx = 43",
