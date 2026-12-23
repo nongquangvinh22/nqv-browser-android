@@ -2080,6 +2080,192 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     )
 
 
+def startup_settings_pointer_flow_violations(source: str) -> tuple[str, ...]:
+    """Require the startup Settings press capture to use the live measured menu target."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("startup-settings-press-flow-syntax:" + str(error),)
+
+    def call_of(statement: ast.stmt, name: str) -> ast.Call | None:
+        if (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and named(statement.value.func, name)
+        ):
+            return statement.value
+        return None
+
+    def literal(node: ast.AST, expected: object) -> bool:
+        return isinstance(node, ast.Constant) and node.value == expected
+
+    menu_open_markers = [
+        index for index, statement in enumerate(tree.body)
+        if (
+            (call := call_of(statement, "capture")) is not None
+            and call.args and literal(call.args[0], "47-native-toolbar-menu-open.png")
+        )
+    ]
+    if len(menu_open_markers) != 1:
+        return ("startup-settings-press-flow-unique-menu-open-marker",)
+
+    marker_index = menu_open_markers[0]
+    flow = tree.body[marker_index + 1:marker_index + 4]
+    if len(flow) != 3:
+        return ("startup-settings-press-route-incomplete",)
+
+    resolve_statement, pointer_statement, tap_statement = flow
+    if not (
+        isinstance(resolve_statement, ast.Assign)
+        and len(resolve_statement.targets) == 1
+        and isinstance(resolve_statement.targets[0], ast.Tuple)
+        and len(resolve_statement.targets[0].elts) == 2
+        and named(resolve_statement.targets[0].elts[0], "settings_press_point")
+        and named(resolve_statement.targets[0].elts[1], "_")
+        and isinstance(resolve_statement.value, ast.Call)
+        and named(resolve_statement.value.func, "scroll_menu_until_visible")
+        and resolve_statement.value.args
+        and literal(resolve_statement.value.args[0], "Cài đặt")
+        and {
+            keyword.arg: keyword.value
+            for keyword in resolve_statement.value.keywords
+            if keyword.arg is not None
+        }.get("max_swipes") is not None
+        and literal({
+            keyword.arg: keyword.value
+            for keyword in resolve_statement.value.keywords
+            if keyword.arg is not None
+        }["max_swipes"], 16)
+        and literal({
+            keyword.arg: keyword.value
+            for keyword in resolve_statement.value.keywords
+            if keyword.arg is not None
+        }.get("exact_only"), True)
+        and literal({
+            keyword.arg: keyword.value
+            for keyword in resolve_statement.value.keywords
+            if keyword.arg is not None
+        }.get("return_observation"), True)
+    ):
+        return ("startup-settings-press-route-incomplete",)
+
+    pointer_call = call_of(pointer_statement, "capture_pointer_press")
+    if not (
+        pointer_call is not None
+        and len(pointer_call.args) >= 2
+        and literal(pointer_call.args[0], "Cài đặt")
+        and literal(pointer_call.args[1], "48-menu-settings-liquid-touch-pressed.png")
+        and any(
+            keyword.arg == "point" and named(keyword.value, "settings_press_point")
+            for keyword in pointer_call.keywords
+        )
+    ):
+        return ("startup-settings-press-route-incomplete",)
+
+    tap_call = call_of(tap_statement, "tap")
+    if not (tap_call is not None and tap_call.args and literal(tap_call.args[0], "Cài đặt")):
+        return ("startup-settings-press-route-incomplete",)
+
+    try:
+        helper = _function(tree, "capture_pointer_press")
+    except AssertionError:
+        return ("startup-settings-pointer-helper-missing",)
+    helper_parameters = [argument.arg for argument in helper.args.args]
+    if not helper_parameters or helper_parameters[-1] != "point":
+        return ("startup-settings-pointer-helper-does-not-accept-resolved-point",)
+    if (
+        not helper.args.defaults
+        or not isinstance(helper.args.defaults[-1], ast.Constant)
+        or helper.args.defaults[-1].value is not None
+    ):
+        return ("startup-settings-pointer-point-default-must-preserve-generic-lookup",)
+
+    optional_lookup_branches = [
+        node for node in ast.walk(helper)
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and named(node.test.left, "point")
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.Is)
+            and len(node.test.comparators) == 1
+            and literal(node.test.comparators[0], None)
+        )
+    ]
+    locate_calls = [
+        node for node in ast.walk(helper)
+        if isinstance(node, ast.Call) and named(node.func, "locate")
+    ]
+    if (
+        len(optional_lookup_branches) != 1
+        or len(locate_calls) != 1
+        or locate_calls[0] not in set(ast.walk(optional_lookup_branches[0]))
+    ):
+        return ("startup-settings-pointer-helper-must-use-resolved-point-without-second-lookup",)
+
+    held_calls = [
+        node for node in ast.walk(helper)
+        if isinstance(node, ast.Call) and named(node.func, "capture_held_coordinates")
+    ]
+    def point_index(node: ast.AST, index: int) -> bool:
+        return (
+            isinstance(node, ast.Subscript)
+            and named(node.value, "point")
+            and literal(node.slice, index)
+        )
+    if not (
+        len(held_calls) == 1
+        and len(held_calls[0].args) >= 3
+        and point_index(held_calls[0].args[0], 0)
+        and point_index(held_calls[0].args[1], 1)
+    ):
+        return ("startup-settings-pointer-helper-must-hold-the-resolved-center",)
+    return ()
+
+
+def run_startup_settings_pointer_flow_mutations(source: str) -> None:
+    """Prove that bypassing scroll resolution or its exact point is rejected."""
+    tree = ast.parse(source)
+    markers = [
+        index for index, statement in enumerate(tree.body)
+        if (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and named(statement.value.func, "capture")
+            and statement.value.args
+            and isinstance(statement.value.args[0], ast.Constant)
+            and statement.value.args[0].value == "47-native-toolbar-menu-open.png"
+        )
+    ]
+    if len(markers) != 1:
+        raise AssertionError("startup Settings flow mutation could not bind its unique menu-open marker")
+    resolve_statement = tree.body[markers[0] + 1]
+    lines = source.splitlines()
+    without_scroll = "\n".join(
+        lines[:resolve_statement.lineno - 1] + lines[resolve_statement.end_lineno:]
+    )
+    violations = startup_settings_pointer_flow_violations(without_scroll)
+    if "startup-settings-press-route-incomplete" not in violations:
+        raise AssertionError(
+            "Removing startup scroll_menu_until_visible escaped the Settings press-flow mutation: "
+            + repr(violations)
+        )
+
+    without_resolved_point = source.replace(
+        "point=settings_press_point",
+        "point=None",
+        1,
+    )
+    if without_resolved_point == source:
+        raise AssertionError("Resolved Settings point mutation did not change the live harness source")
+    violations = startup_settings_pointer_flow_violations(without_resolved_point)
+    if "startup-settings-press-route-incomplete" not in violations:
+        raise AssertionError(
+            "Discarding the measured Settings center escaped the pointer-flow mutation: "
+            + repr(violations)
+        )
+
+
 def main() -> None:
     if (not HARNESS.is_file() or not POLICY.is_file() or
             not MENU_SCROLL_POLICY.is_file() or not MAIN_ACTIVITY.is_file()):
@@ -2099,6 +2285,10 @@ def main() -> None:
     if route_helper_violations:
         raise AssertionError("menu action route acceptance helper is stale: " + repr(route_helper_violations))
     run_menu_action_route_acceptance_mutations(embedded)
+    startup_flow_violations = startup_settings_pointer_flow_violations(embedded)
+    if startup_flow_violations:
+        raise AssertionError("startup Settings press flow is incomplete: " + repr(startup_flow_violations))
+    run_startup_settings_pointer_flow_mutations(embedded)
 
     run_fixtures()
     policy_tree = ast.parse(POLICY.read_text(encoding="utf-8"))
@@ -2187,7 +2377,8 @@ def main() -> None:
         f"AST-mutations=18/18; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
         "all-menu-action-dispatch-labels=PASS; fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
-        "live-scroll-menu-target-call=PASS; #1333-provider-fixture=PASS",
+        "live-scroll-menu-target-call=PASS; startup-settings-scroll-resolved-press=PASS; "
+        "startup-settings-flow-mutations=2/2; #1333-provider-fixture=PASS",
         flush=True,
     )
 

@@ -1765,8 +1765,17 @@ def capture_held_coordinates(x, y, name, duration_ms=1400):
     )
 
 
-def capture_pointer_press(needle, name, duration_ms=1400):
-    point = locate(needle, attempts=12)
+def capture_pointer_press(needle, name, duration_ms=1400, point=None):
+    # Menu callers can pass the exact center from scroll_menu_until_visible;
+    # ordinary controls keep the existing fresh accessibility lookup.
+    if point is None:
+        point = locate(needle, attempts=12)
+    if (
+        not isinstance(point, (tuple, list))
+        or len(point) != 2
+        or any(type(coordinate) is not int for coordinate in point)
+    ):
+        raise ValueError("Pointer-press evidence requires one resolved integer accessibility center.")
     capture_held_coordinates(point[0], point[1], name, duration_ms)
     return point
 
@@ -23740,10 +23749,19 @@ if "TOUCH_DOWN" not in native_touch_runtime or "TOUCH_RELEASE" not in native_tou
     raise AssertionError("Native toolbar button press was not received by the liquid-glass/spring touch surface: " + native_touch_runtime[-2200:])
 (out / "47-native-toolbar-liquid-touch-events.txt").write_text(native_touch_runtime, encoding="utf-8")
 capture("47-native-toolbar-menu-open.png")
+# Settings may be below the first menu viewport. Resolve its exact visible row
+# through the measured menu ScrollView and reuse that verified center for the
+# pressed-state capture; do not bypass the menu's scoped target resolver.
+settings_press_point, _ = scroll_menu_until_visible(
+    "Cài đặt", max_swipes=16, exact_only=True, return_observation=True
+)
 # Preserve the real pressed-state screenshot, then issue a distinct short tap.
 # A 1.4s held pointer is a long-press, not a click; it must never stand in for
 # activating a menu row. tap() verifies the menu closes AND Settings is visible.
-capture_pointer_press("Cài đặt", "48-menu-settings-liquid-touch-pressed.png")
+capture_pointer_press(
+    "Cài đặt", "48-menu-settings-liquid-touch-pressed.png",
+    point=settings_press_point
+)
 tap("Cài đặt")
 if not destination_is_active("Cài đặt"):
     raise AssertionError("Settings dialog was not active after the verified short tap.")
