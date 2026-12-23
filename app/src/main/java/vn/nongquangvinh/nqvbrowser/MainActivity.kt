@@ -11225,6 +11225,7 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryLayoutObserver: android.view.ViewTreeObserver? = null
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
+        var menuGeometryScrollView: ScrollView? = null
         var menuGeometryAnimatorHandle: android.view.ViewPropertyAnimator? = null
         var menuGeometryPreviousStableLayoutSignature: String? = null
         var menuGeometryStableLayoutSamples = 0
@@ -11246,8 +11247,9 @@ open class MainActivity : android.app.Activity() {
             menuGeometryDeadlineRunnable = null
             menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometryScrollInsetRunnable = null
-            menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }
+            menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }
             menuGeometrySettleRunnable = null
+            menuGeometryScrollView = null
             // Clear the listener before cancellation so a disposed Dialog cannot re-enter settlement.
             menuGeometryAnimatorHandle?.setListener(null)
             menuGeometryAnimatorHandle?.cancel()
@@ -11391,6 +11393,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+        menuGeometryScrollView = scroll
         menuGeometryInstanceId = System.identityHashCode(scroll)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

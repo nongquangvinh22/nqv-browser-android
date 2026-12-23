@@ -546,7 +546,13 @@ def main() -> None:
     if (
         missing_settle_tokens or missing_completion or missing_listener or missing_failure_fields
         or not completion_sequence_valid or not completion_order_mutation_rejected
-        or "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }" not in menu_method
+        or "var menuGeometryScrollView: ScrollView? = null" not in menu_method
+        or "menuGeometryScrollView = scroll" not in menu_method
+        or "menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }" not in menu_method
+        or "menuGeometryScrollView?.removeCallbacks(pending)" not in menu_method
+        or menu_method.find("val scroll = ScrollView(this).apply") < 0
+        or menu_method.find("menuGeometryScrollView = scroll") <= menu_method.find("val scroll = ScrollView(this).apply")
+        or menu_method.find("menuGeometryScrollView = scroll") >= menu_method.find("menuGeometrySettleRunnable = settle")
         or "scroll.removeCallbacks(pendingSettle!!)" not in menu_method
         or menu_method.count("scroll.postOnAnimation(this)") != 1
         or "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))" in scheduler_block

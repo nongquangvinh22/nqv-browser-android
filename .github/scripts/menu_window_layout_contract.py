@@ -214,7 +214,13 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     ):
         return "window_layout_initial_observation"
     if (
-        "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }" not in method
+        "var menuGeometryScrollView: ScrollView? = null" not in method
+        or "menuGeometryScrollView = scroll" not in method
+        or "menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }" not in method
+        or "menuGeometryScrollView?.removeCallbacks(pending)" not in method
+        or method.find("val scroll = ScrollView(this).apply") < 0
+        or method.find("menuGeometryScrollView = scroll") <= method.find("val scroll = ScrollView(this).apply")
+        or method.find("menuGeometryScrollView = scroll") >= method.find("menuGeometrySettleRunnable = settle")
         or "scroll.removeCallbacks(pendingSettle!!)" not in method
         or "menuGeometrySettleRunnable = null" not in method
         or "menuGeometryDeadlineUptimeMs = now + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS" not in method
@@ -778,7 +784,13 @@ def run_fixtures() -> None:
          "menuGeometryAnimatorHandle?.setListener(null)",
          "Unit", "scroll_inset_layout_bounded_retry"),
         ("remove-settle-runnable-cleanup", main_source,
-         "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }",
+         "menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }",
+         "Unit", "window_layout_initial_observation"),
+        ("remove-settle-view-owner-declaration", main_source,
+         "var menuGeometryScrollView: ScrollView? = null",
+         "Unit", "window_layout_initial_observation"),
+        ("remove-settle-view-owner-binding", main_source,
+         "menuGeometryScrollView = scroll",
          "Unit", "window_layout_initial_observation"),
         ("replace-frame-cadence-with-handler-post", main_source,
          "scroll.postOnAnimation(this)",
