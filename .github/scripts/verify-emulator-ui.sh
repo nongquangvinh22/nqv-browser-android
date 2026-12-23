@@ -18838,12 +18838,16 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
     menu_tracker = MenuStateObservationTracker()
 
     for attempt in range(max_swipes + 1):
-        root = ui_tree(observation_chain_item=needle)
+        root = ui_tree(
+            observation_chain_item=needle,
+            observation_deadline=menu_deadline,
+        )
         menu_state, root, menu_samples = wait_for_menu_observation_until_decisive(
             initial_root=root,
             target=needle,
             absolute_deadline=menu_deadline,
             tracker=menu_tracker,
+            observation_deadline=menu_deadline,
             expected_state="open",
         )
         if menu_state != "open":
@@ -18994,12 +18998,16 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
         last_swipe_direction = direction
         time.sleep(0.65)
 
-    root = ui_tree(observation_chain_item=needle)
+    root = ui_tree(
+        observation_chain_item=needle,
+        observation_deadline=menu_deadline,
+    )
     final_menu_state, root, final_menu_samples = wait_for_menu_observation_until_decisive(
         initial_root=root,
         target=needle + ":final",
         absolute_deadline=menu_deadline,
         tracker=menu_tracker,
+        observation_deadline=menu_deadline,
         expected_state="open",
     )
     if final_menu_state != "open":

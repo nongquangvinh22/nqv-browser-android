@@ -313,10 +313,34 @@ def contract(source: str) -> tuple[str, ...]:
 
     # Validate the partial-snapshot poll path structurally. ast.unparse() rewrites
     # string quoting, so source-substring checks can misclassify unrelated mutations.
+    scroll_ui_calls = [
+        node for node in ast.walk(scroll)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ]
+    scroll_ui_deadline_calls = [
+        call for call in scroll_ui_calls
+        if any(
+            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+            for keyword in call.keywords
+        )
+    ]
+    if len(scroll_ui_calls) != 2 or len(scroll_ui_deadline_calls) != 2:
+        return ("menu-scroll-initial-snapshot-deadline-not-forwarded",)
+
     poll_calls = [
         node for node in ast.walk(scroll)
         if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
     ]
+    scroll_poll_deadline_calls = [
+        call for call in poll_calls
+        if any(
+            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+            for keyword in call.keywords
+        )
+    ]
+    if len(poll_calls) != 2 or len(scroll_poll_deadline_calls) != 2:
+        return ("menu-scroll-poll-deadline-not-forwarded",)
+
     stable_closed_guards = [
         node for node in ast.walk(scroll)
         if isinstance(node, ast.If)
@@ -668,6 +692,36 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("poller AST mutation expected two live calls; found " + str(len(calls)))
         for call in calls:
             call.func = ast.Name(id="menu_transition_observation_plan", ctx=ast.Load())
+
+    elif kind == "scroll-initial-deadline-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ]
+        if len(calls) != 2:
+            raise AssertionError("scroll initial-deadline mutation expected two live ui_tree calls")
+        deadlines = [
+            keyword for keyword in calls[0].keywords
+            if keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+        ]
+        if len(deadlines) != 1:
+            raise AssertionError("scroll initial-deadline mutation expected one first-read menu_deadline")
+        calls[0].keywords.remove(deadlines[0])
+
+    elif kind == "scroll-poll-deadline-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+        ]
+        if len(calls) != 2:
+            raise AssertionError("scroll poll-deadline mutation expected two live transition polls")
+        deadlines = [
+            keyword for keyword in calls[0].keywords
+            if keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+        ]
+        if len(deadlines) != 1:
+            raise AssertionError("scroll poll-deadline mutation expected one first-poll menu_deadline")
+        calls[0].keywords.remove(deadlines[0])
 
     elif kind == "duplicate-target":
         calls = [
@@ -1073,6 +1127,10 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("menu_state_observation", "title-only", "menu-title-only-marker-not-forwarded"),
         ("wait_for_menu_state", "owner-source", "verified-app-owned-menu-state-source-not-preserved"),
         ("scroll_menu_until_visible", "poller", "menu-transition-partial-snapshot-not-polled"),
+        ("scroll_menu_until_visible", "scroll-initial-deadline-forwarding",
+         "menu-scroll-initial-snapshot-deadline-not-forwarded"),
+        ("scroll_menu_until_visible", "scroll-poll-deadline-forwarding",
+         "menu-scroll-poll-deadline-not-forwarded"),
         ("wait_for_menu_state", "deadline-forwarding",
          "menu-call-unexpected-keyword:ui_tree:removed_observation_deadline"),
         ("ui_tree", "planner-grace", "menu-transition-ui-automator-not-allowed"),
@@ -1103,7 +1161,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         expect_rejected(
             source, function_name, kind, expected_reason,
             exact=kind in {
-                "poller", "ensure-deadline-forwarding",
+                "poller", "scroll-initial-deadline-forwarding",
+                "scroll-poll-deadline-forwarding", "ensure-deadline-forwarding",
                 "destination-wait", "destination-deadline-forwarding",
                 "destination-stability", "destination-owner-pair",
             },
@@ -1171,6 +1230,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
     scroll_view = FakeScrollView()
     output = FakeOutput()
     wait_calls = []
+    tree_calls = []
     progress_calls = []
 
     def wait_stub(
@@ -1186,16 +1246,24 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
             "initial_root": initial_root,
             "target": target,
             "absolute_deadline": absolute_deadline,
+            "observation_deadline": observation_deadline,
             "expected_state": expected_state,
         })
         return "open", initial_root, []
+
+    def ui_tree_stub(observation_chain_item=None, observation_deadline=None):
+        tree_calls.append({
+            "observation_chain_item": observation_chain_item,
+            "observation_deadline": observation_deadline,
+        })
+        return root
 
     namespace = {
         "re": re,
         "ET": ET,
         "MenuStateObservationTracker": FakeTracker,
         "_menu_state_absolute_deadline": lambda: 123.0,
-        "ui_tree": lambda observation_chain_item=None: root,
+        "ui_tree": ui_tree_stub,
         "wait_for_menu_observation_until_decisive": wait_stub,
         "_menu_scroll_view": lambda observed_root, target: scroll_view,
         "parse_wm_size": lambda value: (1080, 2400),
@@ -1223,7 +1291,12 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         wait_calls[0]["initial_root"] is not root
         or wait_calls[0]["target"] != "Cài đặt"
         or wait_calls[0]["absolute_deadline"] != 123.0
+        or wait_calls[0]["observation_deadline"] != 123.0
         or wait_calls[0]["expected_state"] != "open"
+        or tree_calls != [{
+            "observation_chain_item": "Cài đặt",
+            "observation_deadline": 123.0,
+        }]
         or progress_calls != ["menu-target-visible:Cài đặt"]
     ):
         raise AssertionError(
@@ -1232,7 +1305,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         )
     print(
         "[preflight][menu-scroll-live-call-fixture] actual=one fresh Cài đặt target binding "
-        "expected=one fresh Cài đặt target binding result=PASS",
+        "same-provider initial/poll deadline=123.0 result=PASS",
         flush=True,
     )
 
@@ -2374,10 +2447,11 @@ def main() -> None:
         "[preflight][menu-state-contract] PASS live-classifier-title-only-mutation; "
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
-        f"AST-mutations=18/18; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
+        f"AST-mutations=20/20; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
         "all-menu-action-dispatch-labels=PASS; fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
-        "live-scroll-menu-target-call=PASS; startup-settings-scroll-resolved-press=PASS; "
+        "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
+        "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
         "startup-settings-flow-mutations=2/2; #1333-provider-fixture=PASS",
         flush=True,
     )
