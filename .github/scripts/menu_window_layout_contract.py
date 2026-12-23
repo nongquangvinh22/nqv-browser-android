@@ -327,6 +327,8 @@ def classify(
         method.count(OBSERVER_ACQUIRE_CALLSITE),
         method.count(OBSERVER_ALIVE_GUARD),
         method.count(object_anchor),
+        method.count("menuGeometryLayoutObserver = observer"),
+        method.count("menuGeometryLayoutListener = layoutListener"),
         method.count(LISTENER_CALLSITE),
         method.count(sheet_padding_anchor),
         method.count(sheet_layout_anchor),
@@ -377,7 +379,7 @@ def classify(
     if counts[0] != 1:
         return "scroll_inset_layout_bounded_retry"
     if (
-        counts[1:] != (1, 1, 1, 1, 1, 1)
+        counts[1:] != (1,) * 8
         or min(positions) < 0
         or not all(left < right for left, right in zip(positions, positions[1:]))
         or observer_guard_end <= positions[2]
@@ -385,7 +387,7 @@ def classify(
         or "failMenuGeometryObservation(" not in observer_guard_block
         or "return" not in observer_guard_block
         or observer_store <= positions[3] or observer_store >= positions[4]
-        or listener_store <= positions[3] or listener_store >= positions[4]
+        or listener_store <= observer_store or listener_store >= positions[4]
         or sheet_padding_value <= positions[5]
         or sheet_padding_value >= positions[6]
         or scroll_layout_request <= positions[6]

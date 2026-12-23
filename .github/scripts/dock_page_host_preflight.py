@@ -204,6 +204,12 @@ def main() -> None:
     if missing_menu_scroll:
         fail("menu ScrollView lacks measured content/last-item geometry or layout lifecycle wiring: " + repr(missing_menu_scroll))
 
+    if (
+        menu_method.count("menuGeometryLayoutObserver = observer") != 1
+        or menu_method.count("menuGeometryLayoutListener = layoutListener") != 1
+    ):
+        fail("menu geometry must store exactly one checked observer and its matching layout listener")
+
     # One static registration code site is re-executed by the callback-driven measurement loop.
     # The callback body is declared before the registration statement but runs only after the
     # sheet padding has caused the next decor global-layout pass.

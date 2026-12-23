@@ -7879,6 +7879,167 @@ def _test_snapshot_dispatch_receipt_contract():
     )
 
 
+def _kotlin_code_mask(source):
+    """Mark Kotlin code while excluding comments and quoted literal contents."""
+    mask = bytearray(b"\x01" * len(source))
+    state = "code"
+    block_depth = 0
+    escaped = False
+    index = 0
+    while index < len(source):
+        char = source[index]
+        pair = source[index:index + 2]
+        triple = source[index:index + 3]
+
+        if state == "line-comment":
+            mask[index] = 0
+            if char == "\n":
+                state = "code"
+            index += 1
+            continue
+
+        if state == "block-comment":
+            mask[index] = 0
+            if pair == "/*":
+                mask[index + 1] = 0
+                block_depth += 1
+                index += 2
+                continue
+            if pair == "*/":
+                mask[index + 1] = 0
+                block_depth -= 1
+                index += 2
+                if block_depth == 0:
+                    state = "code"
+                continue
+            index += 1
+            continue
+
+        if state == "triple-string":
+            mask[index] = 0
+            if triple == '"""':
+                mask[index + 1:index + 3] = b"\x00\x00"
+                index += 3
+                state = "code"
+                continue
+            index += 1
+            continue
+
+        if state == "string":
+            mask[index] = 0
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                state = "code"
+            index += 1
+            continue
+
+        if state == "char":
+            mask[index] = 0
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "'":
+                state = "code"
+            index += 1
+            continue
+
+        if state == "backtick":
+            mask[index] = 0
+            if char == chr(96):
+                state = "code"
+            index += 1
+            continue
+
+        if pair == "//":
+            mask[index:index + 2] = b"\x00\x00"
+            index += 2
+            state = "line-comment"
+            continue
+        if pair == "/*":
+            mask[index:index + 2] = b"\x00\x00"
+            index += 2
+            state = "block-comment"
+            block_depth = 1
+            continue
+        if triple == '"""':
+            mask[index:index + 3] = b"\x00\x00\x00"
+            index += 3
+            state = "triple-string"
+            continue
+        if char == '"':
+            mask[index] = 0
+            index += 1
+            state = "string"
+            escaped = False
+            continue
+        if char == "'":
+            mask[index] = 0
+            index += 1
+            state = "char"
+            escaped = False
+            continue
+        if char == chr(96):
+            mask[index] = 0
+            index += 1
+            state = "backtick"
+            continue
+        index += 1
+    return mask
+
+def _find_kotlin_code_token(source, token, start=0, code_mask=None):
+    """Find a structural token only when every character is Kotlin code."""
+    if code_mask is None:
+        code_mask = _kotlin_code_mask(source)
+    cursor = max(0, start)
+    while True:
+        found = source.find(token, cursor)
+        if found < 0:
+            return -1
+        end = found + len(token)
+        if end <= len(code_mask) and all(code_mask[found:end]):
+            return found
+        cursor = found + 1
+
+def _extract_kotlin_braced_member(source, signature):
+    """Extract a Kotlin braced member using lexical code positions, not raw brace counting."""
+    code_mask = _kotlin_code_mask(source)
+    cursor = 0
+    start = -1
+    while True:
+        candidate = source.find(signature, cursor)
+        if candidate < 0:
+            return None
+        candidate_end = candidate + len(signature)
+        if candidate_end <= len(code_mask) and all(code_mask[candidate:candidate_end]):
+            start = candidate
+            break
+        cursor = candidate + 1
+
+    opening = _find_kotlin_code_token(
+        source, "{", start + len(signature), code_mask=code_mask
+    )
+    if opening < 0:
+        return None
+    depth = 0
+    for index in range(opening, len(source)):
+        if not code_mask[index]:
+            continue
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+            if depth < 0:
+                return None
+    return None
+
+
 def _test_ui_observation_budget_1071():
     """Bind #1071 timing and negative mutations to exact executable source functions."""
     source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
@@ -8258,6 +8419,11 @@ def _test_ui_observation_budget_1071():
                 "menu ScrollView inset must use one live stored ViewTreeObserver, register before measured sheet padding, "
                 "request completed layout, and re-observe within the original absolute deadline: " + repr(missing)
             )
+        if (
+            menu_method.count("menuGeometryLayoutObserver = observer") != 1
+            or menu_method.count("menuGeometryLayoutListener = layoutListener") != 1
+        ):
+            raise AssertionError("menu ScrollView inset must store exactly one checked observer and its listener")
         ordered = (
             "val observer = dialogDecor.viewTreeObserver",
             "if (!observer.isAlive) {",
@@ -8329,13 +8495,13 @@ def _test_ui_observation_budget_1071():
     reject_menu_inset_mutation("Dropping the registered listener reference", without_listener_storage)
 
     register_before_padding = (
-        "observer.addOnGlobalLayoutListener(layoutListener)" + NL
-        + "                menuGeometryCorrectionCount += 1" + NL
+        "observer.addOnGlobalLayoutListener(layoutListener)" + "\n"
+        + "                menuGeometryCorrectionCount += 1" + "\n"
         + "                " + menu_padding_anchor
     )
     register_after_padding = (
-        "menuGeometryCorrectionCount += 1" + NL
-        + "                " + menu_padding_anchor + NL
+        "menuGeometryCorrectionCount += 1" + "\n"
+        + "                " + menu_padding_anchor + "\n"
         + "                observer.addOnGlobalLayoutListener(layoutListener)"
     )
     if menu_activity_source.count(register_before_padding) != 1:
@@ -12433,133 +12599,6 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing_freshness:
         raise AssertionError("Foreground freshness/expiry contract is incomplete: " + repr(missing_freshness))
 
-    def _kotlin_code_mask(source):
-        """Mark Kotlin code while excluding comments and quoted literal contents."""
-        mask = bytearray(b"\x01" * len(source))
-        state = "code"
-        block_depth = 0
-        escaped = False
-        index = 0
-        while index < len(source):
-            char = source[index]
-            pair = source[index:index + 2]
-            triple = source[index:index + 3]
-
-            if state == "line-comment":
-                mask[index] = 0
-                if char == "\n":
-                    state = "code"
-                index += 1
-                continue
-
-            if state == "block-comment":
-                mask[index] = 0
-                if pair == "/*":
-                    mask[index + 1] = 0
-                    block_depth += 1
-                    index += 2
-                    continue
-                if pair == "*/":
-                    mask[index + 1] = 0
-                    block_depth -= 1
-                    index += 2
-                    if block_depth == 0:
-                        state = "code"
-                    continue
-                index += 1
-                continue
-
-            if state == "triple-string":
-                mask[index] = 0
-                if triple == '"""':
-                    mask[index + 1:index + 3] = b"\x00\x00"
-                    index += 3
-                    state = "code"
-                    continue
-                index += 1
-                continue
-
-            if state == "string":
-                mask[index] = 0
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    state = "code"
-                index += 1
-                continue
-
-            if state == "char":
-                mask[index] = 0
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == "'":
-                    state = "code"
-                index += 1
-                continue
-
-            if state == "backtick":
-                mask[index] = 0
-                if char == chr(96):
-                    state = "code"
-                index += 1
-                continue
-
-            if pair == "//":
-                mask[index:index + 2] = b"\x00\x00"
-                index += 2
-                state = "line-comment"
-                continue
-            if pair == "/*":
-                mask[index:index + 2] = b"\x00\x00"
-                index += 2
-                state = "block-comment"
-                block_depth = 1
-                continue
-            if triple == '"""':
-                mask[index:index + 3] = b"\x00\x00\x00"
-                index += 3
-                state = "triple-string"
-                continue
-            if char == '"':
-                mask[index] = 0
-                index += 1
-                state = "string"
-                escaped = False
-                continue
-            if char == "'":
-                mask[index] = 0
-                index += 1
-                state = "char"
-                escaped = False
-                continue
-            if char == chr(96):
-                mask[index] = 0
-                index += 1
-                state = "backtick"
-                continue
-            index += 1
-        return mask
-
-
-    def _find_kotlin_code_token(source, token, start=0, code_mask=None):
-        """Find a structural token only when every character is Kotlin code."""
-        if code_mask is None:
-            code_mask = _kotlin_code_mask(source)
-        cursor = max(0, start)
-        while True:
-            found = source.find(token, cursor)
-            if found < 0:
-                return -1
-            end = found + len(token)
-            if end <= len(code_mask) and all(code_mask[found:end]):
-                return found
-            cursor = found + 1
-
-
     def _find_kotlin_call_with_string_argument(source, call_prefix, expected_argument, allow_trailing_arguments=False, start=0):
         """Find a code call whose next argument is an exact Kotlin string literal."""
         code_mask = _kotlin_code_mask(source)
@@ -12835,42 +12874,6 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             "immutable Activity/process/tab/cache owner fields",
             flush=True,
         )
-
-    def _extract_kotlin_braced_member(source, signature):
-        """Extract a Kotlin braced member using lexical code positions, not raw brace counting."""
-        code_mask = _kotlin_code_mask(source)
-        cursor = 0
-        start = -1
-        while True:
-            candidate = source.find(signature, cursor)
-            if candidate < 0:
-                return None
-            candidate_end = candidate + len(signature)
-            if candidate_end <= len(code_mask) and all(code_mask[candidate:candidate_end]):
-                start = candidate
-                break
-            cursor = candidate + 1
-
-        opening = _find_kotlin_code_token(
-            source, "{", start + len(signature), code_mask=code_mask
-        )
-        if opening < 0:
-            return None
-        depth = 0
-        for index in range(opening, len(source)):
-            if not code_mask[index]:
-                continue
-            char = source[index]
-            if char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    return source[start:index + 1]
-                if depth < 0:
-                    return None
-        return None
-
 
     def _kotlin_code_occurrences(source, token):
         code_mask = _kotlin_code_mask(source)

@@ -613,6 +613,8 @@ jobs:
           observer_alive_guard_anchor = "if (!observer.isAlive) {"
           layout_listener_anchor = "observer.addOnGlobalLayoutListener(layoutListener)"
           listener_object_anchor = "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+          observer_store_anchor = "menuGeometryLayoutObserver = observer"
+          listener_store_anchor = "menuGeometryLayoutListener = layoutListener"
           sheet_padding_anchor = (
               "sheet.setPadding(\n"
               "                    sheet.paddingLeft,\n"
@@ -625,7 +627,8 @@ jobs:
           correction_branch_anchor = "if (additionalInsetPx > 0 &&"
           correction_anchors = (
               correction_branch_anchor, observer_acquire_anchor, observer_alive_guard_anchor,
-              listener_object_anchor, layout_listener_anchor, sheet_padding_anchor, sheet_layout_anchor,
+              listener_object_anchor, observer_store_anchor, listener_store_anchor,
+              layout_listener_anchor, sheet_padding_anchor, sheet_layout_anchor,
           )
           correction_counts = tuple(menu_method.count(anchor) for anchor in correction_anchors)
           correction_positions = tuple(menu_method.find(anchor) for anchor in correction_anchors)
@@ -634,17 +637,20 @@ jobs:
               menu_method[correction_positions[2]:observer_guard_end]
               if observer_guard_end > correction_positions[2] else ""
           )
-          observer_store_position = menu_method.find("menuGeometryLayoutObserver = observer", correction_positions[3])
-          listener_store_position = menu_method.find("menuGeometryLayoutListener = layoutListener", correction_positions[3])
+          observer_store_position = correction_positions[4]
+          listener_store_position = correction_positions[5]
+          scroll_layout_position = menu_method.find("scroll.requestLayout()", correction_positions[8])
+          decor_layout_position = menu_method.find("dialogDecor.requestLayout()", scroll_layout_position)
           if (
               observer_guard_end <= correction_positions[2]
               or "scroll-inset-layout-observer-unavailable" not in observer_guard_block
               or "failMenuGeometryObservation(" not in observer_guard_block
               or "return" not in observer_guard_block
               or observer_store_position <= correction_positions[3]
-              or observer_store_position >= correction_positions[4]
-              or listener_store_position <= correction_positions[3]
-              or listener_store_position >= correction_positions[4]
+              or listener_store_position <= observer_store_position
+              or listener_store_position >= correction_positions[6]
+              or scroll_layout_position <= correction_positions[8]
+              or decor_layout_position <= scroll_layout_position
               or "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)" in menu_method
           ):
               raise SystemExit("Menu correction must fail closed and register on the same live, stored ViewTreeObserver")
@@ -669,7 +675,7 @@ jobs:
           if "dialogDecor.requestLayout()" in decor_layout_mutation:
               raise SystemExit("Removing the measured decor layout request escaped its mutation")
           if (
-              correction_counts != (1, 1, 1, 1, 1, 1, 1)
+              correction_counts != (1, 1, 1, 1, 1, 1, 1, 1, 1)
               or "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method
               or "window.attributes = params" in menu_method
               or not all(
@@ -679,7 +685,7 @@ jobs:
           ):
               raise SystemExit(
                   "Menu dock geometry requires one dynamic ScrollView inset site "
-                  "ordered branch/listener-object/register/sheet-padding/sheet-requestLayout; counts="
+                  "ordered branch/observer/live-guard/listener-object/store/store/register/sheet-padding/sheet-requestLayout; counts="
                   + repr(correction_counts) + "; positions=" + repr(correction_positions)
               )
           callback_start = menu_method.find("override fun onGlobalLayout()", correction_positions[3])
@@ -711,6 +717,8 @@ jobs:
               "val observer = dialogDecor.viewTreeObserver",
               "if (!observer.isAlive) {",
               "scroll-inset-layout-observer-unavailable",
+              "menuGeometryLayoutObserver = observer",
+              "menuGeometryLayoutListener = layoutListener",
               "observer.addOnGlobalLayoutListener(layoutListener)",
               "observer.removeOnGlobalLayoutListener(listener)",
               "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(",
@@ -722,6 +730,8 @@ jobs:
               "override fun onGlobalLayout()",
               "removeMenuGeometryLayoutListener()",
               "menuGeometryCorrectionCount += 1",
+              "scroll.requestLayout()",
+              "dialogDecor.requestLayout()",
               "fun failMenuGeometryObservation(",
               "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
               "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
