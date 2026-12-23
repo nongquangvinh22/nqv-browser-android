@@ -271,13 +271,49 @@ def contract(source: str) -> tuple[str, ...]:
             for child in ast.walk(node.value)
         )
     ]
+    observer_route_test = ast.parse("observation_deadline is None", mode="eval").body
+    observer_route_guards = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(observer_route_test, include_attributes=False)
+    ]
+    cold_route_calls = [
+        node for statement in observer_route_guards[0].body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ] if len(observer_route_guards) == 1 else []
+    warm_route_calls = [
+        node for statement in observer_route_guards[0].orelse
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ] if len(observer_route_guards) == 1 else []
+    expected_observer_cold_route_call = ast.parse(
+        "ui_tree(observation_chain_item=target)", mode="eval"
+    ).body
+    expected_observer_warm_route_call = ast.parse(
+        "ui_tree(observation_chain_item=target, "
+        "observation_deadline=min(deadline, float(observation_deadline)), "
+        "previous_snapshot_root=last_verified_root)",
+        mode="eval",
+    ).body
+    observer_route_shape_valid = (
+        len(observer_route_guards) == 1
+        and len(cold_route_calls) == 1
+        and len(warm_route_calls) == 1
+        and ast.dump(cold_route_calls[0], include_attributes=False)
+            == ast.dump(expected_observer_cold_route_call, include_attributes=False)
+        and ast.dump(warm_route_calls[0], include_attributes=False)
+            == ast.dump(expected_observer_warm_route_call, include_attributes=False)
+    )
     observer_identity_checks = [
         node for node in ast.walk(observer)
         if isinstance(node, ast.Call)
         and named(node.func, "_verified_app_owned_snapshot_identity")
     ]
     if (
-        len(observer_ui_calls) != 1
+        len(observer_ui_calls) != 2
+        or not observer_route_shape_valid
         or len(forwarded_warm_owner) != 1
         or len(initial_verified_root_assignments) != 1
         or len(observer_identity_checks) < 2
@@ -1208,9 +1244,71 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             keyword for call in calls for keyword in call.keywords
             if keyword.arg == "previous_snapshot_root" and named(keyword.value, "last_verified_root")
         ]
-        if len(calls) != 1 or len(keywords) != 1:
-            raise AssertionError("warm-owner forwarding mutation expected one exact prior-root argument")
+        if len(calls) != 2 or len(keywords) != 1:
+            raise AssertionError(
+                "warm-owner forwarding mutation expected two exclusive ui_tree branches "
+                "and one exact prior-root argument"
+            )
         keywords[0].arg = "removed_previous_snapshot_root"
+
+    elif kind == "warm-owner-cold-route-forwarding":
+        route_test = ast.parse("observation_deadline is None", mode="eval").body
+        route_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(route_test, include_attributes=False)
+        ]
+        cold_calls = [
+            node for statement in route_guards[0].body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ] if len(route_guards) == 1 else []
+        if len(cold_calls) != 1 or any(
+            keyword.arg == "previous_snapshot_root" for keyword in cold_calls[0].keywords
+        ):
+            raise AssertionError("cold-route mutation expected one clean cold ui_tree call")
+        cold_calls[0].keywords.append(
+            ast.keyword(
+                arg="previous_snapshot_root",
+                value=ast.Name(id="last_verified_root", ctx=ast.Load()),
+            )
+        )
+
+    elif kind == "warm-owner-warm-deadline-forwarding":
+        route_test = ast.parse("observation_deadline is None", mode="eval").body
+        route_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(route_test, include_attributes=False)
+        ]
+        warm_calls = [
+            node for statement in route_guards[0].orelse
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ] if len(route_guards) == 1 else []
+        deadlines = [
+            keyword for call in warm_calls for keyword in call.keywords
+            if keyword.arg == "observation_deadline"
+        ]
+        if len(warm_calls) != 1 or len(deadlines) != 1:
+            raise AssertionError("warm-deadline mutation expected one bounded warm ui_tree call")
+        warm_calls[0].keywords.remove(deadlines[0])
+
+    elif kind == "warm-owner-route-branch-condition":
+        route_test = ast.parse("observation_deadline is None", mode="eval").body
+        route_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(route_test, include_attributes=False)
+        ]
+        if len(route_guards) != 1:
+            raise AssertionError("warm-route condition mutation expected one cold/warm branch")
+        route_guards[0].test = ast.parse(
+            "observation_deadline is not None", mode="eval"
+        ).body
 
     elif kind == "warm-planner-owner-gate":
         calls = [
@@ -1712,6 +1810,12 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "warm-planner-owner-gate", "menu-warm-snapshot-owner-not-forwarded"),
         ("wait_for_menu_observation_until_decisive", "warm-owner-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("wait_for_menu_observation_until_decisive", "warm-owner-cold-route-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("wait_for_menu_observation_until_decisive", "warm-owner-warm-deadline-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("wait_for_menu_observation_until_decisive", "warm-owner-route-branch-condition",
          "menu-warm-snapshot-owner-not-forwarded"),
         ("ui_tree", "warm-prior-owner-identity-gate",
          "menu-warm-snapshot-owner-not-forwarded"),

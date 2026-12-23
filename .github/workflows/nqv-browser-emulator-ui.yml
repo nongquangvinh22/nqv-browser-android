@@ -2163,6 +2163,14 @@ jobs:
               "menu-scroll-initial-snapshot-deadline-not-forwarded",
               "menu-scroll-poll-deadline-not-forwarded",
               "menu-warm-snapshot-owner-not-forwarded",
+              "observer_route_guards = [",
+              "expected_observer_cold_route_call",
+              "expected_observer_warm_route_call",
+              "len(observer_ui_calls) != 2",
+              "warm-owner forwarding mutation expected two exclusive ui_tree branches",
+              '"warm-owner-cold-route-forwarding"',
+              '"warm-owner-warm-deadline-forwarding"',
+              '"warm-owner-route-branch-condition"',
               "menu-warm-snapshot-owner-identity-incomplete",
               "warm snapshot owner helper accepted a mutated ",
               "second menu sample did not receive the exact verified prior app-owned root",
@@ -2308,9 +2316,9 @@ jobs:
                   + str(len(scroll_mutation_assignments))
               )
           scroll_mutation_entries = scroll_mutation_assignments[0].value.elts
-          if len(scroll_mutation_entries) != 20:
+          if len(scroll_mutation_entries) != 31:
               raise SystemExit(
-                  "Menu-scroll AST mutation count must remain exactly 20: "
+                  "Menu AST mutation matrix must remain exactly 31: "
                   + str(len(scroll_mutation_entries))
               )
           expected_scroll_deadline_mutations = {
@@ -2346,6 +2354,36 @@ jobs:
               raise SystemExit(
                   "Menu-scroll deadline mutations are missing, duplicated, or misbound: "
                   + repr(actual_scroll_deadline_mutations)
+              )
+          expected_warm_owner_mutations = {
+              ("warm-owner-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+              ("warm-owner-cold-route-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+              ("warm-owner-warm-deadline-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+              ("warm-owner-route-branch-condition", "menu-warm-snapshot-owner-not-forwarded"),
+          }
+          expected_warm_owner_labels = {
+              name for name, _ in expected_warm_owner_mutations
+          }
+          actual_warm_owner_mutations = [
+              (entry.elts[1].value, entry.elts[2].value)
+              for entry in scroll_mutation_entries
+              if (
+                  isinstance(entry, ast.Tuple)
+                  and len(entry.elts) == 3
+                  and isinstance(entry.elts[0], ast.Constant)
+                  and entry.elts[0].value == "wait_for_menu_observation_until_decisive"
+                  and isinstance(entry.elts[1], ast.Constant)
+                  and entry.elts[1].value in expected_warm_owner_labels
+                  and isinstance(entry.elts[2], ast.Constant)
+              )
+          ]
+          if (
+              len(actual_warm_owner_mutations) != 4
+              or set(actual_warm_owner_mutations) != expected_warm_owner_mutations
+          ):
+              raise SystemExit(
+                  "Warm menu owner route mutations are missing, duplicated, or misbound: "
+                  + repr(actual_warm_owner_mutations)
               )
           lines = source.splitlines()
           starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
