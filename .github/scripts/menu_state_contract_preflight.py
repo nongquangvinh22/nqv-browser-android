@@ -99,18 +99,18 @@ def contract(source: str) -> tuple[str, ...]:
     if missing:
         return ("menu-transition-functions-missing:" + repr(missing),)
     native_nodes = defs["menu_observation_nodes"]
-    native_generators = [
-        node for node in ast.walk(native_nodes)
-        if isinstance(node, ast.GeneratorExp)
+    native_return_values = [
+        node.value for node in native_nodes.body
+        if isinstance(node, ast.Return)
     ]
     expected_native_filter = ast.parse(
-        'node.attrib.get("source", "") != "web-dom"', mode="eval"
+        'tuple(node for node in root.iter("node") '
+        'if node.attrib.get("source", "") != "web-dom")',
+        mode="eval",
     ).body
     if (
-        len(native_generators) != 1
-        or len(native_generators[0].generators) != 1
-        or len(native_generators[0].ifs) != 1
-        or ast.dump(native_generators[0].ifs[0], include_attributes=False)
+        len(native_return_values) != 1
+        or ast.dump(native_return_values[0], include_attributes=False)
             != ast.dump(expected_native_filter, include_attributes=False)
     ):
         return ("menu-native-node-filter-must-exclude-web-dom",)
@@ -127,8 +127,25 @@ def contract(source: str) -> tuple[str, ...]:
             node for node in ast.walk(function)
             if isinstance(node, ast.Call) and named(node.func, "menu_observation_nodes")
         ]
-        if len(calls) != expected_calls:
+        if (
+            len(calls) != expected_calls
+            or any(
+                len(call.args) != 1
+                or not named(call.args[0], "root")
+                or bool(call.keywords)
+                for call in calls
+            )
+        ):
             return ("menu-native-node-filter-not-used:" + function_name,)
+        direct_root_scans = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "iter"
+            and named(node.func.value, "root")
+        ]
+        if direct_root_scans:
+            return ("menu-native-node-filter-bypassed:" + function_name,)
     ui_tree, wait, observer, scroll, classifier = (
         defs["ui_tree"], defs["wait_for_menu_state"],
         defs["wait_for_menu_observation_until_decisive"],
@@ -1067,15 +1084,19 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     app_closed_native_only = make_snapshot(
         "app-native-view-plus-webview-dom", 14, 0
     )
-    native_fixture_ns = {}
-    native_module = ast.Module(body=selected, type_ignores=[])
-    ast.fix_missing_locations(native_module)
-    exec(compile(native_module, "<menu-native-only-evidence-fixture>", "exec"), {
+    native_fixture_ns = {
         "re": re, "ET": ET, "classify_menu_state_observation": classify_menu_state_observation,
         "menu_unknown_stagnation_outcome": menu_unknown_stagnation_outcome,
         "menu_transition_deadline_outcome": menu_transition_deadline_outcome,
         "MenuStateObservationTracker": MenuStateObservationTracker,
-    }, native_fixture_ns)
+    }
+    native_module = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(native_module)
+    exec(
+        compile(native_module, "<menu-native-only-evidence-fixture>", "exec"),
+        native_fixture_ns,
+        native_fixture_ns,
+    )
     for candidate in (app_closed_webdom_drift, app_closed_native_only):
         if native_fixture_ns["menu_is_open"](candidate):
             raise AssertionError("WebDOM-only menu labels must not prove the native menu is open")
