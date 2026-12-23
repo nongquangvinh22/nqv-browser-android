@@ -1366,7 +1366,7 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         # Suggest. Select the one warm-owner handoff by its argument binding,
         # not by the total number of application_ui_tree_snapshot callsites.
         owner_handoffs = [
-            (call, keyword)
+            (node, keyword)
             for node in ast.walk(function)
             if isinstance(node, ast.Call)
             and named(node.func, "application_ui_tree_snapshot")
