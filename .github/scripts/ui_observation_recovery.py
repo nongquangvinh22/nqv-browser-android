@@ -371,6 +371,27 @@ def app_view_snapshot_start_stall_retry_allowed(
     return remaining + 0.000001 >= required_retry_budget
 
 
+
+def app_view_snapshot_retry_dispatch_timeout(remaining_seconds: float) -> float | None:
+    """Allocate one dispatch attempt while preserving the same-nonce receipt read."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("app-view retry dispatch budget must be finite and non-negative")
+    dispatch_budget = remaining - APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS
+    if dispatch_budget <= 0.05:
+        return None
+    return min(APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS, dispatch_budget)
+
+
+def app_view_snapshot_retry_receipt_timeout(remaining_seconds: float) -> float | None:
+    """Allocate one receipt read from the original operation deadline without retries."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("app-view retry receipt budget must be finite and non-negative")
+    if remaining <= 0.05:
+        return None
+    return min(APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS, remaining)
+
 def classify_ui_observation_outcome(
     valid_hierarchy_observed: bool, assertion_failed: bool = False,
 ) -> str:
@@ -4071,6 +4092,13 @@ def run_fixtures() -> int:
     )
     assert APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS == 0.25
     assert APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS == 0.20
+    assert app_view_snapshot_retry_dispatch_timeout(2.918) == 0.20
+    assert app_view_snapshot_retry_dispatch_timeout(0.45) == 0.20
+    assert abs(app_view_snapshot_retry_dispatch_timeout(0.349) - 0.099) < 0.001
+    assert app_view_snapshot_retry_dispatch_timeout(0.30) is None
+    assert app_view_snapshot_retry_receipt_timeout(0.25) == 0.25
+    assert abs(app_view_snapshot_retry_receipt_timeout(0.08) - 0.08) < 0.001
+    assert app_view_snapshot_retry_receipt_timeout(0.05) is None
     assert app_view_snapshot_start_stall_retry_allowed(*retry_policy_args)
     assert not app_view_snapshot_start_stall_retry_allowed(
         *retry_policy_args[:4], 2.899
@@ -4345,6 +4373,24 @@ def run_fixtures() -> int:
         ), snapshot_retry_owner_reason,
     )
 
+    mutated_snapshot_retry_dispatch_reserve = policy_mutation(
+        "dispatch_budget = remaining - APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS",
+        "dispatch_budget = remaining",
+        "snapshot-retry-dispatch-read-reserve",
+    )
+    snapshot_retry_dispatch_reserve_reason = (
+        "render-stall retry dispatch must preserve the same-nonce receipt-read reserve"
+    )
+    expect_policy_rejection(
+        "snapshot-retry-dispatch-read-reserve",
+        mutated_snapshot_retry_dispatch_reserve,
+        lambda policy: require_policy(
+            policy["app_view_snapshot_retry_dispatch_timeout"](0.30) is None,
+            snapshot_retry_dispatch_reserve_reason,
+        ),
+        snapshot_retry_dispatch_reserve_reason,
+    )
+
     expected_mutations = {
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
@@ -4356,9 +4402,10 @@ def run_fixtures() -> int:
         "owner-probe-attempt-overflow", "owner-probe-retry-backoff",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
+        "snapshot-retry-dispatch-read-reserve",
         "menu-transition-ui-automator-route", "menu-transition-floor",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 28:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 29:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )

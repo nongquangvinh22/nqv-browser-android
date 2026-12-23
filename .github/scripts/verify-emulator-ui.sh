@@ -342,6 +342,9 @@ from ui_observation_recovery import (
     APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS,
     APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
     APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,
+    APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS,
+    app_view_snapshot_retry_dispatch_timeout,
+    app_view_snapshot_retry_receipt_timeout,
     app_view_snapshot_start_stall_retry_allowed,
     LAUNCHER_COMMAND_TIMEOUT_SECONDS,
     LAUNCHER_PACKAGE,
@@ -5932,26 +5935,96 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             retry_request_id = "nqv-view-" + str(time.monotonic_ns())
             if retry_request_id == request_id:
                 raise RuntimeError("app-view retry nonce must differ from its terminal first request")
-            retry_broadcast_remaining = deadline - time.monotonic()
-            if retry_broadcast_remaining <= 0.05:
-                raise RuntimeError("app-view retry dispatch cannot start inside the original transition deadline")
-            retry_broadcast_output = adb(
-                "shell", "am", "broadcast", "-a", action, "-p", package,
-                "--es", "requestId", retry_request_id,
-                timeout=min(0.10, retry_broadcast_remaining), check=False,
+            retry_broadcast_started = time.monotonic()
+            retry_broadcast_remaining = deadline - retry_broadcast_started
+            retry_broadcast_timeout = app_view_snapshot_retry_dispatch_timeout(
+                retry_broadcast_remaining
             )
+            if retry_broadcast_timeout is None:
+                raise RuntimeError(
+                    "app-view retry dispatch cannot preserve its receipt-read reserve inside "
+                    "the original transition deadline; "
+                    f"remaining={retry_broadcast_remaining:.3f}s"
+                )
+            retry_broadcast_timed_out = False
+            retry_broadcast_error = ""
+            retry_broadcast_returncode = None
+            retry_broadcast_output = ""
+            retry_broadcast_command_timeout = min(
+                retry_broadcast_timeout, deadline - time.monotonic()
+            )
+            if retry_broadcast_command_timeout <= 0.05:
+                raise RuntimeError(
+                    "app-view retry broadcast lost its one-shot command budget inside the original deadline"
+                )
+            try:
+                retry_broadcast_result = bounded_adb_command(
+                    [
+                        "shell", "am", "broadcast", "-a", action, "-p", package,
+                        "--es", "requestId", retry_request_id,
+                    ],
+                    timeout=retry_broadcast_command_timeout,
+                    check=False,
+                    return_result=True,
+                )
+                retry_broadcast_output = (
+                    retry_broadcast_result.stdout
+                    if isinstance(retry_broadcast_result.stdout, str) else ""
+                )
+                retry_broadcast_returncode = retry_broadcast_result.returncode
+            except BoundedAdbCommandTimeout as error:
+                # The broadcast may have reached Android before the host-side
+                # timeout. Inspect only this nonce's receipt; never resend it.
+                retry_broadcast_timed_out = True
+                retry_broadcast_error = repr(error)
+            if retry_broadcast_returncode not in (None, 0):
+                raise RuntimeError(
+                    "app-view retry broadcast command failed before receipt validation; "
+                    f"nonce={retry_request_id}; rc={retry_broadcast_returncode}; "
+                    f"output={retry_broadcast_output[-600:]!r}"
+                )
+
             retry_result_match = re.search(
                 r"Broadcast completed: result=(-?\d+)", retry_broadcast_output
             )
             retry_result_code = int(retry_result_match.group(1)) if retry_result_match else None
             retry_receipt_path = "cache/nqv-ui-tree-dispatch-" + retry_request_id + ".json"
             retry_receipt_remaining = deadline - time.monotonic()
-            if retry_receipt_remaining <= 0.05:
-                raise RuntimeError("app-view retry receipt cannot be checked inside the original transition deadline")
-            retry_receipt_output = adb(
-                "shell", "run-as", package, "cat", retry_receipt_path,
-                timeout=min(0.10, retry_receipt_remaining), check=False,
+            retry_receipt_timeout = app_view_snapshot_retry_receipt_timeout(
+                retry_receipt_remaining
             )
+            if retry_receipt_timeout is None:
+                raise RuntimeError(
+                    "app-view retry receipt cannot be checked inside the original transition deadline; "
+                    f"remaining={retry_receipt_remaining:.3f}s; "
+                    f"broadcastTimedOut={retry_broadcast_timed_out}; "
+                    f"broadcastError={retry_broadcast_error!r}"
+                )
+            retry_receipt_command_timeout = min(
+                retry_receipt_timeout, deadline - time.monotonic()
+            )
+            if retry_receipt_command_timeout <= 0.05:
+                raise RuntimeError(
+                    "app-view retry receipt read lost its one-shot command budget inside the original deadline"
+                )
+            retry_receipt_result = bounded_adb_command(
+                ["shell", "run-as", package, "cat", retry_receipt_path],
+                timeout=retry_receipt_command_timeout,
+                check=False,
+                return_result=True,
+            )
+            retry_receipt_output = (
+                retry_receipt_result.stdout
+                if isinstance(retry_receipt_result.stdout, str) else ""
+            )
+            if retry_receipt_result.returncode != 0:
+                raise RuntimeError(
+                    "app-view retry receipt read failed; "
+                    f"nonce={retry_request_id}; rc={retry_receipt_result.returncode}; "
+                    f"broadcastTimedOut={retry_broadcast_timed_out}; "
+                    f"broadcastError={retry_broadcast_error!r}; "
+                    f"receiptRead={retry_receipt_output[-900:]!r}"
+                )
             retry_receipt = None
             try:
                 retry_candidate_receipt = json.loads(retry_receipt_output)
@@ -5962,6 +6035,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             retry_receipt_validation = _validate_dispatch_receipt(
                 retry_receipt, retry_result_code, retry_request_id, "ui-tree",
                 expected_activity, expected_process,
+                allow_missing_result_code=retry_broadcast_timed_out,
             )
             retry_receipt_validation = _validate_dispatch_against_readiness(
                 retry_receipt_validation, readiness
@@ -9882,6 +9956,133 @@ def _test_ui_observation_budget_1071():
         ):
             raise AssertionError("app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness")
 
+        retry_branches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(ast.Name(id="retry_allowed", ctx=ast.Load()), include_attributes=False)
+        ]
+        if len(retry_branches) != 1:
+            raise AssertionError("render-stall retry must have one explicit policy gate")
+        retry_nodes = list(ast.walk(retry_branches[0]))
+        bounded_retry_calls = [
+            node for node in retry_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "bounded_adb_command"
+        ]
+        hidden_retry_calls = [
+            node for node in retry_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "adb"
+        ]
+        if hidden_retry_calls or len(bounded_retry_calls) != 2:
+            raise AssertionError(
+                "render-stall retry must use exactly one-shot bounded ADB for broadcast and receipt; "
+                "generic adb retries are forbidden"
+            )
+        expected_timeouts = {"retry_broadcast_command_timeout", "retry_receipt_command_timeout"}
+        actual_timeouts = set()
+        for command in bounded_retry_calls:
+            timeout_keyword = next(
+                (item.value for item in command.keywords if item.arg == "timeout"), None
+            )
+            result_reader = next(
+                (item.value for item in command.keywords if item.arg == "return_result"), None
+            )
+            check_keyword = next(
+                (item.value for item in command.keywords if item.arg == "check"), None
+            )
+            if (
+                not isinstance(timeout_keyword, ast.Name)
+                or not isinstance(result_reader, ast.Constant)
+                or result_reader.value is not True
+                or not isinstance(check_keyword, ast.Constant)
+                or check_keyword.value is not False
+            ):
+                raise AssertionError(
+                    "render-stall retry commands must use explicit dynamic budgets and preserve ADB result status"
+                )
+            actual_timeouts.add(timeout_keyword.id)
+        if actual_timeouts != expected_timeouts:
+            raise AssertionError(
+                "render-stall retry broadcast and receipt must each consume their shared deadline policy"
+            )
+        command_timeout_assignments = {
+            "retry_broadcast_command_timeout":
+                "min(retry_broadcast_timeout, deadline - time.monotonic())",
+            "retry_receipt_command_timeout":
+                "min(retry_receipt_timeout, deadline - time.monotonic())",
+        }
+        for target, expression in command_timeout_assignments.items():
+            expected_value = ast.parse(expression, mode="eval").body
+            matches = [
+                node for node in retry_nodes
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == target
+                and ast.dump(node.value, include_attributes=False)
+                    == ast.dump(expected_value, include_attributes=False)
+            ]
+            if len(matches) != 1:
+                raise AssertionError(
+                    "render-stall retry command timeout must be clamped to the original absolute deadline"
+                )
+
+        helper_assignments = {
+            "retry_broadcast_timeout": "app_view_snapshot_retry_dispatch_timeout",
+            "retry_receipt_timeout": "app_view_snapshot_retry_receipt_timeout",
+        }
+        for target, helper_name in helper_assignments.items():
+            matches = [
+                node for node in retry_nodes
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == target
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == helper_name
+            ]
+            if len(matches) != 1:
+                raise AssertionError(
+                    "render-stall retry must allocate broadcast and receipt timeouts from the shared live deadline policy"
+                )
+
+        forbidden_nonce_reuse = ast.parse(
+            "retry_request_id == request_id", mode="eval"
+        ).body
+        nonce_guards = [
+            node for node in retry_nodes
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(forbidden_nonce_reuse, include_attributes=False)
+            and any(isinstance(child, ast.Raise) for statement in node.body for child in ast.walk(statement))
+        ]
+        if len(nonce_guards) != 1:
+            raise AssertionError(
+                "render-stall retry must reject reuse of the first snapshot nonce"
+            )
+
+        missing_result_code_guards = [
+            node for node in retry_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_validate_dispatch_receipt"
+            and any(
+                keyword.arg == "allow_missing_result_code"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "retry_broadcast_timed_out"
+                for keyword in node.keywords
+            )
+        ]
+        if len(missing_result_code_guards) != 1:
+            raise AssertionError(
+                "a timed-out broadcast may be accepted only through the exact nonce-bound receipt"
+            )
+
     def require_if_with_problem(actual, condition, problem_tag, reason):
         tree = parse_live_member(actual, reason)
         expected = ast.parse(condition, mode="eval").body
@@ -10296,6 +10497,10 @@ def _test_ui_observation_budget_1071():
         "app_view_snapshot_start_stall_retry_allowed(",
         "retry_count=0",
         'retry_request_id = "nqv-view-" + str(time.monotonic_ns())',
+        "if retry_request_id == request_id:",
+        "app_view_snapshot_retry_dispatch_timeout(",
+        "app_view_snapshot_retry_receipt_timeout(",
+        "allow_missing_result_code=retry_broadcast_timed_out",
         "_validate_dispatch_against_readiness(",
         "deadline - retry_progress_started",
         "superseded_request_id",
@@ -10315,6 +10520,7 @@ def _test_ui_observation_budget_1071():
         "app_view_fallback_budget_ready", "app_view_marker_budget_ready",
         "app_view_owner_probe_timeout", "app_view_owner_probe_deadline",
         "app_view_snapshot_progress_timeout", "app_view_snapshot_start_stall_retry_allowed",
+        "app_view_snapshot_retry_dispatch_timeout", "app_view_snapshot_retry_receipt_timeout",
         "launcher_attempt_timeout", "launcher_observation_readiness",
         "launcher_retry_recovery_decision", "classify_launcher_hierarchy_payload",
         "parse_launcher_ps_processes", "resolve_launcher_process_identity",
@@ -11442,6 +11648,45 @@ def _test_ui_observation_budget_1071():
         require_app_view_dispatch_readiness_contract,
         "Retry dispatch readiness identity changed",
         "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
+    )
+
+    mutated_retry_broadcast_transport = mutate_exactly_once(
+        fallback_member,
+        "retry_broadcast_result = bounded_adb_command(",
+        "retry_broadcast_result = adb(",
+        "Retry broadcast hidden transport retries",
+    )
+    require_mutation_rejected_by(
+        mutated_retry_broadcast_transport,
+        require_app_view_dispatch_readiness_contract,
+        "Retry broadcast hidden transport retries",
+        "render-stall retry must use exactly one-shot bounded ADB for broadcast and receipt; generic adb retries are forbidden",
+    )
+
+    mutated_retry_receipt_transport = mutate_exactly_once(
+        fallback_member,
+        "retry_receipt_result = bounded_adb_command(",
+        "retry_receipt_result = adb(",
+        "Retry receipt hidden transport retries",
+    )
+    require_mutation_rejected_by(
+        mutated_retry_receipt_transport,
+        require_app_view_dispatch_readiness_contract,
+        "Retry receipt hidden transport retries",
+        "render-stall retry must use exactly one-shot bounded ADB for broadcast and receipt; generic adb retries are forbidden",
+    )
+
+    mutated_retry_nonce_reuse = mutate_exactly_once(
+        fallback_member,
+        "if retry_request_id == request_id:",
+        "if False:",
+        "Retry snapshot nonce reuse",
+    )
+    require_mutation_rejected_by(
+        mutated_retry_nonce_reuse,
+        require_app_view_dispatch_readiness_contract,
+        "Retry snapshot nonce reuse",
+        "render-stall retry must reject reuse of the first snapshot nonce",
     )
 
     mutated_snapshot_retry_budget = mutate_exactly_once(
