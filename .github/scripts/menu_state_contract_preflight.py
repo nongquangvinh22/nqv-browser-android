@@ -243,18 +243,169 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if not owner_valid or len(forwarded_owner) != 1:
         return ("verified-app-owned-menu-state-source-not-preserved",)
+    observer_ui_calls = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ]
+    forwarded_warm_owner = [
+        keyword for call in observer_ui_calls for keyword in call.keywords
+        if keyword.arg == "previous_snapshot_root" and named(keyword.value, "last_verified_root")
+        and any(
+            item.arg == "observation_deadline"
+            and isinstance(item.value, ast.Call)
+            and named(item.value.func, "min")
+            and len(item.value.args) == 2
+            and named(item.value.args[0], "deadline")
+            for item in call.keywords
+        )
+    ]
+    initial_verified_root_assignments = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "last_verified_root") for target in node.targets)
+        and isinstance(node.value, ast.IfExp)
+        and any(named(child, "initial_root") for child in ast.walk(node.value))
+        and any(
+            isinstance(child, ast.Call)
+            and named(child.func, "_verified_app_owned_snapshot_identity")
+            for child in ast.walk(node.value)
+        )
+    ]
+    observer_identity_checks = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.Call)
+        and named(node.func, "_verified_app_owned_snapshot_identity")
+    ]
+    if (
+        len(observer_ui_calls) != 2
+        or len(forwarded_warm_owner) != 1
+        or len(initial_verified_root_assignments) != 1
+        or len(observer_identity_checks) < 2
+        or "last_verified_root = root" not in observer_source
+        or "last_verified_root = None" not in observer_source
+    ):
+        return ("menu-warm-snapshot-owner-not-forwarded",)
+    identity_helper = defs.get("_verified_app_owned_snapshot_identity")
+    if identity_helper is None:
+        return ("menu-warm-snapshot-owner-identity-missing",)
+    identity_source = ast.get_source_segment(source, identity_helper) or ""
+    required_identity_fields = (
+        "app-native-view-plus-webview-dom",
+        "snapshot-request-id",
+        "snapshot-receipt-request-id",
+        "activity-resumed",
+        "activity-foreground",
+        "process-id",
+        "process-instance-id",
+        "receiver-pid",
+        "receiver-process-instance-id",
+        "receiver-instance-id",
+        "receiver-activity-instance-id",
+        "receiver-application-start-elapsed-realtime-ms",
+        "receiver-ready-elapsed-realtime-ms",
+        "receiver-activity-lifecycle-elapsed-realtime-ms",
+    )
+    if any(field not in identity_source for field in required_identity_fields):
+        return ("menu-warm-snapshot-owner-identity-incomplete",)
+    ui_tree_parameters = [
+        argument.arg for argument in (
+            list(ui_tree.args.posonlyargs) + list(ui_tree.args.args) + list(ui_tree.args.kwonlyargs)
+        )
+    ]
+    if "previous_snapshot_root" not in ui_tree_parameters:
+        return ("menu-warm-snapshot-owner-not-forwarded",)
+    previous_identity_assignments = [
+        node for node in ui_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "previous_snapshot_identity") for target in node.targets)
+    ]
+    if (
+        len(previous_identity_assignments) != 1
+        or not isinstance(previous_identity_assignments[0].value, ast.IfExp)
+        or not named(previous_identity_assignments[0].value.test, "previous_snapshot_root")
+        and not (
+            isinstance(previous_identity_assignments[0].value.test, ast.Compare)
+            and named(previous_identity_assignments[0].value.test.left, "previous_snapshot_root")
+            and len(previous_identity_assignments[0].value.test.ops) == 1
+            and isinstance(previous_identity_assignments[0].value.test.ops[0], ast.IsNot)
+            and isinstance(previous_identity_assignments[0].value.test.comparators[0], ast.Constant)
+            and previous_identity_assignments[0].value.test.comparators[0].value is None
+        )
+    ):
+        return ("menu-warm-snapshot-owner-not-forwarded",)
+    previous_identity_calls = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Call)
+        and named(node.func, "_verified_app_owned_snapshot_identity")
+        and len(node.args) == 1 and named(node.args[0], "previous_snapshot_root")
+    ]
+    if len(previous_identity_calls) != 1:
+        return ("menu-warm-snapshot-owner-not-forwarded",)
     planner_calls = [
         node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Call) and named(node.func, "menu_transition_observation_plan")
     ]
+    warm_owner_keywords = [
+        keyword for call in planner_calls for keyword in call.keywords
+        if keyword.arg == "previous_snapshot_verified"
+        and isinstance(keyword.value, ast.Compare)
+        and named(keyword.value.left, "previous_snapshot_identity")
+        and len(keyword.value.ops) == 1 and isinstance(keyword.value.ops[0], ast.IsNot)
+        and len(keyword.value.comparators) == 1
+        and isinstance(keyword.value.comparators[0], ast.Constant)
+        and keyword.value.comparators[0].value is None
+    ]
     if (
         len(planner_calls) != 1 or len(planner_calls[0].args) != 1
         or not named(planner_calls[0].args[0], "transition_remaining")
-        or planner_calls[0].keywords
+        or len(warm_owner_keywords) != 1
         or any(isinstance(node, ast.Call) and named(node.func, "ui_observation_plan")
                for node in ast.walk(ui_tree))
     ):
-        return ("menu-transition-ui-automator-not-allowed",)
+        return ("menu-warm-snapshot-owner-not-forwarded",)
+    warm_root_assignments = [
+        node for node in ui_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "warm_snapshot_root") for target in node.targets)
+    ]
+    expected_warm_root = ast.parse(
+        'previous_snapshot_root if observation_route == "app-view-warm" else None',
+        mode="eval",
+    ).body
+    if (
+        len(warm_root_assignments) != 1
+        or ast.dump(warm_root_assignments[0].value, include_attributes=False)
+            != ast.dump(expected_warm_root, include_attributes=False)
+    ):
+        return ("menu-warm-snapshot-owner-not-forwarded",)
+    warm_snapshot_calls = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Call)
+        and named(node.func, "application_ui_tree_snapshot")
+        and any(keyword.arg == "previous_snapshot_root" and named(keyword.value, "warm_snapshot_root")
+                for keyword in node.keywords)
+    ]
+    if len(warm_snapshot_calls) != 1:
+        return ("menu-warm-snapshot-owner-not-forwarded",)
+    snapshot_fn = defs.get("application_ui_tree_snapshot")
+    snapshot_parameters = [
+        argument.arg for argument in (
+            list(snapshot_fn.args.posonlyargs) + list(snapshot_fn.args.args) + list(snapshot_fn.args.kwonlyargs)
+        )
+    ] if snapshot_fn is not None else []
+    snapshot_readiness_checks = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Call) and named(node.func, "_validate_dispatch_against_readiness")
+    ] if snapshot_fn is not None else []
+    if (
+        "previous_snapshot_root" not in snapshot_parameters
+        or len(snapshot_readiness_checks) != 2
+        or not any(
+            isinstance(node, ast.Call) and named(node.func, "app_view_warm_snapshot_budget_ready")
+            for node in ast.walk(snapshot_fn)
+        )
+    ):
+        return ("menu-warm-snapshot-owner-not-forwarded",)
     route_assignments = [
         node for node in ui_tree.body if isinstance(node, ast.Assign)
         and any(named(target, "observation_route") for target in node.targets)
@@ -954,6 +1105,32 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             call.func = ast.Name(id="ui_observation_plan", ctx=ast.Load())
             call.keywords.append(ast.keyword(arg="grace_available", value=ast.Constant(False)))
 
+    elif kind == "warm-owner-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ]
+        keywords = [
+            keyword for call in calls for keyword in call.keywords
+            if keyword.arg == "previous_snapshot_root" and named(keyword.value, "last_verified_root")
+        ]
+        if len(calls) != 2 or len(keywords) != 1:
+            raise AssertionError("warm-owner forwarding mutation expected one exact prior-root argument")
+        keywords[0].arg = "removed_previous_snapshot_root"
+
+    elif kind == "warm-planner-owner-gate":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "menu_transition_observation_plan")
+        ]
+        keywords = [
+            keyword for call in calls for keyword in call.keywords
+            if keyword.arg == "previous_snapshot_verified"
+        ]
+        if len(calls) != 1 or len(keywords) != 1:
+            raise AssertionError("warm planner gate mutation expected one exact verified-owner keyword")
+        calls[0].keywords.remove(keywords[0])
+
     elif kind == "fallback-deadline":
         assignments = [
             node for node in ast.walk(function)
@@ -995,6 +1172,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     """Reproduce #1333's logged app-view 52/33/19 -> marker-poor UIA transition."""
     tree = ast.parse(source)
     names = (
+        "_verified_app_owned_snapshot_identity",
         "menu_observation_nodes", "menu_is_open", "menu_button_is_visible",
         "menu_title_only_transition", "menu_state_observation",
         "menu_unknown_observation_signature", "menu_closed_evidence_signature",
@@ -1006,13 +1184,26 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
         raise AssertionError("menu snapshot fixture could not bind every live observer function")
 
     def make_snapshot(provider, native_count, web_count, menu_button=False, dialog_open=False, dom_decoy=False):
+        request_id = (
+            "nqv-view-3515623312335"
+            if provider == "app-native-view-plus-webview-dom"
+            else "uiautomator-#1333"
+        )
+        process_instance_id = "0ee1df36-2bca-47a8-b4af-0a77c62f2834"
         root = ET.Element("hierarchy", {
             "source": provider,
-            "snapshot-request-id": "nqv-view-3515623312335" if provider == "app-native-view-plus-webview-dom" else "uiautomator-#1333",
+            "snapshot-request-id": request_id,
+            "snapshot-receipt-request-id": request_id,
             "activity": "MainActivity", "activity-instance-id": "174028790",
-            "process-id": "4326", "process-instance-id": "0ee1df36-2bca-47a8-b4af-0a77c62f2834",
-            "receiver-pid": "4326", "receiver-instance-id": "97379874",
+            "process-name": "vn.nongquangvinh.nqvbrowser",
+            "activity-resumed": "true", "activity-foreground": "true",
+            "process-id": "4326", "process-instance-id": process_instance_id,
+            "receiver-pid": "4326", "receiver-process-instance-id": process_instance_id,
+            "receiver-instance-id": "97379874",
             "receiver-activity-instance-id": "174028790",
+            "receiver-application-start-elapsed-realtime-ms": "1000",
+            "receiver-ready-elapsed-realtime-ms": "1034",
+            "receiver-activity-lifecycle-elapsed-realtime-ms": "1040",
         })
         for index in range(native_count):
             if menu_button and index == 0:
@@ -1097,6 +1288,32 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
         native_fixture_ns,
         native_fixture_ns,
     )
+    verified_identity = native_fixture_ns["_verified_app_owned_snapshot_identity"](app_closed)
+    if (
+        verified_identity is None
+        or verified_identity.get("pid") != 4326
+        or verified_identity.get("activityInstanceId") != 174028790
+        or verified_identity.get("receiverInstanceId") != 97379874
+        or verified_identity.get("requestId") != app_closed.attrib.get("snapshot-request-id")
+    ):
+        raise AssertionError("fresh app-owned tree did not preserve its exact prior PID/process/Activity/receiver identity")
+
+    for mutation, key, value in (
+        ("receipt nonce", "snapshot-receipt-request-id", "nqv-view-stale"),
+        ("foreground", "activity-foreground", "false"),
+        ("process PID", "receiver-pid", "4327"),
+        ("process generation", "receiver-process-instance-id", "stale-process-generation"),
+        ("Activity instance", "receiver-activity-instance-id", "174028791"),
+        ("receiver instance", "receiver-instance-id", "0"),
+        ("receiver readiness order", "receiver-ready-elapsed-realtime-ms", "999"),
+    ):
+        changed = ET.fromstring(ET.tostring(app_closed, encoding="unicode"))
+        changed.set(key, value)
+        if native_fixture_ns["_verified_app_owned_snapshot_identity"](changed) is not None:
+            raise AssertionError(
+                "warm snapshot owner helper accepted a mutated " + mutation
+            )
+
     for candidate in (app_closed_webdom_drift, app_closed_native_only):
         if native_fixture_ns["menu_is_open"](candidate):
             raise AssertionError("WebDOM-only menu labels must not prove the native menu is open")
@@ -1145,9 +1362,17 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     def make_runtime(output: Path):
         clock = FakeClock()
         routes = []
-        def ui_tree_stub(observation_chain_item=None, observation_deadline=None):
+        def ui_tree_stub(
+            observation_chain_item=None,
+            observation_deadline=None,
+            previous_snapshot_root=None,
+        ):
             provider = "app-view" if observation_deadline is not None else "uiautomator"
-            routes.append({"provider": provider, "deadline": observation_deadline})
+            routes.append({
+                "provider": provider,
+                "deadline": observation_deadline,
+                "previousSnapshotRoot": previous_snapshot_root,
+            })
             return app_closed if provider == "app-view" else uia_unknown
         namespace = {
             "re": re, "ET": ET, "json": json, "time": clock,
@@ -1157,6 +1382,9 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             "menu_transition_deadline_outcome": menu_transition_deadline_outcome,
             "UiObservationUnavailableError": UiObservationUnavailableError,
             "_menu_state_absolute_deadline": lambda value: value,
+            "_verified_app_owned_snapshot_identity": native_fixture_ns[
+                "_verified_app_owned_snapshot_identity"
+            ],
             "ui_tree": ui_tree_stub, "ui_text": ui_text, "out": output,
         }
         module = ast.Module(body=selected, type_ignores=[])
@@ -1233,6 +1461,8 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             raise AssertionError("forwarded app-view deadline did not produce stable positive closure")
         if len(samples) != 2 or len(fixed_routes) != 1 or fixed_routes[0]["provider"] != "app-view":
             raise AssertionError("forwarded deadline did not retain the same-provider two-sample proof")
+        if fixed_routes[0]["previousSnapshotRoot"] is not app_closed:
+            raise AssertionError("second menu sample did not receive the exact verified prior app-owned root")
 
     # The live classifier still recognizes MainActivity's actual Dialog markers as open.
     dialog_open = make_snapshot("app-native-view-plus-webview-dom", 33, 19, dialog_open=True)
@@ -1300,6 +1530,9 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "planner-grace", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "planner-reserve", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
+        ("ui_tree", "warm-planner-owner-gate", "menu-warm-snapshot-owner-not-forwarded"),
+        ("wait_for_menu_observation_until_decisive", "warm-owner-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
         ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
         ("scroll_menu_until_visible", "duplicate-target",

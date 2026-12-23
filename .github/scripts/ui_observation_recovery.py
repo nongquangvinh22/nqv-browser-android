@@ -64,6 +64,18 @@ APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (
     APP_VIEW_FALLBACK_MINIMUM_SECONDS
     + UI_OBSERVATION_GRACE_CUSHION_SECONDS
 )
+# A second menu sample can reuse only the exact owner/receiver identities from
+# the immediately preceding app-owned snapshot. The new nonce still has its own
+# Main-Looper watchdog, progress tail, result-read reserve and bounded dispatch.
+APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS = 0.50
+APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS = 0.20
+APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS = (
+    APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+    + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
+    + APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
+    + APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS
+    + APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS
+)
 
 
 def ui_observation_app_view_progress_eligible(
@@ -196,17 +208,23 @@ def ui_observation_plan(remaining_seconds: float, grace_available: bool = True) 
     return "uiautomator-grace", extension
 
 
-def menu_transition_observation_plan(remaining_seconds: float) -> tuple[str, float]:
-    """Use the nonce/owner-bound app tree for menu transitions; never spend their deadline on UIAutomator."""
+def menu_transition_observation_plan(
+    remaining_seconds: float,
+    previous_snapshot_verified: bool = False,
+) -> tuple[str, float]:
+    """Use a cold owner-bound route first, then a nonce-fresh same-owner warm sample."""
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("menu transition observation budgets must be finite")
     if remaining < 0:
         raise ValueError("menu transition observation budget cannot be negative")
+    if type(previous_snapshot_verified) is not bool:
+        raise TypeError("previous menu snapshot verification must be a boolean")
+    if previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS:
+        return ("app-view-warm", 0.0)
     if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
         return ("app-view", 0.0)
     return ("unavailable", 0.0)
-
 
 def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     """Cap one foreground-owner read while preserving a separate marker-read window."""
@@ -298,6 +316,14 @@ def app_view_fallback_budget_ready(remaining_seconds: float) -> bool:
     if owner_timeout is None:
         return False
     return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+
+def app_view_warm_snapshot_budget_ready(remaining_seconds: float) -> bool:
+    """Require the measured Looper, poll, result-read and bounded fresh-receipt window."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("warm app-view snapshot budgets must be finite")
+    return remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
 
 
 def app_view_snapshot_start_stall_retry_allowed(
@@ -3514,10 +3540,31 @@ def run_fixtures() -> int:
     assert app_view_marker_budget_ready(6.797 - APP_VIEW_OWNER_PROBE_MAX_SECONDS)
     assert ui_observation_plan(5.499, grace_available=False) == ("unavailable", 0.0)
     # Menu-local transitions must not spend their 10s deadline on a slow UIAutomator
-    # dump before starting the nonce/owner-bound app-owned snapshot.
+    # dump before starting the nonce/owner-bound app-owned snapshot. The first
+    # observation still needs the full cold owner/marker reserve; only a second
+    # fresh nonce may use the exact previously verified same-owner handshake.
     for menu_remaining in (10.0, 8.75, 5.50):
         assert menu_transition_observation_plan(menu_remaining) == ("app-view", 0.0)
+    assert abs(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 4.40) < 0.001
+    assert menu_transition_observation_plan(4.50) == ("unavailable", 0.0)
+    assert menu_transition_observation_plan(
+        4.40, previous_snapshot_verified=True
+    ) == ("app-view-warm", 0.0)
+    assert menu_transition_observation_plan(
+        4.399, previous_snapshot_verified=True
+    ) == ("unavailable", 0.0)
+    assert app_view_warm_snapshot_budget_ready(4.40)
+    assert not app_view_warm_snapshot_budget_ready(4.399)
+    assert menu_transition_observation_plan(
+        4.50, previous_snapshot_verified=False
+    ) == ("unavailable", 0.0)
     assert menu_transition_observation_plan(5.499) == ("unavailable", 0.0)
+    try:
+        menu_transition_observation_plan(4.50, previous_snapshot_verified=1)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("warm menu route must require a boolean verified-owner proof")
     for invalid_menu_budget in (float("nan"), float("inf"), -0.001):
         try:
             menu_transition_observation_plan(invalid_menu_budget)
@@ -3823,6 +3870,25 @@ def run_fixtures() -> int:
         "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
         "remaining >= APP_VIEW_FALLBACK_MINIMUM_SECONDS",
         "menu-transition-floor",
+    )
+
+    mutated_menu_warm_owner_gate = policy_ast_mutation_if_test(
+        "menu_transition_observation_plan",
+        "previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "menu-transition-warm-owner-gate",
+    )
+    menu_warm_owner_reason = (
+        "a 4.50s follow-up may use the warm route only with a verified prior app-owned owner"
+    )
+    expect_policy_rejection(
+        "menu-transition-warm-owner-gate",
+        mutated_menu_warm_owner_gate,
+        lambda policy: require_policy(
+            policy["menu_transition_observation_plan"](4.50, False) == ("unavailable", 0.0),
+            menu_warm_owner_reason,
+        ),
+        menu_warm_owner_reason,
     )
     menu_transition_floor_reason = (
         "menu transitions must retain the 5.50s owner/marker window plus 0.50s cushion"
@@ -4404,8 +4470,9 @@ def run_fixtures() -> int:
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
         "snapshot-retry-dispatch-read-reserve",
         "menu-transition-ui-automator-route", "menu-transition-floor",
+        "menu-transition-warm-owner-gate",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 29:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 30:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -4627,7 +4694,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=29/29 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=30/30 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )

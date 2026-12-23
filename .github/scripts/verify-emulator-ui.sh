@@ -363,6 +363,8 @@ from ui_observation_recovery import (
     app_owned_fallback_allowed,
     app_view_fallback_budget_ready,
     app_view_marker_budget_ready,
+    app_view_warm_snapshot_budget_ready,
+    APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
     app_view_owner_probe_timeout,
     app_view_owner_probe_attempt_timeout,
     app_view_owner_probe_deadline,
@@ -5743,13 +5745,105 @@ def _read_app_view_snapshot_metadata_with_retry(
     )
 
 
-def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, require_web_dom=False):
+def _verified_app_owned_snapshot_identity(root):
+    """Return a reusable owner baseline only from a complete, nonce/receipt-bound native tree."""
+    if root is None or not isinstance(root, ET.Element):
+        return None
+    attrs = root.attrib
+    if attrs.get("source") != "app-native-view-plus-webview-dom":
+        return None
+    activity = str(attrs.get("activity") or "")
+    process_name = str(attrs.get("process-name") or "")
+    package = "vn.nongquangvinh.nqvbrowser"
+    if activity == "MainActivity" and process_name == package:
+        owner_kind = "normal"
+        receiver_thread = "NQV-Acceptance-main"
+    elif activity == "PrivateActivity" and process_name == package + ":private":
+        owner_kind = "private"
+        receiver_thread = "NQV-Acceptance-private"
+    else:
+        return None
+    request_id = str(attrs.get("snapshot-request-id") or "")
+    if (
+        not request_id.startswith("nqv-view-")
+        or attrs.get("snapshot-receipt-request-id") != request_id
+        or attrs.get("activity-resumed") != "true"
+        or attrs.get("activity-foreground") != "true"
+    ):
+        return None
+    try:
+        process_pid = int(attrs.get("process-id", ""))
+        receiver_pid = int(attrs.get("receiver-pid", ""))
+        activity_instance_id = int(attrs.get("activity-instance-id", ""))
+        receiver_activity_instance_id = int(attrs.get("receiver-activity-instance-id", ""))
+        receiver_instance_id = int(attrs.get("receiver-instance-id", ""))
+        application_start = int(attrs.get("receiver-application-start-elapsed-realtime-ms", ""))
+        receiver_ready = int(attrs.get("receiver-ready-elapsed-realtime-ms", ""))
+        activity_lifecycle = int(attrs.get("receiver-activity-lifecycle-elapsed-realtime-ms", ""))
+    except (TypeError, ValueError):
+        return None
+    process_instance_id = str(attrs.get("process-instance-id") or "")
+    receiver_process_instance_id = str(attrs.get("receiver-process-instance-id") or "")
+    if (
+        process_pid <= 1
+        or receiver_pid != process_pid
+        or activity_instance_id <= 0
+        or receiver_activity_instance_id != activity_instance_id
+        or receiver_instance_id <= 0
+        or not process_instance_id
+        or receiver_process_instance_id != process_instance_id
+        or application_start <= 0
+        or receiver_ready < application_start
+        or activity_lifecycle < receiver_ready
+        or not any(node.attrib.get("source") == "native" for node in root.iter("node"))
+    ):
+        return None
+    return {
+        "ownerKind": owner_kind,
+        "activity": activity,
+        "processName": process_name,
+        "pid": receiver_pid,
+        "processInstanceId": process_instance_id,
+        "activityInstanceId": receiver_activity_instance_id,
+        "receiverInstanceId": receiver_instance_id,
+        "receiverThread": receiver_thread,
+        "applicationOnCreateElapsedRealtimeMs": application_start,
+        "receiverReadyElapsedRealtimeMs": receiver_ready,
+        "activityLifecycleElapsedRealtimeMs": activity_lifecycle,
+        "requestId": request_id,
+    }
+
+
+def application_ui_tree_snapshot(
+    reason="uiautomator-null-root",
+    timeout=12.0,
+    require_web_dom=False,
+    previous_snapshot_root=None,
+):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
+    previous_identity = (
+        _verified_app_owned_snapshot_identity(previous_snapshot_root)
+        if previous_snapshot_root is not None else None
+    )
+    if previous_snapshot_root is not None and previous_identity is None:
+        raise RuntimeError(
+            "app-view warm snapshot rejected an incomplete prior owner/receiver receipt"
+        )
+    warm_snapshot = previous_identity is not None
     effective_timeout = min(float(timeout), check_acceptance_deadline("app-view-fallback-budget:" + str(reason)))
-    if not app_view_fallback_budget_ready(effective_timeout):
+    budget_ready = (
+        app_view_warm_snapshot_budget_ready(effective_timeout)
+        if warm_snapshot else app_view_fallback_budget_ready(effective_timeout)
+    )
+    if not budget_ready:
+        required = (
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            if warm_snapshot else APP_VIEW_FALLBACK_MINIMUM_SECONDS
+        )
         raise UiObservationUnavailableError(
             "app-view fallback withheld: independent owner/marker budget is unavailable; "
-            f"remaining={effective_timeout:.3f}s required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
+            f"remaining={effective_timeout:.3f}s required={required:.3f}s "
+            f"warmSameOwner={warm_snapshot}"
         )
     deadline = time.monotonic() + effective_timeout
     package = "vn.nongquangvinh.nqvbrowser"
@@ -5757,55 +5851,66 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
     owner_line = ""
     owner_kind = None
     owner_observations = []
-    owner_probe_started = time.monotonic()
-    owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
-    owner_probe_attempts = 0
-    while (
-        owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
-        and time.monotonic() < owner_probe_deadline
-    ):
-        owner_remaining = min(
-            owner_probe_deadline - time.monotonic(),
-            deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+    if warm_snapshot:
+        # The previous tree is a fresh, independently accepted owner baseline.
+        # The new broadcast receipt and metadata below must re-prove this exact
+        # PID/process generation, receiver instance and Activity instance.
+        owner_kind = previous_identity["ownerKind"]
+        owner_line = (
+            "prior-verified-app-owned-snapshot:"
+            + previous_identity["requestId"]
+            + ";sameProcessInstance=true;sameActivityInstance=true"
         )
-        owner_timeout = app_view_owner_probe_attempt_timeout(
-            owner_remaining,
-            APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts,
-        )
-        if owner_timeout is None or owner_timeout <= 0.05:
-            break
-        owner_probe_attempts += 1
-        try:
-            owner_result = bounded_adb_command(
-                ["shell", "dumpsys", "activity", "activities"],
-                timeout=owner_timeout,
-                check=False,
-                return_result=True,
+    else:
+        owner_probe_started = time.monotonic()
+        owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
+        owner_probe_attempts = 0
+        while (
+            owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
+            and time.monotonic() < owner_probe_deadline
+        ):
+            owner_remaining = min(
+                owner_probe_deadline - time.monotonic(),
+                deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
             )
-            owner_dump = owner_result.stdout
-        except Exception as error:
-            owner_dump = ""
-            owner_observations.append("owner-probe-error:" + repr(error))
-        activity_lines = owner_dump.splitlines()
-        owner_line = next((line for line in activity_lines if "topResumedActivity" in line), "")
-        if not owner_line:
-            owner_line = next((line for line in activity_lines if "mResumedActivity" in line), "")
-        if ".PrivateActivity" in owner_line or package + ".PrivateActivity" in owner_line:
-            owner_kind = "private"
-            break
-        if ".MainActivity" in owner_line or package + ".MainActivity" in owner_line:
-            owner_kind = "normal"
-            break
-        owner_observations.append(owner_line or "no-resumed-Activity")
-        owner_sleep_budget = owner_probe_deadline - time.monotonic()
-        if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
-            time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
-    if owner_kind is None:
-        raise UiObservationUnavailableError(
-            "uiautomator-app-snapshot-foreground-owner-unavailable: "
-            f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
-            f"activityDump={owner_dump[-1800:]}"
-        )
+            owner_timeout = app_view_owner_probe_attempt_timeout(
+                owner_remaining,
+                APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts,
+            )
+            if owner_timeout is None or owner_timeout <= 0.05:
+                break
+            owner_probe_attempts += 1
+            try:
+                owner_result = bounded_adb_command(
+                    ["shell", "dumpsys", "activity", "activities"],
+                    timeout=owner_timeout,
+                    check=False,
+                    return_result=True,
+                )
+                owner_dump = owner_result.stdout
+            except Exception as error:
+                owner_dump = ""
+                owner_observations.append("owner-probe-error:" + repr(error))
+            activity_lines = owner_dump.splitlines()
+            owner_line = next((line for line in activity_lines if "topResumedActivity" in line), "")
+            if not owner_line:
+                owner_line = next((line for line in activity_lines if "mResumedActivity" in line), "")
+            if ".PrivateActivity" in owner_line or package + ".PrivateActivity" in owner_line:
+                owner_kind = "private"
+                break
+            if ".MainActivity" in owner_line or package + ".MainActivity" in owner_line:
+                owner_kind = "normal"
+                break
+            owner_observations.append(owner_line or "no-resumed-Activity")
+            owner_sleep_budget = owner_probe_deadline - time.monotonic()
+            if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
+                time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
+        if owner_kind is None:
+            raise UiObservationUnavailableError(
+                "uiautomator-app-snapshot-foreground-owner-unavailable: "
+                f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
+                f"activityDump={owner_dump[-1800:]}"
+            )
 
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
@@ -5814,33 +5919,84 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         if owner_kind == "private" else
         package + ".action.DEBUG_UI_TREE_SNAPSHOT"
     )
-    marker_remaining = deadline - time.monotonic()
-    if not app_view_marker_budget_ready(marker_remaining):
-        raise UiObservationUnavailableError(
-            "app-view fallback marker window unavailable before receiver/Activity reads; "
-            f"remaining={max(0.0, marker_remaining):.3f}s "
-            f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s"
+    if warm_snapshot:
+        readiness = {
+            "pid": previous_identity["pid"],
+            "processInstanceId": previous_identity["processInstanceId"],
+            "receiverThread": previous_identity["receiverThread"],
+            "receiverInstanceId": previous_identity["receiverInstanceId"],
+            "activityInstanceId": previous_identity["activityInstanceId"],
+            "applicationOnCreateElapsedRealtimeMs": previous_identity["applicationOnCreateElapsedRealtimeMs"],
+            "receiverReadyElapsedRealtimeMs": previous_identity["receiverReadyElapsedRealtimeMs"],
+            "activityLifecycleElapsedRealtimeMs": previous_identity["activityLifecycleElapsedRealtimeMs"],
+        }
+    else:
+        marker_remaining = deadline - time.monotonic()
+        if not app_view_marker_budget_ready(marker_remaining):
+            raise UiObservationUnavailableError(
+                "app-view fallback marker window unavailable before receiver/Activity reads; "
+                f"remaining={max(0.0, marker_remaining):.3f}s "
+                f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s"
+            )
+        readiness = wait_for_acceptance_channel_ready(
+            owner_kind, expected_activity, expected_process,
+            timeout=min(8.0, marker_remaining),
+            label="uiautomator-app-snapshot", external_deadline=deadline,
         )
-    readiness = wait_for_acceptance_channel_ready(
-        owner_kind, expected_activity, expected_process,
-        timeout=min(8.0, marker_remaining),
-        label="uiautomator-app-snapshot", external_deadline=deadline,
-    )
     request_id = "nqv-view-" + str(time.monotonic_ns())
     superseded_request_id = None
     filename = "nqv-ui-tree-" + request_id + ".json"
     cache_path = "cache/" + filename
     receipt_path = "cache/nqv-ui-tree-dispatch-" + request_id + ".json"
-    broadcast_output = adb(
-        "shell", "am", "broadcast", "-a", action, "-p", package,
-        "--es", "requestId", request_id, timeout=3.0, check=False
-    )
+    if warm_snapshot:
+        # A warm menu poll has already proven the owner generation. Bound the
+        # fresh nonce broadcast+receipt pair to its explicit 500ms reserve.
+        dispatch_remaining = deadline - time.monotonic()
+        if dispatch_remaining <= 0.05:
+            raise UiObservationUnavailableError(
+                "warm app-view snapshot lost its bounded dispatch reserve before broadcast"
+            )
+        dispatch_result = bounded_adb_command(
+            [
+                "shell", "am", "broadcast", "-a", action, "-p", package,
+                "--es", "requestId", request_id,
+            ],
+            timeout=min(0.25, dispatch_remaining),
+            check=False,
+            return_result=True,
+        )
+        broadcast_output = (
+            dispatch_result.stdout
+            if isinstance(dispatch_result.stdout, str) else ""
+        )
+    else:
+        broadcast_output = adb(
+            "shell", "am", "broadcast", "-a", action, "-p", package,
+            "--es", "requestId", request_id, timeout=3.0, check=False
+        )
     result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast_output)
     result_code = int(result_match.group(1)) if result_match else None
-    receipt_output = adb(
-        "shell", "run-as", package, "cat", receipt_path,
-        timeout=1.5, check=False
-    )
+    if warm_snapshot:
+        receipt_remaining = deadline - time.monotonic()
+        if receipt_remaining <= 0.05:
+            raise UiObservationUnavailableError(
+                "warm app-view snapshot lost its bounded receipt-read reserve"
+            )
+        receipt_result = bounded_adb_command(
+            ["shell", "run-as", package, "cat", receipt_path],
+            timeout=min(0.25, receipt_remaining),
+            check=False,
+            return_result=True,
+        )
+        receipt_output = (
+            receipt_result.stdout
+            if isinstance(receipt_result.stdout, str) else ""
+        )
+    else:
+        receipt_output = adb(
+            "shell", "run-as", package, "cat", receipt_path,
+            timeout=1.5, check=False
+        )
     receipt = None
     try:
         candidate_receipt = json.loads(receipt_output)
@@ -8795,42 +8951,69 @@ def _test_ui_observation_budget_1071():
         if len(functions) != 1:
             raise AssertionError("menu transition policy must have one live definition")
         function = functions[0]
-        if [argument.arg for argument in function.args.args] != ["remaining_seconds"]:
-            raise AssertionError("menu transition policy must accept exactly the remaining deadline")
+        if (
+            [argument.arg for argument in function.args.args]
+                != ["remaining_seconds", "previous_snapshot_verified"]
+            or len(function.args.defaults) != 1
+            or not isinstance(function.args.defaults[0], ast.Constant)
+            or function.args.defaults[0].value is not False
+        ):
+            raise AssertionError(
+                "menu transition policy must accept the remaining deadline plus a default-false verified-owner proof"
+            )
+        warm_gate = ast.parse(
+            "previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+            mode="eval",
+        ).body
         direct_gate = ast.parse(
             "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS", mode="eval"
         ).body
-        matches = [
+        warm_matches = [
+            node for node in function.body
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(warm_gate, include_attributes=False)
+        ]
+        direct_matches = [
             node for node in function.body
             if isinstance(node, ast.If)
             and ast.dump(node.test, include_attributes=False)
                 == ast.dump(direct_gate, include_attributes=False)
         ]
-        app_return = ast.parse('("app-view", 0.0)', mode="eval").body
+        warm_return = ast.parse('("app-view-warm", 0.0)', mode="eval").body
+        direct_return = ast.parse('("app-view", 0.0)', mode="eval").body
         unavailable_return = ast.parse('("unavailable", 0.0)', mode="eval").body
         if (
-            len(matches) != 1
-            or len(matches[0].body) != 1
-            or not isinstance(matches[0].body[0], ast.Return)
-            or ast.dump(matches[0].body[0].value, include_attributes=False)
-                != ast.dump(app_return, include_attributes=False)
+            len(warm_matches) != 1
+            or len(warm_matches[0].body) != 1
+            or not isinstance(warm_matches[0].body[0], ast.Return)
+            or ast.dump(warm_matches[0].body[0].value, include_attributes=False)
+                != ast.dump(warm_return, include_attributes=False)
+            or len(direct_matches) != 1
+            or len(direct_matches[0].body) != 1
+            or not isinstance(direct_matches[0].body[0], ast.Return)
+            or ast.dump(direct_matches[0].body[0].value, include_attributes=False)
+                != ast.dump(direct_return, include_attributes=False)
+            or function.body.index(warm_matches[0]) >= function.body.index(direct_matches[0])
             or not isinstance(function.body[-1], ast.Return)
             or ast.dump(function.body[-1].value, include_attributes=False)
                 != ast.dump(unavailable_return, include_attributes=False)
         ):
             raise AssertionError(
-                "menu transition policy must require the full 5.50s app-owned route and fail closed below it"
+                "menu transition policy must require 4.40s plus a verified prior owner for warm reads, "
+                "and retain the full 5.50s cold route"
             )
         required_guards = (
             "if not math.isfinite(remaining):",
             'raise ValueError("menu transition observation budgets must be finite")',
             "if remaining < 0:",
             'raise ValueError("menu transition observation budget cannot be negative")',
+            "if type(previous_snapshot_verified) is not bool:",
         )
         missing = [token for token in required_guards if token not in actual]
         if missing:
             raise AssertionError(
-                "menu transition policy must reject non-finite and negative remaining budgets: "
+                "menu transition policy must reject non-finite, negative, and non-boolean owner budgets: "
                 + repr(missing)
             )
 
@@ -10753,9 +10936,15 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("menu transition policy binding mutation was accepted")
     for menu_remaining in (10.0, 8.75, 5.50):
         if menu_transition_observation_plan(menu_remaining) != ("app-view", 0.0):
-            raise AssertionError("Menu transition must select app-owned observation at/above 5.50s")
+            raise AssertionError("Menu transition must select cold app-owned observation at/above 5.50s")
     if menu_transition_observation_plan(5.499) != ("unavailable", 0.0):
-        raise AssertionError("Menu transition below 5.50s must remain fail-closed")
+        raise AssertionError("Unverified menu transition below 5.50s must remain fail-closed")
+    if menu_transition_observation_plan(4.40, previous_snapshot_verified=True) != ("app-view-warm", 0.0):
+        raise AssertionError("Verified same-owner menu follow-up must select a new warm app-owned snapshot at 4.40s")
+    if menu_transition_observation_plan(4.399, previous_snapshot_verified=True) != ("unavailable", 0.0):
+        raise AssertionError("Warm app-owned menu snapshot below its measured budget must fail closed")
+    if menu_transition_observation_plan(4.50, previous_snapshot_verified=False) != ("unavailable", 0.0):
+        raise AssertionError("Warm app-owned route must not run without a prior owner receipt")
     require_allocator_progress_contract(allocator)
     require_scroll_progress_contract(scroll_member)
     require_menu_scroll_progress_contract(menu_scroll_member)
@@ -15871,7 +16060,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None):
     global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
@@ -16021,13 +16210,26 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             phase_remaining,
             max(0.0, float(observation_deadline) - time.monotonic()),
         )
-        observation_route = menu_transition_observation_plan(transition_remaining)
+        previous_snapshot_identity = (
+            _verified_app_owned_snapshot_identity(previous_snapshot_root)
+            if previous_snapshot_root is not None else None
+        )
+        observation_route = menu_transition_observation_plan(
+            transition_remaining,
+            previous_snapshot_verified=previous_snapshot_identity is not None,
+        )
         if observation_route[0] == "unavailable":
+            required_observation = (
+                APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                if previous_snapshot_identity is not None
+                else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+            )
             raise UiObservationUnavailableError(
                 "TIMEOUT_UI_OBSERVATION: menu transition deadline cannot fund a complete "
-                "owner/marker observation; "
+                "same-owner or cold app-view observation; "
                 f"remaining={transition_remaining:.3f}s "
-                f"required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.2f}s"
+                f"required={required_observation:.2f}s "
+                f"verifiedPriorOwner={previous_snapshot_identity is not None}"
             )
         observation_route = observation_route[0]
     if observation_route == "uiautomator":
@@ -16053,24 +16255,42 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
         if observation_deadline is not None:
             fallback_remaining = min(fallback_remaining, max(0.0, float(observation_deadline) - time.monotonic()))
-        if not app_view_fallback_budget_ready(fallback_remaining):
+        fallback_budget_ready = (
+            app_view_warm_snapshot_budget_ready(fallback_remaining)
+            if observation_route == "app-view-warm"
+            else app_view_fallback_budget_ready(fallback_remaining)
+        )
+        if not fallback_budget_ready:
+            required_fallback = (
+                APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                if observation_route == "app-view-warm"
+                else APP_VIEW_FALLBACK_MINIMUM_SECONDS
+            )
             raise UiObservationUnavailableError(
                 "app-view fallback not started: owner/marker reserve unavailable; "
                 f"remaining={fallback_remaining:.3f}s "
-                f"required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
+                f"required={required_fallback:.3f}s "
+                f"warmSameOwner={observation_route == 'app-view-warm'}"
             )
         # This is a new nonce-bound live View-tree request, never a cached or
         # stale UIAutomator hierarchy. It validates the foreground Activity,
         # process/PID/instance, active tab, modal stack, and focus owner; existing
         # selectors, measured bounds, and all video assertions remain unchanged.
+        warm_snapshot_root = (
+            previous_snapshot_root
+            if observation_route == "app-view-warm" else None
+        )
         root = application_ui_tree_snapshot(
             reason=(
-                "direct-app-view-budget-route:" + str(active_section or "unsectioned")
+                "verified-same-owner-warm-menu-transition:" + str(active_section or "unsectioned")
+                if observation_route == "app-view-warm"
+                else "direct-app-view-budget-route:" + str(active_section or "unsectioned")
                 if observation_route == "app-view"
                 else last_error[-900:]
             ),
             timeout=min(12.0, fallback_remaining),
             require_web_dom=require_web_dom,
+            previous_snapshot_root=warm_snapshot_root,
         )
         app_view_node_count = sum(1 for _ in root.iter("node"))
         app_view_web_dom_node_count = sum(
@@ -16922,6 +17142,11 @@ def wait_for_menu_observation_until_decisive(
         raise ValueError("expected menu state must be open, closed, or None")
     tracker = tracker or MenuStateObservationTracker()
     root = initial_root
+    last_verified_root = (
+        initial_root
+        if _verified_app_owned_snapshot_identity(initial_root) is not None
+        else None
+    )
     last_state = "unknown"
     stable_state = "unknown"
     last_xml = ""
@@ -16931,6 +17156,10 @@ def wait_for_menu_observation_until_decisive(
 
     while time.monotonic() < deadline:
         if root is not None:
+            if _verified_app_owned_snapshot_identity(root) is not None:
+                last_verified_root = root
+            else:
+                last_verified_root = None
             app_owned_verified = (
                 root.attrib.get("source") == "app-native-view-plus-webview-dom"
             )
@@ -17011,6 +17240,7 @@ def wait_for_menu_observation_until_decisive(
                 root = ui_tree(
                     observation_chain_item=target,
                     observation_deadline=min(deadline, float(observation_deadline)),
+                    previous_snapshot_root=last_verified_root,
                 )
             last_error = ""
         except UiObservationUnavailableError as error:
