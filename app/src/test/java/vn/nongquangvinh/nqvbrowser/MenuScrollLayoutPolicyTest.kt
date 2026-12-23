@@ -61,42 +61,42 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
-    fun menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates() {
+    fun menuScrollBottomInsetUsesActualDockTopAndNavigationInsetCoordinates() {
         val requiredGap = 44 // 16dp at 440dpi.
-        assertEquals(45, MenuScrollLayoutPolicy.requiredWindowLiftPx(2115, 2114, requiredGap))
-        assertEquals(59, MenuScrollLayoutPolicy.requiredWindowLiftPx(2129, 2114, requiredGap))
-        assertEquals(29, MenuScrollLayoutPolicy.requiredWindowLiftPx(2129, 2144, requiredGap))
-        assertEquals(0, MenuScrollLayoutPolicy.requiredWindowLiftPx(2050, 2114, requiredGap))
+        assertEquals(45, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(2115, 2114, requiredGap))
+        assertEquals(59, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(2129, 2114, requiredGap))
+        assertEquals(29, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(2129, 2144, requiredGap))
+        assertEquals(0, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(2050, 2114, requiredGap))
         assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2070, 2114, requiredGap))
         assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2115, 2114, requiredGap))
         assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2114, requiredGap))
     }
 
     @Test
-    fun menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted() {
+    fun menuScrollBottomInsetMustBeAppliedBeforeFreshGeometryIsAccepted() {
         val beforeScrollBottomPx = 2129
         val dockTopPx = 2114
         val requiredClearancePx = 44
-        assertEquals(59, MenuScrollLayoutPolicy.requiredWindowLiftPx(beforeScrollBottomPx, dockTopPx, requiredClearancePx))
-        assertTrue(MenuScrollLayoutPolicy.acceptsAppliedWindowLift(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx))
-        assertFalse(MenuScrollLayoutPolicy.acceptsAppliedWindowLift(beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx))
-        assertFalse(MenuScrollLayoutPolicy.acceptsAppliedWindowLift(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx - 1))
+        assertEquals(59, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(beforeScrollBottomPx, dockTopPx, requiredClearancePx))
+        assertTrue(MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx))
+        assertFalse(MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx))
+        assertFalse(MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx - 1))
         assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2070, dockTopPx, requiredClearancePx))
         assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, dockTopPx, requiredClearancePx))
     }
 
     @Test
-    fun menuWindowLiftReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline() {
-        assertTrue(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, 1_000L, 1_500L))
-        assertTrue(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, 1_499L, 1_500L))
-        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, 1_500L, 1_500L))
-        // Actual movement is handled only by acceptsAppliedWindowLift.
-        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2070, 2114, 2114, 1_000L, 1_500L))
-        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2130, 2114, 2114, 1_000L, 1_500L))
-        // A moving dock or invalid coordinate is never a pending WindowManager update.
-        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2113, 1_000L, 1_500L))
-        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(0, 0, 2114, 2114, 1_000L, 1_500L))
-        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, -1L, 1_500L))
+    fun menuScrollBottomInsetReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline() {
+        assertTrue(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2129, 2114, 2114, 1_000L, 1_500L))
+        assertTrue(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2129, 2114, 2114, 1_499L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2129, 2114, 2114, 1_500L, 1_500L))
+        // Actual movement is handled only by acceptsAppliedScrollBottomInset.
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2070, 2114, 2114, 1_000L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2130, 2114, 2114, 1_000L, 1_500L))
+        // A moving dock or invalid coordinate is never a pending sheet-layout update.
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2129, 2114, 2113, 1_000L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(0, 0, 2114, 2114, 1_000L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(2129, 2129, 2114, 2114, -1L, 1_500L))
     }
 
     @Test
@@ -137,24 +137,66 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
-    fun menuRejectsFifteenPixelDockOverlapAndComputesExactLift() {
+    fun menuRejectsFifteenPixelDockOverlapAndAddsExactMeasuredSheetInset() {
         val menuBottomPx = 2_129
         val dockTopPx = 2_114
         val requiredClearancePx = 44
-        val liftPx = MenuScrollLayoutPolicy.requiredWindowLiftPx(menuBottomPx, dockTopPx, requiredClearancePx)
+        val currentSheetBottomPaddingPx = 28
+        val additionalInsetPx = MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(
+            menuBottomPx, dockTopPx, requiredClearancePx
+        )
         assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(menuBottomPx, dockTopPx, requiredClearancePx))
-        assertEquals(59, liftPx)
-        assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(menuBottomPx - liftPx, dockTopPx, requiredClearancePx))
+        assertEquals(59, additionalInsetPx)
+        assertEquals(
+            87,
+            MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(
+                currentSheetBottomPaddingPx, additionalInsetPx
+            )
+        )
+        assertTrue(
+            MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(
+                menuBottomPx, menuBottomPx - additionalInsetPx, dockTopPx, dockTopPx
+            )
+        )
+        assertTrue(
+            MenuScrollLayoutPolicy.acceptsMenuDockClearance(
+                menuBottomPx - additionalInsetPx, dockTopPx, requiredClearancePx
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(
+                menuBottomPx, menuBottomPx, dockTopPx, dockTopPx
+            )
+        )
     }
 
     @Test
-    fun menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds() {
-        assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(0, 0))
-        assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(3, 1_499))
-        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(4, 0))
-        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(0, 1_500))
-        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(-1, 0))
-        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(1, -1))
+    fun correctedSheetBottomPaddingRejectsNegativeAndOverflowingValues() {
+        assertEquals(28, MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(28, 0))
+        var negativeRejected = false
+        try {
+            MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(28, -1)
+        } catch (_: IllegalArgumentException) {
+            negativeRejected = true
+        }
+        assertTrue(negativeRejected)
+        var overflowRejected = false
+        try {
+            MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(Int.MAX_VALUE, 1)
+        } catch (_: IllegalArgumentException) {
+            overflowRejected = true
+        }
+        assertTrue(overflowRejected)
+    }
+
+    @Test
+    fun menuScrollBottomInsetCorrectionHasFiniteAttemptAndDeadlineBounds() {
+        assertTrue(MenuScrollLayoutPolicy.canAttemptScrollBottomInset(0, 0))
+        assertTrue(MenuScrollLayoutPolicy.canAttemptScrollBottomInset(3, 1_499))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptScrollBottomInset(4, 0))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptScrollBottomInset(0, 1_500))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptScrollBottomInset(-1, 0))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptScrollBottomInset(1, -1))
     }
 
     @Test
@@ -162,8 +204,8 @@ class MenuScrollLayoutPolicyTest {
         val scrollBottomPx = 2129
         val zeroInsetDockTopPx = 2114
         val gestureInsetDockTopPx = 2180
-        assertEquals(59, MenuScrollLayoutPolicy.requiredWindowLiftPx(scrollBottomPx, zeroInsetDockTopPx, 44))
-        assertEquals(0, MenuScrollLayoutPolicy.requiredWindowLiftPx(scrollBottomPx, gestureInsetDockTopPx, 44))
+        assertEquals(59, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(scrollBottomPx, zeroInsetDockTopPx, 44))
+        assertEquals(0, MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(scrollBottomPx, gestureInsetDockTopPx, 44))
         assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2180, 44))
         assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2114, 44))
     }

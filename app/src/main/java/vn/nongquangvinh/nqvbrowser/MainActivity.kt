@@ -11220,8 +11220,8 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryDeadlineUptimeMs = 0L
         var menuGeometryCorrectionCount = 0
         var menuGeometryDeadlineRunnable: Runnable? = null
-        var menuGeometryWindowLiftRunnable: Runnable? = null
-        var menuGeometryWindowLiftRecheckScheduler: ((Int, Int, Int) -> Unit)? = null
+        var menuGeometryScrollInsetRunnable: Runnable? = null
+        var menuGeometryScrollInsetRecheckScheduler: ((Int, Int, Int) -> Unit)? = null
         var menuGeometryLayoutObserver: android.view.ViewTreeObserver? = null
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
@@ -11244,8 +11244,8 @@ open class MainActivity : android.app.Activity() {
             removeMenuGeometryLayoutListener()
             menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometryDeadlineRunnable = null
-            menuGeometryWindowLiftRunnable?.let { uiHandler.removeCallbacks(it) }
-            menuGeometryWindowLiftRunnable = null
+            menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }
+            menuGeometryScrollInsetRunnable = null
             menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometrySettleRunnable = null
             // Clear the listener before cancellation so a disposed Dialog cannot re-enter settlement.
@@ -11659,28 +11659,32 @@ open class MainActivity : android.app.Activity() {
                 @Suppress("DEPRECATION")
                 windowInsets?.systemWindowInsetBottom ?: 0
             }
-            val windowLiftPx = MenuScrollLayoutPolicy.requiredWindowLiftPx(
+            val additionalInsetPx = MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(
                 scrollBottomPx, dockTopPx, dockClearanceRequiredPx
             )
 
-            if (windowLiftPx > 0 && MenuScrollLayoutPolicy.canAttemptWindowLift(menuGeometryCorrectionCount, elapsedMs)) {
-                val window = dialog.window ?: run {
-                    failMenuGeometryObservation("dialog-window-disappeared", "corrections=$menuGeometryCorrectionCount")
+            if (additionalInsetPx > 0 &&
+                MenuScrollLayoutPolicy.canAttemptScrollBottomInset(menuGeometryCorrectionCount, elapsedMs)
+            ) {
+                val adjustedSheetBottomPaddingPx = try {
+                    MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(
+                        sheet.paddingBottom, additionalInsetPx
+                    )
+                } catch (error: IllegalArgumentException) {
+                    failMenuGeometryObservation(
+                        "scroll-inset-overflow",
+                        "currentPaddingPx=${sheet.paddingBottom};additionalInsetPx=$additionalInsetPx;error=$error"
+                    )
                     return
                 }
-                val params = window.attributes
-                val adjustedY = params.y.toLong() + windowLiftPx.toLong()
-                if (adjustedY !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
-                    failMenuGeometryObservation("window-layout-offset-overflow",
-                        "currentY=${params.y};liftPx=$windowLiftPx")
-                    return
-                }
-                // Register before changing LayoutParams; only the resulting completed
-                // decor-tree layout may produce the next geometry sample.
+                // Register before changing the weighted ScrollView's available height.
+                // The next completed decor traversal must prove the new screen-space bottom.
                 val observer = dialogDecor.viewTreeObserver
                 if (!observer.isAlive) {
-                    failMenuGeometryObservation("window-layout-observer-unavailable",
-                        "corrections=$menuGeometryCorrectionCount")
+                    failMenuGeometryObservation(
+                        "scroll-inset-layout-observer-unavailable",
+                        "corrections=$menuGeometryCorrectionCount"
+                    )
                     return
                 }
                 val beforeScrollBottomPx = scrollBottomPx
@@ -11695,7 +11699,7 @@ open class MainActivity : android.app.Activity() {
                         val afterScrollLocation = IntArray(2)
                         scroll.getLocationOnScreen(afterScrollLocation)
                         val afterScrollBottomPx = afterScrollLocation[1] + scroll.height
-                        if (MenuScrollLayoutPolicy.acceptsAppliedWindowLift(
+                        if (MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(
                                 beforeScrollBottomPx, afterScrollBottomPx,
                                 beforeDockTopPx, afterDockTopPx
                             )
@@ -11705,45 +11709,52 @@ open class MainActivity : android.app.Activity() {
                         }
                         val observedAtUptimeMs = android.os.SystemClock.uptimeMillis()
                         if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return
-                        if (MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(
+                        if (MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(
                                 beforeScrollBottomPx, afterScrollBottomPx,
                                 beforeDockTopPx, afterDockTopPx,
                                 observedAtUptimeMs, menuGeometryDeadlineUptimeMs
                             )
                         ) {
-                            val retryScheduler = menuGeometryWindowLiftRecheckScheduler
+                            val retryScheduler = menuGeometryScrollInsetRecheckScheduler
                             if (retryScheduler == null) {
                                 failMenuGeometryObservation(
-                                    "window-layout-observer-unavailable",
-                                    "window-lift recheck scheduler was not installed"
+                                    "scroll-inset-recheck-scheduler-unavailable",
+                                    "same ScrollView bounds persisted before the original deadline"
                                 )
                                 return
                             }
-                            retryScheduler.invoke(beforeScrollBottomPx, beforeDockTopPx, windowLiftPx)
+                            retryScheduler.invoke(
+                                beforeScrollBottomPx, beforeDockTopPx, additionalInsetPx
+                            )
                             return
                         }
-                        failMenuGeometryObservation("window-layout-stale-or-dock-moved",
+                        failMenuGeometryObservation(
+                            "scroll-inset-layout-stale-or-dock-moved",
                             "beforeScrollBottomPx=$beforeScrollBottomPx;afterScrollBottomPx=$afterScrollBottomPx;" +
                                 "beforeDockTopPx=$beforeDockTopPx;afterDockTopPx=$afterDockTopPx;" +
-                                "requestedLiftPx=$windowLiftPx;observedAtUptimeMs=$observedAtUptimeMs")
-                        return
+                                "requestedInsetPx=$additionalInsetPx;observedAtUptimeMs=$observedAtUptimeMs"
+                        )
                     }
                 }
                 menuGeometryLayoutObserver = observer
                 menuGeometryLayoutListener = layoutListener
-                // One source callsite is executed again on each bounded measurement pass.
-                // The completed callback removes its listener, proves fresh screen coordinates,
-                // then re-enters measureMenuGeometry() if another correction is needed. This
-                // gives every Window y write one active listener without duplicating callsites.
                 dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
                 menuGeometryCorrectionCount += 1
-                params.y = adjustedY.toInt()
-                window.attributes = params
+                sheet.setPadding(
+                    sheet.paddingLeft,
+                    sheet.paddingTop,
+                    sheet.paddingRight,
+                    adjustedSheetBottomPaddingPx
+                )
+                sheet.requestLayout()
+                scroll.requestLayout()
                 dialogDecor.requestLayout()
-                android.util.Log.i("NQV-Menu",
-                    "MENU_LAYOUT_CORRECTION_REQUESTED|attempt=$menuGeometryCorrectionCount" +
+                android.util.Log.i(
+                    "NQV-Menu",
+                    "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=$menuGeometryCorrectionCount" +
                         "|beforeScrollBottomPx=$beforeScrollBottomPx|dockTopPx=$beforeDockTopPx" +
-                        "|liftPx=$windowLiftPx|navigationInsetBottomPx=$navigationInsetBottomPx")
+                        "|additionalInsetPx=$additionalInsetPx|navigationInsetBottomPx=$navigationInsetBottomPx"
+                )
                 return
             }
 
@@ -11818,23 +11829,23 @@ open class MainActivity : android.app.Activity() {
             }
         }
 
-        // WindowManager may apply Dialog attributes after the first global-layout callback.
+        // The sheet padding mutation may reach measured ScrollView bounds on the next decor traversal.
         // Re-observe the same screen-space geometry on the next UI frame, without extending
         // the one absolute deadline or accepting any movement of the fixed dock.
-        menuGeometryWindowLiftRecheckScheduler = fun(
+        menuGeometryScrollInsetRecheckScheduler = fun(
             beforeScrollBottomPx: Int,
             beforeDockTopPx: Int,
-            requestedLiftPx: Int
+            requestedInsetPx: Int
         ) {
-            if (menuGeometryComplete || !dialog.isShowing || menuGeometryWindowLiftRunnable != null) return
+            if (menuGeometryComplete || !dialog.isShowing || menuGeometryScrollInsetRunnable != null) return
             val nowUptimeMs = android.os.SystemClock.uptimeMillis()
             val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)
             if (nextCheckUptimeMs <= nowUptimeMs) return
 
-            val windowLiftRecheck = object : Runnable {
+            val scrollInsetRecheck = object : Runnable {
                 override fun run() {
-                    if (menuGeometryWindowLiftRunnable !== this) return
-                    menuGeometryWindowLiftRunnable = null
+                    if (menuGeometryScrollInsetRunnable !== this) return
+                    menuGeometryScrollInsetRunnable = null
                     if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return
 
                     val afterDockLocation = IntArray(2)
@@ -11844,7 +11855,7 @@ open class MainActivity : android.app.Activity() {
                     scroll.getLocationOnScreen(afterScrollLocation)
                     val afterScrollBottomPx = afterScrollLocation[1] + scroll.height
 
-                    if (MenuScrollLayoutPolicy.acceptsAppliedWindowLift(
+                    if (MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(
                             beforeScrollBottomPx, afterScrollBottomPx,
                             beforeDockTopPx, afterDockTopPx
                         )
@@ -11855,30 +11866,30 @@ open class MainActivity : android.app.Activity() {
 
                     val observedAtUptimeMs = android.os.SystemClock.uptimeMillis()
                     if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return
-                    if (MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(
+                    if (MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(
                             beforeScrollBottomPx, afterScrollBottomPx,
                             beforeDockTopPx, afterDockTopPx,
                             observedAtUptimeMs, menuGeometryDeadlineUptimeMs
                         )
                     ) {
-                        menuGeometryWindowLiftRecheckScheduler?.invoke(
-                            beforeScrollBottomPx, beforeDockTopPx, requestedLiftPx
+                        menuGeometryScrollInsetRecheckScheduler?.invoke(
+                            beforeScrollBottomPx, beforeDockTopPx, requestedInsetPx
                         )
                         return
                     }
 
                     // The existing absolute deadline callback owns terminal timeout.
                     failMenuGeometryObservation(
-                        "window-layout-stale-or-dock-moved",
+                        "scroll-inset-layout-stale-or-dock-moved",
                         "beforeScrollBottomPx=$beforeScrollBottomPx;afterScrollBottomPx=$afterScrollBottomPx;" +
                             "beforeDockTopPx=$beforeDockTopPx;afterDockTopPx=$afterDockTopPx;" +
-                            "requestedLiftPx=$requestedLiftPx;observedAtUptimeMs=$observedAtUptimeMs"
+                            "requestedInsetPx=$requestedInsetPx;observedAtUptimeMs=$observedAtUptimeMs"
                     )
                 }
             }
-            menuGeometryWindowLiftRunnable = windowLiftRecheck
-            if (!uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)) {
-                menuGeometryWindowLiftRunnable = null
+            menuGeometryScrollInsetRunnable = scrollInsetRecheck
+            if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)) {
+                menuGeometryScrollInsetRunnable = null
             }
         }
 

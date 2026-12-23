@@ -29,8 +29,8 @@ MENU_SCROLL_CONTRACT_REASONS = {
     "content_left_boundary": "menu gesture gutter must end before the first fresh clickable action row inside the measured ScrollView",
     "diagnostic_marker_classification": "menu diagnostics must classify each known state/offset/geometry marker exactly once against the exact Dialog instance and fail closed on missing, duplicate or unknown events",
     "diagnostic_marker_publication": "menu layout markers must use a tag-filtered bounded matcher; pending publication is never accepted and explicit app layout failure is terminal",
-    "window_layout_sync": "menu Dialog dock correction must be followed by a fresh decor-tree global-layout observation; post-only remeasurement or stale screen bounds must be rejected",
-    "window_layout_bounded_retry": "menu Dialog dock correction must stop at its fixed attempt/deadline bounds and remove its layout listener and deadline callback on dismissal",
+    "scroll_inset_layout_sync": "menu ScrollView inset correction must be followed by a fresh decor-tree global-layout observation; post-only remeasurement or stale screen bounds must be rejected",
+    "scroll_inset_layout_bounded_retry": "menu ScrollView inset correction must stop at its fixed attempt/deadline bounds and remove its layout listener and deadline callback on dismissal",
 }
 
 MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
@@ -43,7 +43,7 @@ MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
 MENU_SCROLL_STATE_EVENTS = frozenset({"layout", "dismissed"})
 MENU_SCROLL_REQUIRED_BOTTOM_CLEARANCE_DP = 32
 MENU_SCROLL_REQUIRED_DOCK_CLEARANCE_DP = 16
-MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4
+MENU_SCROLL_INSET_MAX_ATTEMPTS = 4
 MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500
 
 
@@ -75,7 +75,7 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "tap_single_point_and_dismiss", "tap_destination_snapshot_return", "tap_dispatch_order",
         "gesture_gutter", "offset_source", "offset_progress", "dock_clearance",
         "content_left_boundary", "diagnostic_marker_classification",
-        "diagnostic_marker_publication", "window_layout_sync", "window_layout_bounded_retry",
+        "diagnostic_marker_publication", "scroll_inset_layout_sync", "scroll_inset_layout_bounded_retry",
     }
     actual = set(MENU_SCROLL_CONTRACT_REASONS)
     if actual != required:
@@ -100,8 +100,8 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "tap_destination_snapshot_return": ("return the freshly verified destination snapshot", "single dispatch"),
         "diagnostic_marker_classification": ("each known state/offset/geometry marker exactly once", "exact Dialog instance", "missing, duplicate or unknown events"),
         "diagnostic_marker_publication": ("tag-filtered bounded matcher", "pending publication is never accepted", "explicit app layout failure is terminal"),
-        "window_layout_sync": ("fresh decor-tree global-layout observation", "post-only remeasurement", "stale screen bounds"),
-        "window_layout_bounded_retry": ("fixed attempt/deadline bounds", "remove its layout listener", "dismissal"),
+        "scroll_inset_layout_sync": ("fresh decor-tree global-layout observation", "post-only remeasurement", "stale screen bounds"),
+        "scroll_inset_layout_bounded_retry": ("fixed attempt/deadline bounds", "remove its layout listener", "dismissal"),
     }
     for key, fragments in required_fragments.items():
         value = menu_scroll_contract_reason(key)
@@ -789,43 +789,55 @@ def menu_scroll_viewport_clears_dock(
     return bottom <= dock_top_px - minimum_clearance_px
 
 
-def menu_scroll_window_lift_px(
+def menu_scroll_bottom_inset_padding_px(current_padding_px: int, additional_inset_px: int) -> int:
+    """Mirror the app's overflow-safe addition to the sheet bottom padding."""
+    if type(current_padding_px) is not int or current_padding_px < 0:
+        raise ValueError("sheet bottom padding must be a non-negative integer")
+    if type(additional_inset_px) is not int or additional_inset_px < 0:
+        raise ValueError("additional ScrollView inset must be a non-negative integer")
+    corrected = current_padding_px + additional_inset_px
+    if corrected > 2_147_483_647:
+        raise ValueError("corrected sheet bottom padding exceeds Int range")
+    return corrected
+
+
+def menu_scroll_bottom_inset_px(
     scroll_bottom_px: int,
     dock_top_px: int,
     minimum_clearance_px: int,
 ) -> int:
-    """Compute one exact upward Dialog correction from live screen coordinates."""
+    """Compute the exact additional ScrollView inset from live screen coordinates."""
     for value, label in (
         (scroll_bottom_px, "ScrollView bottom"),
         (dock_top_px, "fixed dock top"),
         (minimum_clearance_px, "required dock clearance"),
     ):
         if type(value) is not int or value <= 0:
-            raise ValueError("menu window-lift " + label + " must be a positive integer")
+            raise ValueError("menu ScrollView inset " + label + " must be a positive integer")
     return max(0, scroll_bottom_px - dock_top_px + minimum_clearance_px)
 
 
-def menu_window_layout_retry_allowed(correction_count: int, elapsed_ms: int) -> bool:
+def menu_scroll_inset_retry_allowed(correction_count: int, elapsed_ms: int) -> bool:
     """Bound layout corrections by the same fixed attempt/deadline limits as the app."""
     if type(correction_count) is not int or type(elapsed_ms) is not int:
         raise TypeError("menu layout correction count and elapsed time must be integers")
-    return 0 <= correction_count < MENU_WINDOW_MAX_LIFT_ATTEMPTS and 0 <= elapsed_ms < MENU_WINDOW_LAYOUT_DEADLINE_MS
+    return 0 <= correction_count < MENU_SCROLL_INSET_MAX_ATTEMPTS and 0 <= elapsed_ms < MENU_WINDOW_LAYOUT_DEADLINE_MS
 
 
-def menu_window_layout_was_applied(
+def menu_scroll_inset_was_applied(
     before_scroll_bottom_px: int,
     after_scroll_bottom_px: int,
     before_dock_top_px: int,
     after_dock_top_px: int,
 ) -> bool:
-    """Reject a post-only stale frame; accept only a moved Dialog with a fixed dock."""
+    """Reject a post-only stale frame; accept only a moved ScrollView with a fixed dock."""
     values = (before_scroll_bottom_px, after_scroll_bottom_px, before_dock_top_px, after_dock_top_px)
     if any(type(value) is not int or value <= 0 for value in values):
         raise ValueError("menu layout screen coordinates must be positive integers")
     return after_scroll_bottom_px < before_scroll_bottom_px and after_dock_top_px == before_dock_top_px
 
 
-def menu_window_layout_observation_pending(
+def menu_scroll_inset_observation_pending(
     before_scroll_bottom_px: int,
     after_scroll_bottom_px: int,
     before_dock_top_px: int,
@@ -1153,39 +1165,48 @@ def run_fixtures() -> None:
         raise AssertionError("gutter overlapping action rows must be rejected")
 
     # Python retry limits intentionally mirror MenuScrollLayoutPolicy.kt.
-    assert MENU_WINDOW_MAX_LIFT_ATTEMPTS == 4
+    assert MENU_SCROLL_INSET_MAX_ATTEMPTS == 4
     assert MENU_WINDOW_LAYOUT_DEADLINE_MS == 1_500
-    # Exact #1206 geometry: inset=0, 15px overlap, and 44px required gap.
-    assert menu_scroll_window_lift_px(2129, 2114, 44) == 59
+    # Exact runtime geometry: navigationInsetBottomPx=0, 15px overlap, and 44px required gap.
+    assert menu_scroll_bottom_inset_px(2129, 2114, 44) == 59
+    assert menu_scroll_bottom_inset_padding_px(28, 59) == 87
+    assert menu_scroll_bottom_inset_padding_px(28, 0) == 28
+    for invalid_padding in ((-1, 0), (28, -1), (2_147_483_647, 1)):
+        try:
+            menu_scroll_bottom_inset_padding_px(*invalid_padding)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid measured sheet-padding correction must fail closed")
     assert not menu_scroll_viewport_clears_dock((38, 466, 1042, 2129), 2114, 44)
-    assert menu_window_layout_retry_allowed(0, 0)
-    assert menu_window_layout_retry_allowed(3, 1499)
-    assert not menu_window_layout_retry_allowed(4, 0)
-    assert not menu_window_layout_retry_allowed(1, 1500)
-    assert menu_window_layout_was_applied(2129, 2070, 2114, 2114)
-    assert not menu_window_layout_was_applied(2129, 2129, 2114, 2114)
-    assert not menu_window_layout_was_applied(2129, 2070, 2114, 2113)
-    # A first global-layout callback may precede WindowManager applying LayoutParams.
+    assert menu_scroll_inset_retry_allowed(0, 0)
+    assert menu_scroll_inset_retry_allowed(3, 1499)
+    assert not menu_scroll_inset_retry_allowed(4, 0)
+    assert not menu_scroll_inset_retry_allowed(1, 1500)
+    assert menu_scroll_inset_was_applied(2129, 2070, 2114, 2114)
+    assert not menu_scroll_inset_was_applied(2129, 2129, 2114, 2114)
+    assert not menu_scroll_inset_was_applied(2129, 2070, 2114, 2113)
+    # A first global-layout callback may precede the sheet padding change reaching the measured ScrollView.
     # Re-observe only identical ScrollView/dock coordinates, within the original deadline.
-    assert menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1000, 1500)
-    assert menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1499, 1500)
-    assert not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1500, 1500)
-    assert not menu_window_layout_observation_pending(2129, 2070, 2114, 2114, 1000, 1500)
-    assert not menu_window_layout_observation_pending(2129, 2130, 2114, 2114, 1000, 1500)
-    assert not menu_window_layout_observation_pending(2129, 2129, 2114, 2113, 1000, 1500)
-    assert not menu_window_layout_observation_pending(0, 0, 2114, 2114, 1000, 1500)
-    assert not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, -1, 1500)
-    assert menu_scroll_window_lift_px(2129, 2180, 44) == 0
+    assert menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1000, 1500)
+    assert menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1499, 1500)
+    assert not menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1500, 1500)
+    assert not menu_scroll_inset_observation_pending(2129, 2070, 2114, 2114, 1000, 1500)
+    assert not menu_scroll_inset_observation_pending(2129, 2130, 2114, 2114, 1000, 1500)
+    assert not menu_scroll_inset_observation_pending(2129, 2129, 2114, 2113, 1000, 1500)
+    assert not menu_scroll_inset_observation_pending(0, 0, 2114, 2114, 1000, 1500)
+    assert not menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, -1, 1500)
+    assert menu_scroll_bottom_inset_px(2129, 2180, 44) == 0
     assert menu_scroll_viewport_clears_dock((38, 466, 1042, 2129), 2180, 44)
 
     # The viewport must clear the dock; even a 1px or 15px overlap is invalid.
     assert menu_scroll_viewport_clears_dock(bounds, dock_top_px=2200, minimum_clearance_px=36)
     assert not menu_scroll_viewport_clears_dock(bounds, dock_top_px=2128, minimum_clearance_px=36)
     assert not menu_scroll_viewport_clears_dock(bounds, dock_top_px=2114, minimum_clearance_px=36)
-    assert menu_scroll_window_lift_px(2115, 2114, 44) == 45
-    assert menu_scroll_window_lift_px(2129, 2114, 44) == 59
-    assert menu_scroll_window_lift_px(2129, 2144, 44) == 29
-    assert menu_scroll_window_lift_px(2050, 2114, 44) == 0
+    assert menu_scroll_bottom_inset_px(2115, 2114, 44) == 45
+    assert menu_scroll_bottom_inset_px(2129, 2114, 44) == 59
+    assert menu_scroll_bottom_inset_px(2129, 2144, 44) == 29
+    assert menu_scroll_bottom_inset_px(2050, 2114, 44) == 0
     # A content-shorter-than-viewport menu is not allowed to claim scroll progress.
     short_range = menu_scroll_offset_state(0, 0)
     assert menu_scroll_offset_changed(short_range, short_range) is False

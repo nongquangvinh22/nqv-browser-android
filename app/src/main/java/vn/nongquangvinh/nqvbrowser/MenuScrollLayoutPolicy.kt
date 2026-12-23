@@ -8,11 +8,11 @@ internal object MenuScrollLayoutPolicy {
     const val CONTENT_BOTTOM_CLEARANCE_DP = 32
     const val DOCK_CLEARANCE_DP = 16
     const val GESTURE_GUTTER_DP = 40
-    const val MAX_WINDOW_LIFT_ATTEMPTS = 4
+    const val MAX_SCROLL_BOTTOM_INSET_ATTEMPTS = 4
     const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L
 
-    fun canAttemptWindowLift(correctionCount: Int, elapsedMs: Long): Boolean =
-        correctionCount in 0 until MAX_WINDOW_LIFT_ATTEMPTS &&
+    fun canAttemptScrollBottomInset(correctionCount: Int, elapsedMs: Long): Boolean =
+        correctionCount in 0 until MAX_SCROLL_BOTTOM_INSET_ATTEMPTS &&
             elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS
 
     /** Initial geometry requires a laid-out tree and the animator's authoritative end signal. */
@@ -47,8 +47,8 @@ internal object MenuScrollLayoutPolicy {
         settleRunnablePending: Boolean
     ): Boolean = animationFinished && settleRunnablePending
 
-    /** Accept only a completed decor layout that moves the Dialog while the dock stays fixed. */
-    fun acceptsAppliedWindowLift(
+    /** Accept only a completed decor layout that moves the ScrollView above a stationary dock. */
+    fun acceptsAppliedScrollBottomInset(
         beforeScrollBottomPx: Int,
         afterScrollBottomPx: Int,
         beforeDockTopPx: Int,
@@ -60,11 +60,11 @@ internal object MenuScrollLayoutPolicy {
             afterDockTopPx == beforeDockTopPx
 
     /**
-     * A global-layout callback can precede WindowManager applying the new Dialog y.
+     * A global-layout callback can precede the sheet padding change reaching measured ScrollView bounds.
      * Retry only the exact pending state: unchanged positive ScrollView bottom, unchanged
      * positive dock top, and the original absolute deadline still strictly in the future.
      */
-    fun shouldRetryAppliedWindowLiftObservation(
+    fun shouldRetryAppliedScrollBottomInsetObservation(
         beforeScrollBottomPx: Int,
         afterScrollBottomPx: Int,
         beforeDockTopPx: Int,
@@ -122,12 +122,26 @@ internal object MenuScrollLayoutPolicy {
             menuBottomPx <= dockTopPx - minimumClearancePx
 
     /**
-     * Return the exact positive WindowManager.LayoutParams.y correction needed to
-     * put the measured menu bottom above the measured fixed-dock top. Both coordinates
-     * are getLocationOnScreen() values, so navigation-bar inset changes are naturally
-     * reflected in dockTopPx instead of being subtracted a second time.
+     * Calculate an overflow-safe addition to the sheet's bottom padding. Reducing the
+     * weighted ScrollView height moves its measured screen-space bottom above the fixed
+     * dock without changing the Dialog window position.
      */
-    fun requiredWindowLiftPx(
+    fun correctedSheetBottomPaddingPx(currentPaddingPx: Int, additionalInsetPx: Int): Int {
+        require(currentPaddingPx >= 0) { "sheet bottom padding must be non-negative" }
+        require(additionalInsetPx >= 0) { "additional ScrollView inset must be non-negative" }
+        val correctedPadding = currentPaddingPx.toLong() + additionalInsetPx.toLong()
+        require(correctedPadding <= Int.MAX_VALUE.toLong()) {
+            "corrected sheet bottom padding exceeds Int range"
+        }
+        return correctedPadding.toInt()
+    }
+
+    /**
+     * Return the exact positive additional inset needed to put the measured menu
+     * bottom above the measured fixed-dock top. Both coordinates are getLocationOnScreen()
+     * values, so navigation-bar inset changes are naturally reflected in dockTopPx.
+     */
+    fun requiredScrollBottomInsetPx(
         scrollBottomPx: Int,
         dockTopPx: Int,
         minimumClearancePx: Int

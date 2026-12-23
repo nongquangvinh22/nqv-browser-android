@@ -386,10 +386,10 @@ from menu_scroll_policy import (
     MENU_SCROLL_CONTRACT_REASONS,
     MENU_SCROLL_DIAGNOSTIC_PREFIXES,
     MENU_WINDOW_LAYOUT_DEADLINE_MS,
-    MENU_WINDOW_MAX_LIFT_ATTEMPTS,
-    menu_window_layout_retry_allowed,
-    menu_window_layout_was_applied,
-    menu_window_layout_observation_pending,
+    MENU_SCROLL_INSET_MAX_ATTEMPTS,
+    menu_scroll_inset_retry_allowed,
+    menu_scroll_inset_was_applied,
+    menu_scroll_inset_observation_pending,
     menu_action_target_center,
     menu_scroll_center_x,
     menu_scroll_contract_reason,
@@ -441,29 +441,29 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 def _validate_menu_window_layout_acceptance_bindings() -> None:
     """Keep the emulator harness bound to the live Dialog correction reasons and limits."""
-    sync_reason = menu_scroll_contract_reason("window_layout_sync")
-    bounded_retry_reason = menu_scroll_contract_reason("window_layout_bounded_retry")
+    sync_reason = menu_scroll_contract_reason("scroll_inset_layout_sync")
+    bounded_retry_reason = menu_scroll_contract_reason("scroll_inset_layout_bounded_retry")
 
     if (
-        MENU_WINDOW_MAX_LIFT_ATTEMPTS != 4
+        MENU_SCROLL_INSET_MAX_ATTEMPTS != 4
         or MENU_WINDOW_LAYOUT_DEADLINE_MS != 1_500
-        or not menu_window_layout_retry_allowed(0, 0)
-        or not menu_window_layout_retry_allowed(3, 1_499)
-        or menu_window_layout_retry_allowed(4, 0)
-        or menu_window_layout_retry_allowed(1, 1_500)
+        or not menu_scroll_inset_retry_allowed(0, 0)
+        or not menu_scroll_inset_retry_allowed(3, 1_499)
+        or menu_scroll_inset_retry_allowed(4, 0)
+        or menu_scroll_inset_retry_allowed(1, 1_500)
     ):
         raise AssertionError(bounded_retry_reason)
 
     if (
-        not menu_window_layout_was_applied(2129, 2070, 2114, 2114)
-        or menu_window_layout_was_applied(2129, 2129, 2114, 2114)
-        or menu_window_layout_was_applied(2129, 2070, 2114, 2113)
-        or not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1_000, 1_500)
-        or not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1_499, 1_500)
-        or menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1_500, 1_500)
-        or menu_window_layout_observation_pending(2129, 2070, 2114, 2114, 1_000, 1_500)
-        or menu_window_layout_observation_pending(2129, 2130, 2114, 2114, 1_000, 1_500)
-        or menu_window_layout_observation_pending(2129, 2129, 2114, 2113, 1_000, 1_500)
+        not menu_scroll_inset_was_applied(2129, 2070, 2114, 2114)
+        or menu_scroll_inset_was_applied(2129, 2129, 2114, 2114)
+        or menu_scroll_inset_was_applied(2129, 2070, 2114, 2113)
+        or not menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1_000, 1_500)
+        or not menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1_499, 1_500)
+        or menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1_500, 1_500)
+        or menu_scroll_inset_observation_pending(2129, 2070, 2114, 2114, 1_000, 1_500)
+        or menu_scroll_inset_observation_pending(2129, 2130, 2114, 2114, 1_000, 1_500)
+        or menu_scroll_inset_observation_pending(2129, 2129, 2114, 2113, 1_000, 1_500)
         or not menu_scroll_viewport_clears_dock((38, 466, 1042, 2070), 2114, 44)
     ):
         raise AssertionError(sync_reason)
@@ -8151,29 +8151,29 @@ def _test_ui_observation_budget_1071():
     menu_activity_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
     ).read_text(encoding="utf-8")
-    menu_window_lift_policy_source = Path(
+    menu_scroll_inset_policy_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt"
     ).read_text(encoding="utf-8")
-    menu_window_lift_test_source = Path(
+    menu_scroll_inset_test_source = Path(
         "app/src/test/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicyTest.kt"
     ).read_text(encoding="utf-8")
     menu_python_policy_source = Path(".github/scripts/menu_scroll_policy.py").read_text(encoding="utf-8")
-    menu_window_lift_retry_policy_member = member(
-        menu_window_lift_policy_source,
-        "    fun shouldRetryAppliedWindowLiftObservation(",
+    menu_scroll_inset_retry_policy_member = member(
+        menu_scroll_inset_policy_source,
+        "    fun shouldRetryAppliedScrollBottomInsetObservation(",
         "\n\n    const val DIAGNOSTIC_STATE_MARKER =",
     )
-    if menu_window_lift_policy_source.count(menu_window_lift_retry_policy_member) != 1:
-        raise AssertionError("menu window-lift retry policy extraction must bind exactly one live function")
-    if "menuWindowLiftReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline" not in menu_window_lift_test_source:
-        raise AssertionError("menu window-lift retry policy must retain its same-dock/deadline unit fixture")
+    if menu_scroll_inset_policy_source.count(menu_scroll_inset_retry_policy_member) != 1:
+        raise AssertionError("menu ScrollView inset retry policy extraction must bind exactly one live function")
+    if "menuScrollBottomInsetReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline" not in menu_scroll_inset_test_source:
+        raise AssertionError("menu ScrollView inset retry policy must retain its same-dock/deadline unit fixture")
     initial_settle_priority_tokens = (
         "fun shouldPrioritizeInitialGeometrySettle(",
         "animationFinished && settleRunnablePending",
     )
-    if any(token not in menu_window_lift_policy_source for token in initial_settle_priority_tokens):
+    if any(token not in menu_scroll_inset_policy_source for token in initial_settle_priority_tokens):
         raise AssertionError("menu initial settle priority must be terminal-animation and pending-runnable gated")
-    if "animationCompletionPrioritizesPendingSettleOnlyWhenPending" not in menu_window_lift_test_source:
+    if "animationCompletionPrioritizesPendingSettleOnlyWhenPending" not in menu_scroll_inset_test_source:
         raise AssertionError("menu initial settle priority must retain its Kotlin regression fixture")
     if "menu_initial_geometry_settle_should_restart(" not in menu_python_policy_source:
         raise AssertionError("menu initial settle Python mirror is missing")
@@ -8188,7 +8188,7 @@ def _test_ui_observation_budget_1071():
     if any(token not in menu_activity_source for token in initial_settle_callsite_tokens):
         raise AssertionError("menu terminal-animation settle must reprioritize pending sample without deadline reset")
 
-    def require_menu_window_lift_retry_policy(actual):
+    def require_menu_scroll_inset_retry_policy(actual):
         required = (
             "beforeScrollBottomPx > 0",
             "afterScrollBottomPx == beforeScrollBottomPx",
@@ -8200,33 +8200,95 @@ def _test_ui_observation_budget_1071():
         missing = [token for token in required if token not in actual]
         if missing:
             raise AssertionError(
-                "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+                "menu ScrollView inset pending-layout policy must require unchanged positive ScrollView bounds, "
                 "a fixed dock, and the original strict deadline"
             )
+        bounded_policy = (
+            "const val MAX_SCROLL_BOTTOM_INSET_ATTEMPTS = 4",
+            "const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L",
+        )
+        missing_bounds = [token for token in bounded_policy if token not in menu_scroll_inset_policy_source]
+        if missing_bounds:
+            raise AssertionError("menu ScrollView inset must preserve the four-attempt/1,500ms bounds: " + repr(missing_bounds))
+        if "menuScrollBottomInsetCorrectionHasFiniteAttemptAndDeadlineBounds" not in menu_scroll_inset_test_source:
+            raise AssertionError("menu ScrollView inset must retain its four-attempt/1,500ms regression fixture")
 
-    def require_menu_window_lift_retry_callsite(actual):
+    def require_menu_scroll_inset_retry_callsite(actual):
+        menu_method = member(
+            actual,
+            "private fun showMoreMenu(anchor: View)",
+            "private fun showTabsDialog()",
+        )
         required = (
-            "var menuGeometryWindowLiftRunnable: Runnable? = null",
-            "menuGeometryWindowLiftRunnable?.let { uiHandler.removeCallbacks(it) }",
-            "var menuGeometryWindowLiftRecheckScheduler: ((Int, Int, Int) -> Unit)? = null",
-            "menuGeometryWindowLiftRecheckScheduler = fun(",
-            "MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(",
-            "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(",
+            "var menuGeometryScrollInsetRunnable: Runnable? = null",
+            "menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }",
+            "var menuGeometryScrollInsetRecheckScheduler: ((Int, Int, Int) -> Unit)? = null",
+            "menuGeometryScrollInsetRecheckScheduler = fun(",
+            "MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(",
+            "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(",
+            "MenuScrollLayoutPolicy.canAttemptScrollBottomInset(",
+            "menuGeometryCorrectionCount += 1",
+            "menuGeometryDeadlineUptimeMs",
             "if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return",
             "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
             "nextCheckUptimeMs <= nowUptimeMs",
-            "menuGeometryWindowLiftRecheckScheduler?.invoke(",
-            "uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)",
+            "menuGeometryScrollInsetRecheckScheduler?.invoke(",
+            "uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)",
+            "MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(",
+            "sheet.setPadding(",
+            "adjustedSheetBottomPaddingPx",
+            "sheet.requestLayout()",
+            "scroll.requestLayout()",
+            "dialogDecor.requestLayout()",
+            "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
         )
-        missing = [token for token in required if token not in actual]
+        missing = [token for token in required if token not in menu_method]
         if missing:
             raise AssertionError(
-                "menu window-lift re-observation must stay single-owner, cancellable, frame-bounded, "
-                "and inside the original absolute deadline"
+                "menu ScrollView inset must adjust measured sheet padding, request a completed layout, "
+                "and re-observe within the original absolute deadline: " + repr(missing)
             )
+        if "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method or "window.attributes = params" in menu_method:
+            raise AssertionError("menu ScrollView correction must not use WindowManager y-offset writes")
 
-    require_menu_window_lift_retry_policy(menu_window_lift_retry_policy_member)
-    require_menu_window_lift_retry_callsite(menu_activity_source)
+    require_menu_scroll_inset_retry_policy(menu_scroll_inset_retry_policy_member)
+    require_menu_scroll_inset_retry_callsite(menu_activity_source)
+
+    menu_padding_anchor = (
+        "sheet.setPadding(\n"
+        "                    sheet.paddingLeft,\n"
+        "                    sheet.paddingTop,\n"
+        "                    sheet.paddingRight,\n"
+        "                    adjustedSheetBottomPaddingPx\n"
+        "                )"
+    )
+    if menu_activity_source.count(menu_padding_anchor) != 1:
+        raise AssertionError("menu ScrollView inset mutation must bind the exact live sheet-padding write")
+    without_measured_padding = menu_activity_source.replace(menu_padding_anchor, "Unit", 1)
+    try:
+        require_menu_scroll_inset_retry_callsite(without_measured_padding)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Removing the measured sheet-bottom padding write escaped its mutation")
+    for label, anchor in (
+        ("sheet", "sheet.requestLayout()"),
+        ("decor", "dialogDecor.requestLayout()"),
+    ):
+        if menu_activity_source.count(anchor) != 1:
+            raise AssertionError("menu ScrollView inset expected one " + label + " layout request")
+        mutated = menu_activity_source.replace(anchor, "Unit", 1)
+        try:
+            require_menu_scroll_inset_retry_callsite(mutated)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Removing the measured " + label + " layout request escaped its mutation")
+    print(
+        "[preflight][menu-scroll-bottom-inset] PASS exact 16dp dock gap; measured sheet-padding write; "
+        "sheet/decor relayout; no WindowManager y correction; original 4-attempt/1,500ms bound; mutations=3/3",
+        flush=True,
+    )
     def menu_failure_identity_violations(candidate):
         violations = []
         if "var menuGeometryInstanceId = 0" not in candidate:
@@ -10854,58 +10916,58 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
     mutated_menu_lift_pending_guard = mutate_exactly_once(
-        menu_window_lift_retry_policy_member,
+        menu_scroll_inset_retry_policy_member,
         "afterScrollBottomPx == beforeScrollBottomPx",
         "afterScrollBottomPx != beforeScrollBottomPx",
-        "Menu window-lift pending layout guard",
+        "Menu ScrollView inset pending layout guard",
     )
     require_mutation_rejected_by(
         mutated_menu_lift_pending_guard,
-        require_menu_window_lift_retry_policy,
-        "Menu window-lift pending layout guard",
-        "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+        require_menu_scroll_inset_retry_policy,
+        "Menu ScrollView inset pending layout guard",
+        "menu ScrollView inset pending-layout policy must require unchanged positive ScrollView bounds, "
         "a fixed dock, and the original strict deadline",
     )
 
     mutated_menu_lift_dock_guard = mutate_exactly_once(
-        menu_window_lift_retry_policy_member,
+        menu_scroll_inset_retry_policy_member,
         "afterDockTopPx == beforeDockTopPx",
         "afterDockTopPx != beforeDockTopPx",
-        "Menu window-lift fixed dock guard",
+        "Menu ScrollView inset fixed dock guard",
     )
     require_mutation_rejected_by(
         mutated_menu_lift_dock_guard,
-        require_menu_window_lift_retry_policy,
-        "Menu window-lift fixed dock guard",
-        "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+        require_menu_scroll_inset_retry_policy,
+        "Menu ScrollView inset fixed dock guard",
+        "menu ScrollView inset pending-layout policy must require unchanged positive ScrollView bounds, "
         "a fixed dock, and the original strict deadline",
     )
 
     mutated_menu_lift_deadline_guard = mutate_exactly_once(
-        menu_window_lift_retry_policy_member,
+        menu_scroll_inset_retry_policy_member,
         "deadlineUptimeMs > nowUptimeMs",
         "deadlineUptimeMs >= nowUptimeMs",
-        "Menu window-lift strict deadline guard",
+        "Menu ScrollView inset strict deadline guard",
     )
     require_mutation_rejected_by(
         mutated_menu_lift_deadline_guard,
-        require_menu_window_lift_retry_policy,
-        "Menu window-lift strict deadline guard",
-        "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+        require_menu_scroll_inset_retry_policy,
+        "Menu ScrollView inset strict deadline guard",
+        "menu ScrollView inset pending-layout policy must require unchanged positive ScrollView bounds, "
         "a fixed dock, and the original strict deadline",
     )
 
     mutated_menu_lift_unbounded_scheduler = mutate_exactly_once(
         menu_activity_source,
-        "uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)",
-        "uiHandler.post(windowLiftRecheck)",
-        "Menu window-lift bounded recheck scheduling",
+        "uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)",
+        "uiHandler.post(scrollInsetRecheck)",
+        "Menu ScrollView inset bounded recheck scheduling",
     )
     require_mutation_rejected_by(
         mutated_menu_lift_unbounded_scheduler,
-        require_menu_window_lift_retry_callsite,
-        "Menu window-lift bounded recheck scheduling",
-        "menu window-lift re-observation must stay single-owner, cancellable, frame-bounded, "
+        require_menu_scroll_inset_retry_callsite,
+        "Menu ScrollView inset bounded recheck scheduling",
+        "menu ScrollView inset re-observation must stay single-owner, cancellable, frame-bounded, "
         "and inside the original absolute deadline",
     )
 
@@ -11240,10 +11302,10 @@ def _test_ui_observation_budget_1071():
         "App snapshot reader removed",
         "App snapshot result-read reserve",
         "Snapshot progress maximum cap",
-        "Menu window-lift pending layout guard",
-        "Menu window-lift fixed dock guard",
-        "Menu window-lift strict deadline guard",
-        "Menu window-lift bounded recheck scheduling",
+        "Menu ScrollView inset pending layout guard",
+        "Menu ScrollView inset fixed dock guard",
+        "Menu ScrollView inset strict deadline guard",
+        "Menu ScrollView inset bounded recheck scheduling",
     }
     expected_harness_mutations.update({
         "Launcher stable sample count",
