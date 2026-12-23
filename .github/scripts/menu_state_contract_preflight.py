@@ -314,8 +314,10 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if "previous_snapshot_root" not in ui_tree_parameters:
         return ("menu-warm-snapshot-owner-not-forwarded",)
+    # ui_tree's prior-owner identity is assigned inside the observation_deadline
+    # guard. Keep this search recursive just like warm_snapshot_root below.
     previous_identity_assignments = [
-        node for node in ui_tree.body
+        node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Assign)
         and any(named(target, "previous_snapshot_identity") for target in node.targets)
     ]
@@ -1223,6 +1225,22 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("warm planner gate mutation expected one exact verified-owner keyword")
         calls[0].keywords.remove(keywords[0])
 
+    elif kind == "warm-prior-owner-identity-gate":
+        assignments = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and any(named(target, "previous_snapshot_identity") for target in node.targets)
+        ]
+        if (
+            len(assignments) != 1
+            or not isinstance(assignments[0].value, ast.IfExp)
+            or not isinstance(assignments[0].value.test, ast.Compare)
+        ):
+            raise AssertionError("prior-owner identity mutation expected one nested non-null identity gate")
+        assignments[0].value.test = ast.parse(
+            "previous_snapshot_root is None", mode="eval"
+        ).body
+
     elif kind == "warm-root-route-selection":
         assignments = [
             node for node in ast.walk(function)
@@ -1694,6 +1712,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "warm-planner-owner-gate", "menu-warm-snapshot-owner-not-forwarded"),
         ("wait_for_menu_observation_until_decisive", "warm-owner-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("ui_tree", "warm-prior-owner-identity-gate",
          "menu-warm-snapshot-owner-not-forwarded"),
         ("ui_tree", "warm-root-route-selection", "menu-warm-snapshot-owner-not-forwarded"),
         ("ui_tree", "warm-snapshot-root-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
