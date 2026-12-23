@@ -11943,14 +11943,6 @@ open class MainActivity : android.app.Activity() {
                         currentSignature = currentLayoutSignature,
                         stableSamples = menuGeometryStableLayoutSamples
                     )
-                    if (currentLayoutSignature != null) {
-                        android.util.Log.d(
-                            "NQV-Menu",
-                            "MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|" +
-                                "layoutReady=$layoutReady|animationFinished=$menuGeometryAnimationFinished|" +
-                                "signatureHash=${currentLayoutSignature.hashCode()}"
-                        )
-                    }
                     if (currentLayoutSignature != null &&
                         currentLayoutSignature == menuGeometryPreviousStableLayoutSignature
                     ) {
@@ -11958,6 +11950,15 @@ open class MainActivity : android.app.Activity() {
                     } else {
                         menuGeometryPreviousStableLayoutSignature = currentLayoutSignature
                         menuGeometryStableLayoutSamples = if (currentLayoutSignature == null) 0 else 1
+                    }
+                    if (currentLayoutSignature != null) {
+                        android.util.Log.d(
+                            "NQV-Menu",
+                            "MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|" +
+                                "layoutReady=$layoutReady|animationFinished=$menuGeometryAnimationFinished|" +
+                                "layoutStable=$layoutStable|stableSamples=$menuGeometryStableLayoutSamples|" +
+                                "signatureHash=${currentLayoutSignature.hashCode()}"
+                        )
                     }
                     val measurementReady = animationLayoutReady && layoutStable
                     if (now >= menuGeometryDeadlineUptimeMs) {

@@ -424,7 +424,7 @@ def main() -> None:
         "val measurementReady = animationLayoutReady && layoutStable",
         "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
         "if (!measurementReady)",
-        "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
+        "scroll.postOnAnimation(this)",
         "measureMenuGeometry()",
     )
     missing_settle_tokens = [item for item in required_settle_tokens if item not in scheduler_block]
@@ -437,6 +437,7 @@ def main() -> None:
             "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
             "val measurementReady = animationLayoutReady && layoutStable",
             "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
+            "scroll.postOnAnimation(this)",
             "measureMenuGeometry()",
         )
     )
@@ -453,10 +454,10 @@ def main() -> None:
         scheduler_index < completion_helper_index < completion_layout_index
         < completion_schedule_index < completion_helper_end
     )
-    completion_order_anchor = "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)"
+    completion_order_anchor = "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)"
     mutated_completion_order = menu_method.replace(
         completion_order_anchor,
-        "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+        "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
         1,
     )
     mutated_completion_start = mutated_completion_order.find(
@@ -510,6 +511,22 @@ def main() -> None:
         and ".withEndAction {" in legacy_end_action_mutant
         and bool(legacy_mutant_missing_callbacks)
     )
+    sample_counter_update_index = menu_method.find(
+        "menuGeometryStableLayoutSamples = if (currentLayoutSignature == null) 0 else 1",
+        scheduler_index,
+    )
+    sample_log_index = menu_method.find(
+        '"MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|"',
+        scheduler_index,
+    )
+    if (
+        menu_method.count('"MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|"') != 1
+        or sample_counter_update_index < 0
+        or sample_log_index <= sample_counter_update_index
+        or "layoutStable=$layoutStable|stableSamples=$menuGeometryStableLayoutSamples|" not in menu_method
+    ):
+        fail("MENU_LAYOUT_SAMPLE must report the current stable-sample count after advancing the state")
+
     required_failure_fields = (
         "menuGeometryObservationState(source: String)",
         "layoutReady=$layoutReady",
@@ -529,6 +546,10 @@ def main() -> None:
     if (
         missing_settle_tokens or missing_completion or missing_listener or missing_failure_fields
         or not completion_sequence_valid or not completion_order_mutation_rejected
+        or "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }" not in menu_method
+        or "scroll.removeCallbacks(pendingSettle!!)" not in menu_method
+        or menu_method.count("scroll.postOnAnimation(this)") != 1
+        or "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))" in scheduler_block
         or not legacy_mutation_rejected
         or initial_animation_state < 0 or animation_finished_write < 0
         or menu_method.count("var menuGeometryAnimationFinished = false") != 1

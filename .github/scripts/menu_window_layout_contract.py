@@ -117,6 +117,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(",
         "animationFinished = menuGeometryAnimationFinished",
         "settleRunnablePending = pendingSettle != null",
+        "scroll.removeCallbacks(pendingSettle!!)",
         "uiHandler.removeCallbacks(pendingSettle!!)",
         "menuGeometrySettleRunnable = null",
         "scheduleMenuGeometryMeasurement(source)",
@@ -196,6 +197,21 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         )
     )
     if min(settle_positions) < 0 or not all(left < right for left, right in zip(settle_positions, settle_positions[1:])):
+        return "window_layout_initial_observation"
+    sample_counter_update_index = method.find(
+        "menuGeometryStableLayoutSamples = if (currentLayoutSignature == null) 0 else 1",
+        scheduler,
+    )
+    sample_log_index = method.find(
+        '"MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|"',
+        scheduler,
+    )
+    if (
+        method.count('"MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|"') != 1
+        or sample_counter_update_index < 0
+        or sample_log_index <= sample_counter_update_index
+        or "layoutStable=$layoutStable|stableSamples=$menuGeometryStableLayoutSamples|" not in method
+    ):
         return "window_layout_initial_observation"
     if (
         "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }" not in method
@@ -734,8 +750,8 @@ def run_fixtures() -> None:
          "override fun onAnimationEnd(animation: android.animation.Animator)",
          "Unit", "window_layout_initial_observation"),
         ("reverse-terminal-completion-request-layout-order", main_source,
-         "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)",
-         "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+         "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)",
+         "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
          "window_layout_initial_observation"),
         ("replace-terminal-listener-with-legacy-end-action", main_source,
          ".setListener(object : android.animation.AnimatorListenerAdapter() {",
@@ -772,6 +788,10 @@ def run_fixtures() -> None:
          "scroll.removeCallbacks(pendingSettle!!)",
          "uiHandler.removeCallbacks(pendingSettle!!)",
          "window_layout_initial_observation"),
+                 ("remove-stable-sample-count-from-runtime-evidence", main_source,
+          "|stableSamples=$menuGeometryStableLayoutSamples|",
+          "|signatureHash=",
+          "window_layout_initial_observation"),
         ("remove-observer-liveness-guard", main_source,
          OBSERVER_ALIVE_GUARD, "if (observer.isAlive) {", "scroll_inset_layout_sync"),
         ("bypass-checked-view-tree-observer", main_source,
