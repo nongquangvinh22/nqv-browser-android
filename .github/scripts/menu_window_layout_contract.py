@@ -29,9 +29,9 @@ REASONS = {
         "its listener/deadline callback on completion, failure and dismissal"
     ),
     "window_layout_initial_observation": (
-        "Dialog-open, decor-layout and animation-end must converge on one idempotent deadline-bounded settle gate; "
-        "animation-end reprioritizes the pending post-animation settle sample without resetting the original deadline; "
-        "two identical screen-space samples, the laid-out sheet and the fixed deadline remain mandatory"
+        "Dialog-open/decor-layout are non-starting hints until the entrance animation actually starts; "
+        "the unchanged absolute 1,500ms deadline begins at animation-start, animation-end reprioritizes the pending "
+        "post-animation settle sample without resetting it; two identical screen-space samples remain mandatory"
     ),
 }
 
@@ -63,6 +63,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     open_trigger = method.find('scheduleMenuGeometryMeasurement("dialog-open")')
     animation_post = method.find("menuDialogDecor.post {")
     animation_start = method.find("menuGeometryAnimationStarted = true", animation_post)
+    animation_start_trigger = method.find('scheduleMenuGeometryMeasurement("animation-start")', animation_start)
     animator_listener = method.find(
         ".setListener(object : android.animation.AnimatorListenerAdapter() {", animation_post
     )
@@ -77,7 +78,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     listener_finish = method.find("\n                .start()", animator_listener)
     positions = (
         show, decor, begin, measure, scheduler, completion, initial_listener, register, open_trigger,
-        animation_post, animation_start, animator_listener, listener_cancel, cancel_route,
+        animation_post, animation_start, animation_start_trigger, animator_listener, listener_cancel, cancel_route,
         listener_end, end_route, listener_finish,
     )
     if min(positions) < 0 or not all(left < right for left, right in zip(positions, positions[1:])):
@@ -146,6 +147,9 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         return "window_layout_initial_observation"
     scheduler_block = method[scheduler:scheduler_end]
     required_scheduler = (
+        "if (!MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)) return",
+        "fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =\n        animationStarted",
+        "MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)",
         "beginMenuGeometryObservation()",
         "if (menuGeometrySettleRunnable != null) return",
         "val settle = object : Runnable",
@@ -210,6 +214,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     if (
         method.count('scheduleMenuGeometryMeasurement("dialog-open")') != 1
         or method.count('scheduleMenuGeometryMeasurement("dialog-global-layout")') != 1
+        or method.count('scheduleMenuGeometryMeasurement("animation-start")') != 1
         or method.count('completeMenuGeometryAnimation("animation-cancel")') != 1
         or method.count('completeMenuGeometryAnimation("animation-end")') != 1
         or method.count("scheduleMenuGeometryMeasurement(source)") != 1
@@ -224,7 +229,7 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     method = _extract_menu_method(main_source)
     events = (
         "master-off-persisted", "page-reloaded", "menu-dialog-shown", "decor-layout",
-        "animation-end-cancelled", "animator-terminal-end", "sheet-settled",
+        "animation-start", "animation-end-cancelled", "animator-terminal-end", "sheet-settled",
     )
     assert events[:4] == (
         "master-off-persisted", "page-reloaded", "menu-dialog-shown", "decor-layout"
@@ -232,6 +237,7 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     assert "animation-end-cancelled" in events and "animator-terminal-end" in events
     assert 'scheduleMenuGeometryMeasurement("dialog-open")' in method
     assert 'scheduleMenuGeometryMeasurement("dialog-global-layout")' in method
+    assert 'scheduleMenuGeometryMeasurement("animation-start")' in method
     listener_start = method.find(".setListener(object : android.animation.AnimatorListenerAdapter() {")
     listener_end = method.find("\n                .start()", listener_start)
     listener = method[listener_start:listener_end] if listener_end > listener_start else ""
@@ -689,6 +695,16 @@ def run_fixtures() -> None:
         ("remove-dialog-global-layout-trigger", main_source,
          'scheduleMenuGeometryMeasurement("dialog-global-layout")',
          "Unit", "window_layout_initial_observation"),
+        ("remove-animation-start-trigger", main_source,
+         'scheduleMenuGeometryMeasurement("animation-start")',
+         "Unit", "window_layout_initial_observation"),
+        ("remove-animation-start-gate", main_source,
+         "if (!MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)) return",
+         "Unit", "window_layout_initial_observation"),
+        ("weaken-animation-start-policy", policy_source,
+         "fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =\n        animationStarted",
+         "fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =\n        true",
+         "window_layout_initial_observation"),
         ("remove-animation-end-settle-priority", main_source,
          "                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n", "                ", "window_layout_initial_observation"),
         ("weaken-animation-end-settle-priority", policy_source,

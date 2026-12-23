@@ -100,6 +100,12 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun menuInitialGeometryDeadlineStartsOnlyAfterEntranceAnimationStarts() {
+        assertFalse(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = false))
+        assertTrue(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = true))
+    }
+
+    @Test
     fun menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation() {
         assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = false, animationStarted = true, animationFinished = true))
         assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = true, animationStarted = false, animationFinished = true))

@@ -11895,6 +11895,7 @@ open class MainActivity : android.app.Activity() {
 
         fun scheduleMenuGeometryMeasurement(source: String) {
             if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return
+            if (!MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)) return
             beginMenuGeometryObservation()
             if (menuGeometrySettleRunnable != null) return
             val settle = object : Runnable {
@@ -12043,6 +12044,8 @@ open class MainActivity : android.app.Activity() {
         menuDialogDecor.post {
             if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return@post
             menuGeometryAnimationStarted = true
+            // Start the unchanged absolute layout deadline only when the entrance animation can run.
+            scheduleMenuGeometryMeasurement("animation-start")
             sheet.alpha = 0f
             sheet.translationY = dp(12).toFloat()
             val entranceAnimator = sheet.animate()

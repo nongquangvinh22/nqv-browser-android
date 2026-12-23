@@ -15,6 +15,10 @@ internal object MenuScrollLayoutPolicy {
         correctionCount in 0 until MAX_SCROLL_BOTTOM_INSET_ATTEMPTS &&
             elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS
 
+    /** The fixed observation budget begins only once the entrance animation has actually started. */
+    fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =
+        animationStarted
+
     /** Initial geometry requires a laid-out tree and the animator's authoritative end signal. */
     fun canMeasureInitialGeometry(
         layoutReady: Boolean,
