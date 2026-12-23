@@ -17583,11 +17583,24 @@ def _test_menu_state_observation_hierarchy_fixtures():
 
     # A decoy outside ui_tree intentionally duplicates the raw call text.
     # The AST-scoped mutator must still select only ui_tree's live call.
-    grant_before = "menu_transition_observation_plan(transition_remaining)"
-    grant_after = "menu_transition_observation_plan(transition_remaining, True)"
+    grant_before = (
+        "menu_transition_observation_plan(\n"
+        "            transition_remaining,"
+    )
+    grant_after = (
+        "menu_transition_observation_plan(\n"
+        "            transition_remaining + 0.001,"
+    )
+    grant_call = (
+        "menu_transition_observation_plan(\n"
+        "            transition_remaining,\n"
+        "            previous_snapshot_verified=previous_snapshot_identity is not None,\n"
+        "        )"
+    )
     duplicate_anchor_decoy = (
         "\n\ndef _menu_transition_anchor_decoy():\n"
-        "    return \"menu_transition_observation_plan(transition_remaining)\"\n"
+        "    return '''menu_transition_observation_plan(\n"
+        "            transition_remaining,'''\n"
     )
     duplicate_anchor_source = embedded_source + duplicate_anchor_decoy
     if duplicate_anchor_source.count(grant_before) <= 1:
@@ -17612,13 +17625,11 @@ def _test_menu_state_observation_hierarchy_fixtures():
 
     # A duplicate inside the selected production function remains ambiguous and
     # must be rejected; AST scoping is not permission to choose one of two calls.
-    live_menu_assignment = (
-        "        observation_route = menu_transition_observation_plan(transition_remaining)"
-    )
+    live_menu_assignment = "        observation_route = " + grant_call
     duplicate_live_menu_assignment = (
         live_menu_assignment
         + "\n        duplicate_transition_probe = "
-        + grant_before
+        + grant_call
     )
     duplicate_in_scope_source = embedded_source.replace(
         live_menu_assignment, duplicate_live_menu_assignment, 1
