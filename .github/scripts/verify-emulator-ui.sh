@@ -9637,7 +9637,10 @@ def _test_ui_observation_budget_1071():
 
     harness_mutations_rejected = []
 
-    def require_mutation_rejected_by(mutated, checker, label, expected_reason):
+    def require_mutation_rejected_by(
+        mutated, checker, label, expected_reason,
+        rejected=harness_mutations_rejected,
+    ):
         try:
             checker(mutated)
         except AssertionError as rejection:
@@ -9647,7 +9650,22 @@ def _test_ui_observation_budget_1071():
                 ) from rejection
         else:
             raise AssertionError(label + " mutation escaped its executable contract checker")
-        harness_mutations_rejected.append(label)
+        rejected.append(label)
+
+    def _reject_mutation_registry_probe(_mutated):
+        raise AssertionError("mutation registry self-test")
+
+    require_mutation_rejected_by(
+        None,
+        _reject_mutation_registry_probe,
+        "_mutation_registry_self_test",
+        "mutation registry self-test",
+    )
+    if harness_mutations_rejected != ["_mutation_registry_self_test"]:
+        raise AssertionError(
+            "Mutation registry self-test must record exactly one successful rejection"
+        )
+    harness_mutations_rejected.clear()
 
     def mutate_exactly_once(actual, token, replacement, label):
         count = actual.count(token)
