@@ -16783,8 +16783,7 @@ def _test_menu_state_observation_hierarchy_fixtures():
         "[acceptance][menu-transition-observation-contract] PASS local-deadline-forwarding; "
         "10.0s/8.75s/5.50s app-owned-direct; no UIAutomator deadline consumption; "
         "5.499s/2.096s fail-closed; scroll-provider-deadline-forwarding=PASS; "
-        "scroll-deadline-mutations=2/2; snapshot-handoff-mutations=4/4; "
-        "AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+        "scroll-deadline-mutations=2/2; snapshot-handoff-mutations=4/4; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
         flush=True,
     )
 
