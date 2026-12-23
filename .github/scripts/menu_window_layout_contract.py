@@ -148,8 +148,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     scheduler_block = method[scheduler:scheduler_end]
     required_scheduler = (
         "if (!MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)) return",
-        "fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =\n        animationStarted",
-        "MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)",
+                "MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)",
         "beginMenuGeometryObservation()",
         "if (menuGeometrySettleRunnable != null) return",
         "val settle = object : Runnable",
@@ -309,7 +308,8 @@ def classify(
     if deadline_diagnostic_reason is not None:
         return deadline_diagnostic_reason
     if (
-        "fun canMeasureInitialGeometry(" not in policy_source
+        "fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =\n        animationStarted" not in policy_source
+        or "fun canMeasureInitialGeometry(" not in policy_source
         or "layoutReady && animationStarted && animationFinished" not in policy_source
         or "hasStableInitialGeometry(" not in policy_source
         or "previousSignature == currentSignature && stableSamples >= 1" not in policy_source
@@ -575,6 +575,9 @@ def classify(
         "menuScrollBottomInsetCorrectionHasFiniteAttemptAndDeadlineBounds",
         "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
         "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples",
+        "menuInitialGeometryDeadlineStartsOnlyAfterEntranceAnimationStarts",
+        "assertFalse(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = false))",
+        "assertTrue(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = true))",
         "initialGeometrySettleStopsAtDeadline",
         "animationCompletionPrioritizesPendingSettleOnlyWhenPending",
         "shouldPrioritizeInitialGeometrySettle(",
