@@ -1510,7 +1510,10 @@ def normal_profile_accessibility_matches(expected, candidate, root):
         return False
 
     if expected.get("pageKind") == "home":
-        return start_page_is_active(root)
+        return (
+            root.attrib.get("source") == "app-native-view-plus-webview-dom"
+            and start_page_is_active(root)
+        )
 
     if expected.get("pageKind") == "website":
         if (
@@ -1589,7 +1592,17 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
                 )
             if stable_ready:
                 signature = restore_stability_signature(candidate)
-                root = ui_tree()
+                if expected.get("pageKind") == "home":
+                    remaining_for_home_snapshot = deadline - time.monotonic()
+                    if remaining_for_home_snapshot <= 0.05:
+                        raise TimeoutError("normal-profile home snapshot has no remaining restore budget")
+                    root = application_ui_tree_snapshot(
+                        reason="normal-profile-home-restore",
+                        timeout=min(12.0, remaining_for_home_snapshot),
+                        require_web_dom=True,
+                    )
+                else:
+                    root = ui_tree()
                 visible = ui_text(root)
                 last_root_text = visible
                 accessibility_ready = normal_profile_accessibility_matches(expected, candidate, root)
@@ -23971,8 +23984,9 @@ if required_search_marker not in home_search_log:
         "and searchbox role before the native touch log reset. WebView diagnostics: " +
         home_search_log[-2500:]
     )
-home_after_settings_root = ui_tree()
-if not has_home_search_control(home_after_settings_root) or not start_page_is_active(home_after_settings_root):
+if not has_home_search_control(home_after_settings_root) or not settings_home_return_is_active(
+    home_after_settings_snapshot, home_after_settings_root, settings_origin_tab_id
+):
     raise AssertionError(
         "Start page/search field did not remain accessible after closing Settings: " +
         ui_text(home_after_settings_root)[-1800:]

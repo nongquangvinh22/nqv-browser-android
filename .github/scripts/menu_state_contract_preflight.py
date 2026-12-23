@@ -2611,6 +2611,22 @@ def settings_home_return_contract_violations(source: str) -> tuple[str, ...]:
     missing_back = [reason for expression, reason in back_requirements if expression not in back_source]
     if missing_back:
         return tuple(missing_back)
+    dismissed_capture = 'capture("49-settings-dismissed.png")'
+    controls_capture = 'capture("36-liquid-glass-controls.png")'
+    dismissed_index = source.find(dismissed_capture, back_start)
+    controls_index = source.find(controls_capture, dismissed_index + len(dismissed_capture)) if dismissed_index >= 0 else -1
+    if dismissed_index <= back_start or controls_index <= dismissed_index:
+        return ("settings-home-return-post-capture-check-missing",)
+    post_capture_source = source[dismissed_index:controls_index]
+    if "home_after_settings_root = ui_tree()" in post_capture_source:
+        return ("settings-home-return-second-unverified-read",)
+    if "has_home_search_control(home_after_settings_root)" not in post_capture_source:
+        return ("settings-home-return-post-search-control",)
+    if (
+        "settings_home_return_is_active(home_after_settings_snapshot, home_after_settings_root, settings_origin_tab_id)"
+        not in post_capture_source
+    ):
+        return ("settings-home-return-reuse-verified-navigation-and-root",)
     return ()
 
 
@@ -2643,6 +2659,14 @@ def run_startup_settings_return_mutations(source: str) -> None:
             raise AssertionError("Settings Back flow mutation anchor count mismatch: " + original_text)
         return source[:start] + region.replace(original_text, mutated_text, 1) + source[end:]
 
+    def replace_post_return_text(original_text: str, mutated_text: str) -> str:
+        start = source.index('capture("49-settings-dismissed.png")')
+        end = source.index('capture("36-liquid-glass-controls.png")', start)
+        region = source[start:end]
+        if region.count(original_text) != 1:
+            raise AssertionError("Settings post-return mutation anchor count mismatch: " + original_text)
+        return source[:start] + region.replace(original_text, mutated_text, 1) + source[end:]
+
     mutations = (
         ("navigation", 'snapshot.get("tabId") == expected_tab_id', "True", "settings-home-return-tab-identity"),
         ("navigation", 'snapshot.get("dockPageVisible") is False', "True", "settings-home-return-dock-closed"),
@@ -2652,6 +2676,9 @@ def run_startup_settings_return_mutations(source: str) -> None:
         ("back", "require_web_dom=True", "require_web_dom=False", "settings-home-return-web-dom-required"),
         ("back", 'home_after_settings_root = application_ui_tree_snapshot(', 'home_after_settings_root = ui_tree(', "settings-home-return-app-owned-snapshot-required"),
         ("back", "home_deadline = time.monotonic() + 15.0", "home_deadline = time.monotonic() + 30.0", "settings-home-return-original-15s-deadline-required"),
+        ("post", "has_home_search_control(home_after_settings_root)", "True", "settings-home-return-post-search-control"),
+        ("post", "settings_home_return_is_active(home_after_settings_snapshot, home_after_settings_root, settings_origin_tab_id)", "True", "settings-home-return-reuse-verified-navigation-and-root"),
+        ("post", "if not has_home_search_control(home_after_settings_root) or not settings_home_return_is_active(", "home_after_settings_root = ui_tree()\nif not has_home_search_control(home_after_settings_root) or not settings_home_return_is_active(", "settings-home-return-second-unverified-read"),
     )
     for scope, original_text, mutated_text, expected_reason in mutations:
         if scope == "navigation":
@@ -2660,6 +2687,8 @@ def run_startup_settings_return_mutations(source: str) -> None:
             candidate = replace_function_text("settings_home_return_is_active", original_text, mutated_text)
         elif scope == "back":
             candidate = replace_back_flow_text(original_text, mutated_text)
+        elif scope == "post":
+            candidate = replace_post_return_text(original_text, mutated_text)
         else:
             raise AssertionError("unknown Settings Back mutation scope: " + scope)
         observed = settings_home_return_contract_violations(candidate)
@@ -2667,7 +2696,80 @@ def run_startup_settings_return_mutations(source: str) -> None:
             raise AssertionError(expected_reason + " escaped or failed for wrong reason: " + repr(observed))
     print(
         "[preflight][settings-back-home-mutations] PASS original-tab/dock/modal/owner/home-DOM; "
-        "fresh app-owned tree; same-tab navigation; unchanged 15s deadline; mutations=8/8",
+        "fresh app-owned tree; same-tab navigation; unchanged 15s deadline; verified-root reuse; mutations=11/11",
+        flush=True,
+    )
+
+
+
+
+def normal_profile_home_restore_contract_violations(source: str) -> tuple[str, ...]:
+    """Require app-owned DOM evidence whenever private-session close restores a home tab."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("normal-profile-home-restore-syntax:" + str(error),)
+    try:
+        accessibility = _function(tree, "normal_profile_accessibility_matches")
+        restore = _function(tree, "wait_for_normal_profile_restore")
+    except AssertionError as error:
+        return ("normal-profile-home-restore-helper-missing:" + str(error),)
+
+    accessibility_source = ast.get_source_segment(source, accessibility) or ""
+    home_branch = accessibility_source.find('if expected.get("pageKind") == "home":')
+    website_branch = accessibility_source.find('if expected.get("pageKind") == "website":')
+    if home_branch < 0 or website_branch <= home_branch:
+        return ("normal-profile-home-restore-page-kind-branch",)
+    home_source = accessibility_source[home_branch:website_branch]
+    if 'root.attrib.get("source") == "app-native-view-plus-webview-dom"' not in home_source:
+        return ("normal-profile-home-restore-app-owned-source",)
+    if "start_page_is_active(root)" not in home_source:
+        return ("normal-profile-home-restore-start-page-markers",)
+
+    restore_source = ast.get_source_segment(source, restore) or ""
+    restore_requirements = (
+        ("deadline = time.monotonic() + timeout", "normal-profile-home-restore-original-deadline"),
+        ('if expected.get("pageKind") == "home":', "normal-profile-home-restore-home-branch"),
+        ("remaining_for_home_snapshot = deadline - time.monotonic()", "normal-profile-home-restore-remaining-budget"),
+        ('reason="normal-profile-home-restore"', "normal-profile-home-restore-reason"),
+        ("root = application_ui_tree_snapshot(", "normal-profile-home-restore-app-owned-snapshot"),
+        ("timeout=min(12.0, remaining_for_home_snapshot)", "normal-profile-home-restore-bounded-timeout"),
+        ("require_web_dom=True", "normal-profile-home-restore-web-dom"),
+        ("else:\n                    root = ui_tree()", "normal-profile-website-retains-uiautomator"),
+    )
+    missing = [reason for expression, reason in restore_requirements if expression not in restore_source]
+    if missing:
+        return tuple(missing)
+    return ()
+
+
+def run_normal_profile_home_restore_mutations(source: str) -> None:
+    """Mutation-test home restore's owner/source/DOM and original timeout budget."""
+    def replace_helper_text(function_name: str, original_text: str, mutated_text: str) -> str:
+        tree = ast.parse(source)
+        function = _function(tree, function_name)
+        lines = source.splitlines(keepends=True)
+        start, end = function.lineno - 1, function.end_lineno
+        segment = "".join(lines[start:end])
+        if segment.count(original_text) != 1:
+            raise AssertionError(function_name + " mutation anchor mismatch: " + original_text)
+        return "".join(lines[:start]) + segment.replace(original_text, mutated_text, 1) + "".join(lines[end:])
+
+    mutations = (
+        ("accessibility", 'root.attrib.get("source") == "app-native-view-plus-webview-dom"', "True", "normal-profile-home-restore-app-owned-source"),
+        ("restore", "root = application_ui_tree_snapshot(", "root = ui_tree(", "normal-profile-home-restore-app-owned-snapshot"),
+        ("restore", "require_web_dom=True", "require_web_dom=False", "normal-profile-home-restore-web-dom"),
+        ("restore", "timeout=min(12.0, remaining_for_home_snapshot)", "timeout=30.0", "normal-profile-home-restore-bounded-timeout"),
+    )
+    for scope, original_text, mutated_text, expected_reason in mutations:
+        helper = "normal_profile_accessibility_matches" if scope == "accessibility" else "wait_for_normal_profile_restore"
+        candidate = replace_helper_text(helper, original_text, mutated_text)
+        observed = normal_profile_home_restore_contract_violations(candidate)
+        if expected_reason not in observed:
+            raise AssertionError(expected_reason + " escaped or failed for wrong reason: " + repr(observed))
+    print(
+        "[preflight][normal-profile-home-restore-mutations] PASS app-owned source/DOM; same deadline; "
+        "home-only native snapshot route; mutations=4/4",
         flush=True,
     )
 
@@ -2924,6 +3026,10 @@ def main() -> None:
     if settings_return_violations:
         raise AssertionError("Settings Back acceptance contract is incomplete: " + repr(settings_return_violations))
     run_startup_settings_return_mutations(embedded)
+    normal_restore_violations = normal_profile_home_restore_contract_violations(embedded)
+    if normal_restore_violations:
+        raise AssertionError("Normal-profile home restore contract is incomplete: " + repr(normal_restore_violations))
+    run_normal_profile_home_restore_mutations(embedded)
     handoff_violations = menu_destination_snapshot_handoff_violations(embedded)
     if handoff_violations:
         raise AssertionError("menu destination snapshot handoff is incomplete: " + repr(handoff_violations))
@@ -3018,7 +3124,7 @@ def main() -> None:
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
         "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
-        "startup-settings-flow-mutations=3/3; settings-back-home-mutations=8/8; startup-settings-snapshot-handoff-mutations=4/4; "
+        "startup-settings-flow-mutations=3/3; settings-back-home-mutations=11/11; normal-profile-home-restore-mutations=4/4; startup-settings-snapshot-handoff-mutations=4/4; "
         "menu-destination-snapshot-handoff=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
