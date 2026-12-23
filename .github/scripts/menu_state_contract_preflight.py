@@ -363,8 +363,11 @@ def contract(source: str) -> tuple[str, ...]:
                for node in ast.walk(ui_tree))
     ):
         return ("menu-warm-snapshot-owner-not-forwarded",)
+    # This assignment lives inside ui_tree's fallback try-suite. Walk the whole
+    # function AST rather than only its top-level body, or a valid nested owner
+    # handoff is falsely reported as missing.
     warm_root_assignments = [
-        node for node in ui_tree.body
+        node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Assign)
         and any(named(target, "warm_snapshot_root") for target in node.targets)
     ]
@@ -397,9 +400,98 @@ def contract(source: str) -> tuple[str, ...]:
         node for node in ast.walk(snapshot_fn)
         if isinstance(node, ast.Call) and named(node.func, "_validate_dispatch_against_readiness")
     ] if snapshot_fn is not None else []
+    expected_previous_identity = ast.parse(
+        "_verified_app_owned_snapshot_identity(previous_snapshot_root) "
+        "if previous_snapshot_root is not None else None",
+        mode="eval",
+    ).body
+    previous_identity_assignments = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "previous_identity") for target in node.targets)
+    ]
+    previous_identity_valid = (
+        len(previous_identity_assignments) == 1
+        and ast.dump(previous_identity_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_previous_identity, include_attributes=False)
+    )
+    expected_owner_rejection = ast.parse(
+        "previous_snapshot_root is not None and previous_identity is None",
+        mode="eval",
+    ).body
+    owner_rejection_guards = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected_owner_rejection, include_attributes=False)
+        and any(
+            isinstance(statement, ast.Raise)
+            and isinstance(statement.exc, ast.Call)
+            and named(statement.exc.func, "RuntimeError")
+            and any(
+                isinstance(argument, ast.Constant)
+                and isinstance(argument.value, str)
+                and argument.value.startswith("app-view warm snapshot rejected")
+                for argument in statement.exc.args
+            )
+            for statement in node.body
+        )
+    ]
+    expected_warm_flag = ast.parse("previous_identity is not None", mode="eval").body
+    warm_flag_assignments = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "warm_snapshot") for target in node.targets)
+    ]
+    warm_flag_valid = (
+        len(warm_flag_assignments) == 1
+        and ast.dump(warm_flag_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_warm_flag, include_attributes=False)
+    )
+    expected_owner_fields = {
+        "pid": "pid",
+        "processInstanceId": "processInstanceId",
+        "receiverThread": "receiverThread",
+        "receiverInstanceId": "receiverInstanceId",
+        "activityInstanceId": "activityInstanceId",
+        "applicationOnCreateElapsedRealtimeMs": "applicationOnCreateElapsedRealtimeMs",
+        "receiverReadyElapsedRealtimeMs": "receiverReadyElapsedRealtimeMs",
+        "activityLifecycleElapsedRealtimeMs": "activityLifecycleElapsedRealtimeMs",
+    }
+    def is_verified_owner_readiness_mapping(assignment):
+        mapping = assignment.value
+        if not isinstance(mapping, ast.Dict) or len(mapping.keys) != len(expected_owner_fields):
+            return False
+        observed = {}
+        for key, value in zip(mapping.keys, mapping.values):
+            if (
+                not isinstance(key, ast.Constant)
+                or not isinstance(key.value, str)
+                or not isinstance(value, ast.Subscript)
+                or not named(value.value, "previous_identity")
+                or not isinstance(value.slice, ast.Constant)
+            ):
+                return False
+            observed[key.value] = value.slice.value
+        return observed == expected_owner_fields
+    owner_readiness_assignments = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "readiness") for target in node.targets)
+        and is_verified_owner_readiness_mapping(node)
+    ]
+    readiness_bound_checks = [
+        node for node in snapshot_readiness_checks
+        if len(node.args) == 2 and named(node.args[1], "readiness")
+    ]
     if (
         "previous_snapshot_root" not in snapshot_parameters
+        or not previous_identity_valid
+        or len(owner_rejection_guards) != 1
+        or not warm_flag_valid
+        or len(owner_readiness_assignments) != 1
         or len(snapshot_readiness_checks) != 2
+        or len(readiness_bound_checks) != 2
         or not any(
             isinstance(node, ast.Call) and named(node.func, "app_view_warm_snapshot_budget_ready")
             for node in ast.walk(snapshot_fn)
@@ -1131,6 +1223,76 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("warm planner gate mutation expected one exact verified-owner keyword")
         calls[0].keywords.remove(keywords[0])
 
+    elif kind == "warm-root-route-selection":
+        assignments = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and any(named(target, "warm_snapshot_root") for target in node.targets)
+        ]
+        if len(assignments) != 1 or not isinstance(assignments[0].value, ast.IfExp):
+            raise AssertionError("warm-root route mutation expected one nested conditional owner handoff")
+        assignments[0].value.test = ast.parse(
+            'observation_route == "app-view"', mode="eval"
+        ).body
+
+    elif kind == "warm-snapshot-root-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "application_ui_tree_snapshot")
+        ]
+        keywords = [
+            keyword for call in calls for keyword in call.keywords
+            if keyword.arg == "previous_snapshot_root" and named(keyword.value, "warm_snapshot_root")
+        ]
+        if len(calls) != 1 or len(keywords) != 1:
+            raise AssertionError("warm snapshot forwarding mutation expected one exact owner handoff")
+        keywords[0].value = ast.Constant(value=None)
+
+    elif kind == "warm-identity-validation":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and named(node.func, "_verified_app_owned_snapshot_identity")
+            and len(node.args) == 1 and named(node.args[0], "previous_snapshot_root")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("warm identity validation mutation expected one prior-root identity check")
+        calls[0].func.id = "_verified_app_owned_snapshot_identity_removed"
+
+    elif kind == "warm-readiness-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and named(node.func, "_validate_dispatch_against_readiness")
+            and len(node.args) == 2 and named(node.args[1], "readiness")
+        ]
+        if len(calls) != 2:
+            raise AssertionError("warm readiness forwarding mutation expected both receipt checks")
+        calls[0].args[1] = ast.Constant(value=None)
+
+    elif kind == "warm-readiness-identity-fields":
+        assignments = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and any(named(target, "readiness") for target in node.targets)
+            and isinstance(node.value, ast.Dict)
+        ]
+        if len(assignments) != 1:
+            raise AssertionError("warm readiness identity mutation expected one prior-owner map")
+        entries = [
+            (key, value) for key, value in zip(assignments[0].value.keys, assignments[0].value.values)
+            if isinstance(key, ast.Constant) and key.value == "pid"
+        ]
+        if (
+            len(entries) != 1
+            or not isinstance(entries[0][1], ast.Subscript)
+            or not named(entries[0][1].value, "previous_identity")
+            or not isinstance(entries[0][1].slice, ast.Constant)
+            or entries[0][1].slice.value != "pid"
+        ):
+            raise AssertionError("warm readiness identity mutation expected the exact prior PID binding")
+        entries[0][1].slice.value = "receiverInstanceId"
+
     elif kind == "fallback-deadline":
         assignments = [
             node for node in ast.walk(function)
@@ -1532,6 +1694,14 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "warm-planner-owner-gate", "menu-warm-snapshot-owner-not-forwarded"),
         ("wait_for_menu_observation_until_decisive", "warm-owner-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("ui_tree", "warm-root-route-selection", "menu-warm-snapshot-owner-not-forwarded"),
+        ("ui_tree", "warm-snapshot-root-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+        ("application_ui_tree_snapshot", "warm-identity-validation",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("application_ui_tree_snapshot", "warm-readiness-forwarding",
+         "menu-warm-snapshot-owner-not-forwarded"),
+        ("application_ui_tree_snapshot", "warm-readiness-identity-fields",
          "menu-warm-snapshot-owner-not-forwarded"),
         ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
