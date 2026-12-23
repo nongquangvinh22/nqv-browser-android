@@ -364,21 +364,56 @@ def contract(source: str) -> tuple[str, ...]:
         node for node in ast.walk(tap_action)
         if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_destination")
     ]
-    direct_destination_calls = [
-        statement.value for statement in tap_action.body
-        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+    destination_assignments = [
+        statement for statement in tap_action.body
+        if isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and named(statement.targets[0], "destination_root")
+        and isinstance(statement.value, ast.Call)
         and named(statement.value.func, "wait_for_menu_destination")
     ]
-    if len(destination_calls) != 1 or len(direct_destination_calls) != 1:
+    if len(destination_calls) != 1 or len(destination_assignments) != 1:
         return ("menu-action-destination-wait-not-unconditional",)
     if (
-        len(destination_calls[0].args) != 3
-        or not named(destination_calls[0].args[0], "label")
-        or not named(destination_calls[0].args[1], "destination_deadline")
+        len(destination_assignments[0].value.args) != 3
+        or not named(destination_assignments[0].value.args[0], "label")
+        or not named(destination_assignments[0].value.args[1], "destination_deadline")
     ):
         return ("menu-action-destination-deadline-not-shared",)
-    if not named(destination_calls[0].args[2], "baseline_dispatch_id"):
+    if not named(destination_assignments[0].value.args[2], "baseline_dispatch_id"):
         return ("menu-action-dispatch-baseline-not-forwarded-to-destination-wait",)
+    destination_root_returns = [
+        statement for statement in tap_action.body
+        if isinstance(statement, ast.Return) and named(statement.value, "destination_root")
+    ]
+    if len(destination_root_returns) != 1 or destination_assignments[0].lineno >= destination_root_returns[0].lineno:
+        return ("menu-action-verified-snapshot-not-returned",)
+    already_active_guards = [
+        statement for statement in tap_action.body
+        if isinstance(statement, ast.If)
+        and any(isinstance(node, ast.Call) and named(node.func, "destination_is_active")
+                for node in ast.walk(statement.test))
+    ]
+    if (
+        len(already_active_guards) != 1
+        or not any(isinstance(node, ast.Return) and named(node.value, "root")
+                   for statement in already_active_guards[0].body for node in ast.walk(statement))
+    ):
+        return ("menu-action-idempotent-skip-must-return-root",)
+    tap_function = defs.get("tap")
+    if tap_function is None:
+        return ("menu-action-tap-function-missing",)
+    tap_menu_calls = [
+        node for node in ast.walk(tap_function)
+        if isinstance(node, ast.Call) and named(node.func, "tap_menu_action")
+    ]
+    forwarded_tap_returns = [
+        node for node in ast.walk(tap_function)
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
+        and named(node.value.func, "tap_menu_action")
+    ]
+    if len(tap_menu_calls) != 1 or len(forwarded_tap_returns) != 1:
+        return ("menu-action-tap-result-not-forwarded",)
 
     tap_close_calls = [
         node for node in ast.walk(tap_action)
@@ -406,7 +441,7 @@ def contract(source: str) -> tuple[str, ...]:
         or len(destination_deadline_assignments) != 1
         or ast.dump(destination_deadline_assignments[0].value, include_attributes=False)
             != ast.dump(expected_deadline, include_attributes=False)
-        or bounded_close_calls[0].lineno >= direct_destination_calls[0].lineno
+        or bounded_close_calls[0].lineno >= destination_assignments[0].lineno
     ):
         return ("menu-action-single-absolute-deadline-not-preserved",)
     external_close_guards = [
@@ -561,6 +596,20 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(owner_pair_calls) != 1:
         return ("menu-destination-activity-process-owner-not-verified",)
+    focus_ready_calls = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Call) and named(node.func, "menu_destination_focus_ready")
+    ]
+    focus_ready_returns = [
+        child for node in ast.walk(destination_wait)
+        if isinstance(node, ast.If)
+        and any(isinstance(test_node, ast.Call) and named(test_node.func, "menu_destination_focus_ready")
+                for test_node in ast.walk(node.test))
+        for statement in node.body for child in ast.walk(statement)
+        if isinstance(child, ast.Return) and named(child.value, "root")
+    ]
+    if len(focus_ready_calls) != 1 or len(focus_ready_returns) != 1:
+        return ("menu-destination-verified-snapshot-not-returned",)
     if not any(
         isinstance(node, ast.Call) and named(node.func, "menu_destination_focus_ready")
         for node in ast.walk(destination_wait)
@@ -2154,6 +2203,120 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     )
 
 
+
+def menu_destination_snapshot_handoff_violations(source: str) -> tuple[str, ...]:
+    """Require the same app-owned destination snapshot to reach the tap caller and postcondition."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("menu-destination-snapshot-handoff-syntax:" + str(error),)
+    def unique_function(name: str):
+        matches = [node for node in tree.body
+                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name]
+        return matches[0] if len(matches) == 1 else None
+    destination_wait = unique_function("wait_for_menu_destination")
+    tap_menu = unique_function("tap_menu_action")
+    tap_function = unique_function("tap")
+    if destination_wait is None or tap_menu is None or tap_function is None:
+        return ("menu-destination-snapshot-handoff-functions-not-unique",)
+    validated_returns = [
+        child for node in ast.walk(destination_wait)
+        if isinstance(node, ast.If)
+        and any(isinstance(candidate, ast.Call) and named(candidate.func, "menu_destination_focus_ready")
+                for candidate in ast.walk(node.test))
+        for statement in node.body for child in ast.walk(statement)
+        if isinstance(child, ast.Return) and named(child.value, "root")
+    ]
+    if len(validated_returns) != 1:
+        return ("menu-destination-verified-snapshot-not-returned",)
+    destination_assignments = [
+        statement for statement in tap_menu.body
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1
+        and named(statement.targets[0], "destination_root")
+        and isinstance(statement.value, ast.Call) and named(statement.value.func, "wait_for_menu_destination")
+    ]
+    destination_returns = [
+        statement for statement in tap_menu.body
+        if isinstance(statement, ast.Return) and named(statement.value, "destination_root")
+    ]
+    if len(destination_assignments) != 1 or len(destination_returns) != 1 or destination_assignments[0].lineno >= destination_returns[0].lineno:
+        return ("menu-action-verified-snapshot-not-returned",)
+    skip_guards = [
+        statement for statement in tap_menu.body if isinstance(statement, ast.If)
+        and any(isinstance(candidate, ast.Call) and named(candidate.func, "destination_is_active")
+                for candidate in ast.walk(statement.test))
+    ]
+    if len(skip_guards) != 1 or not any(
+        isinstance(candidate, ast.Return) and named(candidate.value, "root")
+        for statement in skip_guards[0].body for candidate in ast.walk(statement)
+    ):
+        return ("menu-action-idempotent-skip-must-return-root",)
+    tap_menu_calls = [node for node in ast.walk(tap_function)
+                      if isinstance(node, ast.Call) and named(node.func, "tap_menu_action")]
+    forwarded_returns = [node for node in ast.walk(tap_function)
+                         if isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
+                         and named(node.value.func, "tap_menu_action")]
+    if len(tap_menu_calls) != 1 or len(forwarded_returns) != 1:
+        return ("menu-action-tap-result-not-forwarded",)
+    return ()
+
+
+def run_menu_destination_snapshot_handoff_fixtures(source: str) -> None:
+    """Mutate every edge of the verified destination-snapshot handoff and require rejection."""
+    cases = (
+        ("wait-destination-return", "menu-destination-verified-snapshot-not-returned"),
+        ("tap-menu-return", "menu-action-verified-snapshot-not-returned"),
+        ("tap-result-return", "menu-action-tap-result-not-forwarded"),
+        ("already-active-return", "menu-action-idempotent-skip-must-return-root"),
+    )
+    for label, expected in cases:
+        tree = ast.parse(source)
+        if label == "wait-destination-return":
+            function = _function(tree, "wait_for_menu_destination")
+            returns = [
+                child for node in ast.walk(function)
+                if isinstance(node, ast.If)
+                and any(isinstance(candidate, ast.Call) and named(candidate.func, "menu_destination_focus_ready")
+                        for candidate in ast.walk(node.test))
+                for statement in node.body for child in ast.walk(statement)
+                if isinstance(child, ast.Return) and named(child.value, "root")
+            ]
+            if len(returns) != 1: raise AssertionError("expected one focus-verified root return")
+            returns[0].value = ast.Constant(None)
+        elif label == "tap-menu-return":
+            function = _function(tree, "tap_menu_action")
+            returns = [node for node in function.body if isinstance(node, ast.Return) and named(node.value, "destination_root")]
+            if len(returns) != 1: raise AssertionError("expected one destination_root return")
+            returns[0].value = ast.Constant(None)
+        elif label == "tap-result-return":
+            function = _function(tree, "tap")
+            returns = [node for node in ast.walk(function)
+                       if isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
+                       and named(node.value.func, "tap_menu_action")]
+            if len(returns) != 1: raise AssertionError("expected one returned tap_menu_action call")
+            returns[0].value = ast.Constant(None)
+        elif label == "already-active-return":
+            function = _function(tree, "tap_menu_action")
+            guards = [node for node in function.body if isinstance(node, ast.If)
+                      and any(isinstance(candidate, ast.Call) and named(candidate.func, "destination_is_active")
+                              for candidate in ast.walk(node.test))]
+            returns = [candidate for statement in guards[0].body for candidate in ast.walk(statement)
+                       if isinstance(candidate, ast.Return) and named(candidate.value, "root")] if len(guards) == 1 else []
+            if len(returns) != 1: raise AssertionError("expected one idempotent root return")
+            returns[0].value = ast.Constant(None)
+        else:
+            raise AssertionError("unknown snapshot handoff fixture: " + label)
+        observed = menu_destination_snapshot_handoff_violations(ast.unparse(ast.fix_missing_locations(tree)))
+        if observed != (expected,):
+            raise AssertionError(label + " escaped or returned the wrong diagnostic; expected="
+                                 + repr((expected,)) + "; observed=" + repr(observed))
+    print(
+        "[preflight][menu-destination-snapshot-handoff] PASS verified app-owned root return; "
+        "tap_menu_action result; tap() result; idempotent skip root; mutations=4/4",
+        flush=True,
+    )
+
+
 def startup_settings_pointer_flow_violations(source: str) -> tuple[str, ...]:
     """Require the startup Settings press capture to use the live measured menu target."""
     try:
@@ -2184,11 +2347,11 @@ def startup_settings_pointer_flow_violations(source: str) -> tuple[str, ...]:
         return ("startup-settings-press-flow-unique-menu-open-marker",)
 
     marker_index = menu_open_markers[0]
-    flow = tree.body[marker_index + 1:marker_index + 4]
-    if len(flow) != 3:
+    flow = tree.body[marker_index + 1:marker_index + 5]
+    if len(flow) != 4:
         return ("startup-settings-press-route-incomplete",)
 
-    resolve_statement, pointer_statement, tap_statement = flow
+    resolve_statement, pointer_statement, tap_statement, postcondition_statement = flow
     if not (
         isinstance(resolve_statement, ast.Assign)
         and len(resolve_statement.targets) == 1
@@ -2236,9 +2399,35 @@ def startup_settings_pointer_flow_violations(source: str) -> tuple[str, ...]:
     ):
         return ("startup-settings-press-route-incomplete",)
 
-    tap_call = call_of(tap_statement, "tap")
+    tap_call = (
+        tap_statement.value
+        if isinstance(tap_statement, ast.Assign)
+        and len(tap_statement.targets) == 1
+        and named(tap_statement.targets[0], "settings_destination")
+        and isinstance(tap_statement.value, ast.Call)
+        and named(tap_statement.value.func, "tap")
+        else None
+    )
     if not (tap_call is not None and tap_call.args and literal(tap_call.args[0], "Cài đặt")):
         return ("startup-settings-press-route-incomplete",)
+    postcondition_call = (
+        postcondition_statement.test.operand
+        if isinstance(postcondition_statement, ast.If)
+        and isinstance(postcondition_statement.test, ast.UnaryOp)
+        and isinstance(postcondition_statement.test.op, ast.Not)
+        and isinstance(postcondition_statement.test.operand, ast.Call)
+        and named(postcondition_statement.test.operand.func, "destination_is_active")
+        else None
+    )
+    if not (
+        postcondition_call is not None and len(postcondition_call.args) == 2
+        and literal(postcondition_call.args[0], "Cài đặt")
+        and named(postcondition_call.args[1], "settings_destination")
+    ):
+        return ("startup-settings-postcondition-must-use-verified-snapshot",)
+    handoff_violations = menu_destination_snapshot_handoff_violations(source)
+    if handoff_violations:
+        return handoff_violations
 
     try:
         helper = _function(tree, "capture_pointer_press")
@@ -2338,6 +2527,16 @@ def run_startup_settings_pointer_flow_mutations(source: str) -> None:
             "Discarding the measured Settings center escaped the pointer-flow mutation: "
             + repr(violations)
         )
+    without_snapshot_postcondition = source.replace(
+        'destination_is_active("Cài đặt", settings_destination)',
+        'destination_is_active("Cài đặt")',
+        1,
+    )
+    if without_snapshot_postcondition == source:
+        raise AssertionError("Settings snapshot postcondition mutation did not change the harness")
+    violations = startup_settings_pointer_flow_violations(without_snapshot_postcondition)
+    if violations != ("startup-settings-postcondition-must-use-verified-snapshot",):
+        raise AssertionError("Dropping the app-owned Settings snapshot escaped mutation: " + repr(violations))
 
 
 def main() -> None:
@@ -2363,6 +2562,10 @@ def main() -> None:
     if startup_flow_violations:
         raise AssertionError("startup Settings press flow is incomplete: " + repr(startup_flow_violations))
     run_startup_settings_pointer_flow_mutations(embedded)
+    handoff_violations = menu_destination_snapshot_handoff_violations(embedded)
+    if handoff_violations:
+        raise AssertionError("menu destination snapshot handoff is incomplete: " + repr(handoff_violations))
+    run_menu_destination_snapshot_handoff_fixtures(embedded)
 
     run_fixtures()
     policy_tree = ast.parse(POLICY.read_text(encoding="utf-8"))
@@ -2453,7 +2656,8 @@ def main() -> None:
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
         "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
-        "startup-settings-flow-mutations=2/2; #1333-provider-fixture=PASS",
+        "startup-settings-flow-mutations=3/3; startup-settings-snapshot-handoff-mutations=4/4; "
+        "menu-destination-snapshot-handoff=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
 

@@ -325,6 +325,7 @@ from menu_state_contract_preflight import (
     contract as menu_transition_contract_violations,
     run_embedded_mutation_fixtures,
     run_live_scroll_menu_target_fixture,
+    run_menu_destination_snapshot_handoff_fixtures,
 )
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
 from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
@@ -16776,12 +16777,14 @@ def _test_menu_state_observation_hierarchy_fixtures():
 
     run_embedded_mutation_fixtures(embedded_source)
     run_live_scroll_menu_target_fixture(embedded_source)
+    run_menu_destination_snapshot_handoff_fixtures(embedded_source)
 
     print(
         "[acceptance][menu-transition-observation-contract] PASS local-deadline-forwarding; "
         "10.0s/8.75s/5.50s app-owned-direct; no UIAutomator deadline consumption; "
         "5.499s/2.096s fail-closed; scroll-provider-deadline-forwarding=PASS; "
-        "scroll-deadline-mutations=2/2; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+        "scroll-deadline-mutations=2/2; snapshot-handoff-mutations=4/4; "
+        "AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
         flush=True,
     )
 
@@ -17851,7 +17854,7 @@ def tap_menu_action(label, attempts=8):
     root = ui_tree()
     if destination_is_active(label, root):
         print(f"[acceptance][state] destination already active; skipped duplicate action: {label}", flush=True)
-        return
+        return root
 
     ensure_menu_open()
     point, latest_root = scroll_menu_until_visible(
@@ -17896,7 +17899,8 @@ def tap_menu_action(label, attempts=8):
     # Its exact callback-complete marker is the dismissal proof for those actions.
     if action_kind != "system-handoff":
         wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
-    wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)
+    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)
+    return destination_root
 
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
@@ -17982,8 +17986,7 @@ def tap(needle, attempts=8):
             adb("shell", "input", "tap", str(x), str(y))
             time.sleep(1.3)
             return
-        tap_menu_action(needle, attempts=attempts)
-        return
+        return tap_menu_action(needle, attempts=attempts)
     if folded.startswith("mở trình quản lý tab"):
         root = ui_tree()
         if destination_is_active("Mở trình quản lý tab", root):
@@ -23768,14 +23771,14 @@ settings_press_point, _ = scroll_menu_until_visible(
 )
 # Preserve the real pressed-state screenshot, then issue a distinct short tap.
 # A 1.4s held pointer is a long-press, not a click; it must never stand in for
-# activating a menu row. tap() verifies the menu closes AND Settings is visible.
+# activating a menu row. tap() returns the app-owned snapshot which verified the destination.
 capture_pointer_press(
     "Cài đặt", "48-menu-settings-liquid-touch-pressed.png",
     point=settings_press_point
 )
-tap("Cài đặt")
-if not destination_is_active("Cài đặt"):
-    raise AssertionError("Settings dialog was not active after the verified short tap.")
+settings_destination = tap("Cài đặt")
+if not destination_is_active("Cài đặt", settings_destination):
+    raise AssertionError("Settings destination was not active in its verified app-owned snapshot.")
 capture("49-settings-liquid-glass.png")
 (out / "49-settings-liquid-glass-ui.txt").write_text(ui_text(), encoding="utf-8")
 adb("shell", "input", "keyevent", "4")

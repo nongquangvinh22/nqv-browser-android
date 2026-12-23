@@ -1844,6 +1844,16 @@ jobs:
               '"observation_deadline": observation_deadline,',
               'or wait_calls[0]["observation_deadline"] != 123.0',
               "same-provider initial/poll deadline=123.0 result=PASS",
+              "def menu_destination_snapshot_handoff_violations(source: str) -> tuple[str, ...]:",
+              "def run_menu_destination_snapshot_handoff_fixtures(source: str) -> None:",
+              "menu-destination-verified-snapshot-not-returned",
+              "menu-action-verified-snapshot-not-returned",
+              "menu-action-tap-result-not-forwarded",
+              "menu-action-idempotent-skip-must-return-root",
+              "startup-settings-postcondition-must-use-verified-snapshot",
+              "snapshot-handoff-mutations=4/4",
+              "run_menu_destination_snapshot_handoff_fixtures(embedded)",
+              "startup-settings-flow-mutations=3/3",
               'f"AST-mutations=20/20; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "',
               '"scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "',
               "run_live_scroll_menu_target_fixture(embedded)",
@@ -1899,6 +1909,40 @@ jobs:
                   + repr(actual_baseline_mutation_kinds)
               )
 
+          snapshot_handoff_helpers = [
+              node for node in menu_route_preflight_tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "run_menu_destination_snapshot_handoff_fixtures"
+          ]
+          if len(snapshot_handoff_helpers) != 1:
+              raise SystemExit("Menu destination snapshot handoff fixture must be unique: " + str(len(snapshot_handoff_helpers)))
+          snapshot_handoff_case_assignments = [
+              node for node in snapshot_handoff_helpers[0].body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "cases" for target in node.targets)
+              and isinstance(node.value, ast.Tuple)
+          ]
+          expected_snapshot_handoff_cases = {
+              ("wait-destination-return", "menu-destination-verified-snapshot-not-returned"),
+              ("tap-menu-return", "menu-action-verified-snapshot-not-returned"),
+              ("tap-result-return", "menu-action-tap-result-not-forwarded"),
+              ("already-active-return", "menu-action-idempotent-skip-must-return-root"),
+          }
+          actual_snapshot_handoff_cases = [
+              (entry.elts[0].value, entry.elts[1].value)
+              for entry in snapshot_handoff_case_assignments[0].value.elts
+              if isinstance(entry, ast.Tuple) and len(entry.elts) == 2
+              and all(isinstance(value, ast.Constant) for value in entry.elts)
+          ] if len(snapshot_handoff_case_assignments) == 1 else []
+          if (
+              len(snapshot_handoff_case_assignments) != 1
+              or len(actual_snapshot_handoff_cases) != 4
+              or set(actual_snapshot_handoff_cases) != expected_snapshot_handoff_cases
+          ):
+              raise SystemExit(
+                  "Menu destination snapshot handoff mutations are missing, duplicated, or misbound: "
+                  + repr(actual_snapshot_handoff_cases)
+              )
           scroll_mutation_helpers = [
               node for node in menu_route_preflight_tree.body
               if isinstance(node, ast.FunctionDef)
