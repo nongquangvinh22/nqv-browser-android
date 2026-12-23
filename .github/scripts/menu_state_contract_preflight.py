@@ -18,8 +18,10 @@ from menu_state_observation_policy import (
     classify_menu_state_observation,
     menu_transition_deadline_outcome,
     menu_unknown_stagnation_outcome,
+    menu_destination_dispatch_label,
     run_fixtures,
 )
+from menu_scroll_policy import menu_action_target_center
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
 POLICY = Path(".github/scripts/menu_state_observation_policy.py")
@@ -79,6 +81,9 @@ def contract(source: str) -> tuple[str, ...]:
     except SyntaxError as error:
         return ("embedded-runtime-syntax:" + str(error),)
     defs = definitions(source)
+    accessibility_issues = menu_action_accessibility_target_violations(source)
+    if accessibility_issues:
+        return accessibility_issues
     menu_scroll_tree = ast.parse(MENU_SCROLL_POLICY.read_text(encoding="utf-8"))
     binding_violations = direct_call_binding_violations(tree, menu_scroll_tree)
     if binding_violations:
@@ -1319,7 +1324,8 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         "parse_wm_size": lambda value: (1080, 2400),
         "adb": lambda *args: "",
         "_accessibility_safe_edge_px": lambda: 24,
-        "_menu_action_center_in_viewport": lambda *args: (500, 900),
+        "_menu_action_accessibility_labels": lambda label, exact_only=True: ("Cài đặt",),
+        "_menu_action_center_in_viewport": lambda *args, **kwargs: (500, 900),
         "ui_text": lambda observed_root: "Cài đặt",
         "record_ui_observation_progress": progress_calls.append,
         "out": output,
@@ -1360,6 +1366,404 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
     )
 
 
+
+
+
+def menu_action_accessibility_target_violations(source: str) -> tuple[str, ...]:
+    """Validate accessibility aliases structurally, independent of Python formatting."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("menu-action-accessibility-source-syntax:" + str(error),)
+
+    def member(name: str):
+        matches = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def call_name(node: ast.AST, name: str) -> bool:
+        return isinstance(node, ast.Call) and named(node.func, name)
+
+    def name_call(node: ast.AST, owner: str, method: str) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == method
+            and named(node.func.value, owner)
+            and not node.args and not node.keywords
+        )
+
+    def has_length_guard(node: ast.AST, variable: str, expected: int) -> bool:
+        return any(
+            isinstance(item, ast.Compare)
+            and call_name(item.left, "len")
+            and len(item.left.args) == 1 and named(item.left.args[0], variable)
+            and len(item.ops) == 1 and isinstance(item.ops[0], ast.NotEq)
+            and len(item.comparators) == 1
+            and isinstance(item.comparators[0], ast.Constant)
+            and item.comparators[0].value == expected
+            for item in ast.walk(node)
+        )
+
+    aliases = member("_menu_action_accessibility_labels")
+    resolver = member("_menu_action_center_in_viewport")
+    scroller = member("scroll_menu_until_visible")
+    if aliases is None or resolver is None or scroller is None:
+        return ("menu-action-accessibility-helper-missing-or-ambiguous",)
+
+    alias_args = [arg.arg for arg in aliases.args.posonlyargs + aliases.args.args]
+    if alias_args != ["label", "exact_only"]:
+        return ("menu-action-accessibility-helper-signature",)
+
+    canonical_assignments = [
+        node for node in ast.walk(aliases)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "dispatch_label") for target in node.targets)
+        and call_name(node.value, "menu_destination_dispatch_label")
+        and len(node.value.args) == 1
+        and named(node.value.args[0], "label")
+    ]
+    canonical_returns = [
+        node for node in ast.walk(aliases)
+        if isinstance(node, ast.Return)
+        and isinstance(node.value, ast.Tuple)
+        and len(node.value.elts) == 1
+        and named(node.value.elts[0], "dispatch_label")
+    ]
+    if len(canonical_assignments) != 1 or len(canonical_returns) != 1:
+        return ("menu-action-accessibility-alias-not-normalized",)
+
+    dynamic_maps = [
+        node.value for node in ast.walk(aliases)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "dynamic_status_labels") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    expected_dynamic = {
+        "chặn quảng cáo": ("chặn quảng cáo đang bật", "chặn quảng cáo đang tắt"),
+        "chặn theo dõi": ("chặn theo dõi đang bật", "chặn theo dõi đang tắt"),
+    }
+    actual_dynamic = {}
+    if len(dynamic_maps) == 1:
+        for key, value in zip(dynamic_maps[0].keys, dynamic_maps[0].values):
+            if (
+                isinstance(key, ast.Constant) and isinstance(key.value, str)
+                and isinstance(value, ast.Tuple)
+                and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts)
+            ):
+                actual_dynamic[key.value] = tuple(item.value for item in value.elts)
+    dynamic_dispatch_calls = [
+        node for node in ast.walk(aliases)
+        if isinstance(node, ast.Call)
+        and named(node.func, "menu_destination_dispatch_label")
+        and len(node.args) == 1 and named(node.args[0], "action_label")
+    ]
+    if (
+        len(dynamic_maps) != 1
+        or actual_dynamic != expected_dynamic
+        or len(dynamic_dispatch_calls) != 1
+        or not has_length_guard(aliases, "accessibility_labels", 2)
+    ):
+        return ("menu-action-accessibility-dynamic-status-variants-missing",)
+
+    resolver_alias_calls = [
+        node for node in ast.walk(resolver)
+        if isinstance(node, ast.Call) and named(node.func, "_menu_action_accessibility_labels")
+    ]
+    if (
+        len(resolver_alias_calls) != 1
+        or len(resolver_alias_calls[0].args) != 1
+        or not named(resolver_alias_calls[0].args[0], "label")
+        or not any(
+            keyword.arg == "exact_only" and named(keyword.value, "exact_only")
+            for keyword in resolver_alias_calls[0].keywords
+        )
+    ):
+        return ("menu-action-accessibility-mode-not-forwarded",)
+
+    exact_membership = [
+        node for node in ast.walk(resolver)
+        if isinstance(node, ast.Compare)
+        and name_call(node.left, "accessibility_label", "casefold")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.In)
+        and len(node.comparators) == 1 and named(node.comparators[0], "labels")
+    ]
+    target_calls = [
+        node for node in ast.walk(resolver)
+        if isinstance(node, ast.Call) and named(node.func, "menu_action_target_center")
+    ]
+    target_call_is_exact = (
+        len(target_calls) == 1
+        and [arg.id for arg in target_calls[0].args if isinstance(arg, ast.Name)]
+            == ["candidates", "accessibility_label", "viewport_bounds", "screen_size", "safe_inset"]
+        and len(target_calls[0].args) == 5
+        and not target_calls[0].keywords
+    )
+    resolved_ambiguity_guard = any(
+        isinstance(node, ast.Compare)
+        and call_name(node.left, "len")
+        and len(node.left.args) == 1 and named(node.left.args[0], "resolved")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.Gt)
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 1
+        for node in ast.walk(resolver)
+    )
+    if len(exact_membership) != 1 or not target_call_is_exact or not resolved_ambiguity_guard:
+        return ("menu-action-accessibility-exact-match-missing",)
+
+    fuzzy_memberships = [
+        node for node in ast.walk(resolver)
+        if isinstance(node, ast.Compare)
+        and any(isinstance(op, ast.In) for op in node.ops)
+        and any(named(child, "wanted") for child in ast.walk(node))
+    ]
+    if fuzzy_memberships or any(
+        isinstance(node, ast.Name) and node.id == "wanted" for node in ast.walk(resolver)
+    ):
+        return ("menu-action-accessibility-raw-visible-label-match",)
+
+    scroll_calls = [
+        node for node in ast.walk(scroller)
+        if isinstance(node, ast.Call) and named(node.func, "_menu_action_center_in_viewport")
+    ]
+    forwarded_scroll_calls = [
+        call for call in scroll_calls
+        if any(keyword.arg == "exact_only" and named(keyword.value, "exact_only") for keyword in call.keywords)
+    ]
+    alias_lookup_calls = [
+        node for node in ast.walk(scroller)
+        if isinstance(node, ast.Call) and named(node.func, "_menu_action_accessibility_labels")
+        and len(node.args) == 1 and named(node.args[0], "needle")
+        and any(keyword.arg == "exact_only" and named(keyword.value, "exact_only") for keyword in node.keywords)
+    ]
+    blanket_rejections = [
+        node for node in ast.walk(scroller)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and named(node.operand, "exact_only")
+    ]
+    if (
+        len(scroll_calls) != 2 or len(forwarded_scroll_calls) != 2
+        or len(alias_lookup_calls) != 1 or blanket_rejections
+    ):
+        return ("menu-action-accessibility-dynamic-mode-not-forwarded",)
+
+    return ()
+
+
+def run_menu_action_accessibility_target_mutations(source: str) -> None:
+    """Reject raw visible labels, fuzzy matches, and loss of exact status-mode forwarding."""
+    baseline = menu_action_accessibility_target_violations(source)
+    if baseline:
+        raise AssertionError("Live menu action accessibility resolver is incomplete: " + repr(baseline))
+
+    def mutate_member(function_name: str, before: str, after: str, label: str) -> str:
+        tree = ast.parse(source)
+        function = _function(tree, function_name)
+        lines = source.splitlines(keepends=True)
+        offsets = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line))
+        member_start = offsets[function.lineno - 1]
+        member_end = offsets[function.end_lineno]
+        member_source = source[member_start:member_end]
+        count = member_source.count(before)
+        if count != 1:
+            raise AssertionError(
+                label + " mutation expected one in-scope " + function_name
+                + " anchor, found " + str(count)
+            )
+        changed_member = member_source.replace(before, after, 1)
+        if changed_member == member_source:
+            raise AssertionError(label + " mutation did not change its selected live helper")
+        return source[:member_start] + changed_member + source[member_end:]
+
+    cases = (
+        (
+            "_menu_action_accessibility_labels",
+            "dispatch_label = menu_destination_dispatch_label(label)",
+            "dispatch_label = label",
+            "menu-action-accessibility-alias-not-normalized",
+            "remove-canonical-dispatch-label",
+        ),
+        (
+            "_menu_action_center_in_viewport",
+            "if accessibility_label.casefold() in labels:",
+            'if accessibility_label.casefold() in " ".join(labels):',
+            "menu-action-accessibility-exact-match-missing",
+            "replace-exact-set-membership-with-substring-match",
+        ),
+        (
+            "_menu_action_center_in_viewport",
+            "_menu_action_accessibility_labels(label, exact_only=exact_only)",
+            "_menu_action_accessibility_labels(label, exact_only=True)",
+            "menu-action-accessibility-mode-not-forwarded",
+            "force-exact-mode-in-resolver",
+        ),
+        (
+            "_menu_action_accessibility_labels",
+            '"chặn theo dõi": ("chặn theo dõi đang bật", "chặn theo dõi đang tắt")',
+            '"chặn theo dõi": ("chặn theo dõi đang bật",)',
+            "menu-action-accessibility-dynamic-status-variants-missing",
+            "drop-tracker-off-accessibility-name",
+        ),
+    )
+    for function_name, before, after, expected, label in cases:
+        mutated = mutate_member(function_name, before, after, label)
+        observed = menu_action_accessibility_target_violations(mutated)
+        if observed != (expected,):
+            raise AssertionError(
+                label + " escaped or returned wrong diagnostic; expected="
+                + repr((expected,)) + "; observed=" + repr(observed)
+            )
+    print(
+        "[preflight][menu-action-accessibility-mutations] PASS AST-scoped exact-alias, no-fuzzy-match, "
+        "exactOnly-forwarding and both protection-state variants; mutations=4/4",
+        flush=True,
+    )
+
+
+def run_menu_action_accessibility_target_fixtures(source: str) -> None:
+    """Execute the exact label resolver against live-style clickable parent rows."""
+    tree = ast.parse(source)
+    helper = _function(tree, "_menu_action_accessibility_labels")
+    resolver = _function(tree, "_menu_action_center_in_viewport")
+
+    class FakeOutput:
+        def __truediv__(self, name):
+            self.name = name
+            return self
+
+        def write_text(self, *args, **kwargs):
+            self.payload = args[0] if args else ""
+
+    def scoped_nodes(root, scroll_view):
+        window_root_id = scroll_view.attrib.get("window-root-instance-id", "")
+        if window_root_id:
+            return [
+                node for node in root.iter("node")
+                if node.attrib.get("window-root-instance-id", "") == window_root_id
+            ]
+        descendants = list(scroll_view.iter("node"))
+        return descendants if len(descendants) > 1 else list(root.iter("node"))
+
+    namespace = {
+        "json": json,
+        "menu_destination_dispatch_label": menu_destination_dispatch_label,
+        "_menu_scroll_scoped_nodes": scoped_nodes,
+        "menu_action_target_center": menu_action_target_center,
+        "re": re,
+        "out": FakeOutput(),
+    }
+    module = ast.Module(body=[helper, resolver], type_ignores=[])
+    ast.fix_missing_locations(module)
+    exec(compile(module, "<menu-action-accessibility-fixture>", "exec"), namespace, namespace)
+    labels = namespace["_menu_action_accessibility_labels"]
+    center = namespace["_menu_action_center_in_viewport"]
+
+    expected_aliases = (
+        ("Tab mới", ("Tạo tab mới",)),
+        ("Thêm dấu trang", ("Thêm dấu trang. Thêm hoặc bỏ dấu trang cho trang hiện tại",)),
+        ("Chế độ đọc", ("Bật hoặc tắt chế độ đọc",)),
+        ("Chia sẻ liên kết", ("Chia sẻ liên kết trang hiện tại",)),
+        ("Tải lại trang", ("Tải lại trang hiện tại",)),
+        ("Cài đặt NQV", ("Cài đặt",)),
+        ("Mở cửa sổ ẩn danh", ("Mở cửa sổ ẩn danh",)),
+    )
+    for visible_label, expected_accessibility_labels in expected_aliases:
+        actual = labels(visible_label)
+        if actual != expected_accessibility_labels:
+            raise AssertionError(
+                "visible/accessibility alias mismatch for " + repr(visible_label)
+                + "; actual=" + repr(actual) + "; expected=" + repr(expected_accessibility_labels)
+            )
+    if labels("Chặn quảng cáo", exact_only=False) != (
+        "Chặn quảng cáo Đang bật", "Chặn quảng cáo Đang tắt",
+    ):
+        raise AssertionError("AdBlock dynamic status did not resolve to its two exact accessible names")
+    if labels("Chặn theo dõi", exact_only=False) != (
+        "Chặn theo dõi Đang bật", "Chặn theo dõi Đang tắt",
+    ):
+        raise AssertionError("Tracker dynamic status did not resolve to its two exact accessible names")
+
+    viewport = (38, 100, 1042, 1100)
+    screen = (1080, 2400)
+    safe_inset = 24
+
+    def row_root(accessibility_label: str, visible_text: str):
+        return ET.fromstring(
+            '<hierarchy><node class="android.widget.ScrollView" '
+            'content-desc="Danh sách thao tác trong menu" window-root-instance-id="77" '
+            'bounds="[38,100][1042,1100]">'
+            '<node class="android.widget.LinearLayout" clickable="true" visible-to-user="true" '
+            'content-desc="' + accessibility_label + '" bounds="[150,420][1000,480]" '
+            'window-root-instance-id="77">'
+            '<node class="android.widget.TextView" text="' + visible_text + '" clickable="false" '
+            'visible-to-user="true" bounds="[220,420][700,480]" window-root-instance-id="77" />'
+            '</node></node></hierarchy>'
+        )
+
+    tab_root = row_root("Tạo tab mới", "Tab mới")
+    tab_scroll = tab_root.find(".//node[@class='android.widget.ScrollView']")
+    tab_point = center(tab_root, tab_scroll, "Tab mới", viewport, screen, safe_inset)
+    if tab_point != (575, 450):
+        raise AssertionError(
+            "exact visual label Tab mới did not resolve its clickable contentDescription parent: "
+            + repr(tab_point)
+        )
+
+    bookmark_desc = "Thêm dấu trang. Thêm hoặc bỏ dấu trang cho trang hiện tại"
+    bookmark_root = row_root(bookmark_desc, "Thêm dấu trang")
+    bookmark_scroll = bookmark_root.find(".//node[@class='android.widget.ScrollView']")
+    bookmark_point = center(
+        bookmark_root, bookmark_scroll, "Thêm dấu trang", viewport, screen, safe_inset
+    )
+    if bookmark_point != (575, 450):
+        raise AssertionError("extended bookmark contentDescription did not resolve its exact parent row")
+
+    ad_root = row_root("Chặn quảng cáo Đang bật", "Chặn quảng cáo")
+    ad_scroll = ad_root.find(".//node[@class='android.widget.ScrollView']")
+    ad_point = center(
+        ad_root, ad_scroll, "Chặn quảng cáo", viewport, screen, safe_inset, exact_only=False
+    )
+    if ad_point != (575, 450):
+        raise AssertionError("exact dynamic AdBlock status did not resolve its visible action")
+
+    ambiguous_root = ET.fromstring(
+        '<hierarchy><node class="android.widget.ScrollView" '
+        'window-root-instance-id="77" bounds="[38,100][1042,1100]">'
+        '<node class="android.widget.LinearLayout" clickable="true" visible-to-user="true" '
+        'content-desc="Chặn quảng cáo Đang bật" bounds="[150,420][1000,480]" window-root-instance-id="77" />'
+        '<node class="android.widget.LinearLayout" clickable="true" visible-to-user="true" '
+        'content-desc="Chặn quảng cáo Đang tắt" bounds="[150,500][1000,560]" window-root-instance-id="77" />'
+        '</node></hierarchy>'
+    )
+    ambiguous_scroll = ambiguous_root.find(".//node[@class='android.widget.ScrollView']")
+    try:
+        center(
+            ambiguous_root, ambiguous_scroll, "Chặn quảng cáo", viewport, screen,
+            safe_inset, exact_only=False,
+        )
+    except RuntimeError as error:
+        if "more than one visible action" not in str(error):
+            raise AssertionError("ambiguous status fixture rejected for the wrong reason: " + str(error)) from error
+    else:
+        raise AssertionError("both dynamic status descriptions visible at once were silently accepted")
+
+    try:
+        labels("unregistered menu label")
+    except ValueError as error:
+        if "no exact accessibility label" not in str(error):
+            raise AssertionError("unregistered menu action rejected for the wrong reason: " + str(error)) from error
+    else:
+        raise AssertionError("unregistered menu action was accepted without a dispatch label")
+
+    print(
+        "[preflight][menu-action-accessibility-fixtures] PASS visible-label/contentDescription aliases; "
+        "exact Tab mới and extended bookmark rows; dynamic ON/OFF status; ambiguous status fails closed",
+        flush=True,
+    )
 
 def menu_scroll_reason_binding_violations(
     harness_source: str,
@@ -2241,28 +2645,27 @@ def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
 
 
 def mutate_tap_menu_action_ast(source: str, mutation: str) -> str:
-    """Mutate only the live tap_menu_action AST, never an earlier fixture literal."""
+    """Replace only the selected AST expression span, preserving all other source bytes."""
     tree = ast.parse(source)
-    tap_functions = [
+    tap_actions = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name == "tap_menu_action"
     ]
-    if len(tap_functions) != 1:
+    if len(tap_actions) != 1:
         raise AssertionError("AST baseline mutation expected one live tap_menu_action")
-    tap_action = tap_functions[0]
+    tap_action = tap_actions[0]
 
     if mutation == "destination-baseline-forwarding":
         destination_calls = [
             node for node in ast.walk(tap_action)
-            if isinstance(node, ast.Call)
-            and named(node.func, "wait_for_menu_destination")
+            if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_destination")
         ]
         if len(destination_calls) != 1 or len(destination_calls[0].args) != 3:
             raise AssertionError("AST destination-baseline mutation expected one three-argument live call")
-        destination_calls[0].args[2] = ast.copy_location(
-            ast.Constant(value=0), destination_calls[0].args[2]
-        )
+        expression = destination_calls[0].args[2]
+        if not named(expression, "baseline_dispatch_id"):
+            raise AssertionError("AST destination-baseline mutation expected the exact baseline argument")
     elif mutation == "baseline-reader-assignment":
         baseline_reader_assignments = [
             node for node in tap_action.body
@@ -2272,13 +2675,38 @@ def mutate_tap_menu_action_ast(source: str, mutation: str) -> str:
         ]
         if len(baseline_reader_assignments) != 1:
             raise AssertionError("AST baseline-reader mutation expected one direct live assignment")
-        baseline_reader_assignments[0].value = ast.copy_location(
-            ast.Constant(value=0), baseline_reader_assignments[0].value
-        )
+        expression = baseline_reader_assignments[0].value
+        if not (
+            isinstance(expression, ast.Call)
+            and named(expression.func, "latest_menu_action_dispatch_id")
+        ):
+            raise AssertionError("AST baseline-reader mutation expected the exact dispatch-id reader")
     else:
         raise AssertionError("Unknown tap_menu_action AST mutation: " + repr(mutation))
 
-    return ast.unparse(ast.fix_missing_locations(tree))
+    # CPython AST column offsets are UTF-8 byte offsets. Build byte-accurate line
+    # starts so non-ASCII Vietnamese source before this expression is preserved.
+    encoded = source.encode("utf-8")
+    line_starts = [0]
+    for line in source.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line.encode("utf-8")))
+    start = line_starts[expression.lineno - 1] + expression.col_offset
+    end = line_starts[expression.end_lineno - 1] + expression.end_col_offset
+    if start < 0 or end <= start or end > len(encoded):
+        raise AssertionError("AST baseline mutation computed an invalid expression byte range")
+    original = encoded[start:end].decode("utf-8")
+    expected_original = (
+        "baseline_dispatch_id"
+        if mutation == "destination-baseline-forwarding"
+        else "latest_menu_action_dispatch_id(label, destination_deadline)"
+    )
+    if original != expected_original:
+        raise AssertionError(
+            "AST baseline mutation selected unexpected source span: "
+            + repr(original) + "; expected=" + repr(expected_original)
+        )
+    mutated = encoded[:start] + b"0" + encoded[end:]
+    return mutated.decode("utf-8")
 
 
 def run_destination_dispatch_contract_mutations(source: str) -> None:
@@ -3155,6 +3583,13 @@ def main() -> None:
     reasons = contract(embedded)
     if reasons:
         raise AssertionError("live menu state contract is incomplete: " + repr(reasons))
+    target_lookup_violations = menu_action_accessibility_target_violations(embedded)
+    if target_lookup_violations:
+        raise AssertionError(
+            "live menu action accessibility resolver is incomplete: " + repr(target_lookup_violations)
+        )
+    run_menu_action_accessibility_target_mutations(embedded)
+    run_menu_action_accessibility_target_fixtures(embedded)
     run_destination_dispatch_contract_mutations(embedded)
     run_embedded_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
@@ -3182,7 +3617,8 @@ def main() -> None:
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
         f"AST-mutations=20/20; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
-        "all-menu-action-dispatch-labels=PASS; fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
+        "all-menu-action-dispatch-labels=PASS; accessibility-label-aliases=PASS; dynamic-status=PASS; "
+        "fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
         "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "

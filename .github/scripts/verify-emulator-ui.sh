@@ -19108,8 +19108,44 @@ def _menu_scroll_content_left(root, scroll_view, viewport_bounds):
     return min(bounds[0] for bounds in candidates)
 
 
-def _menu_action_center_in_viewport(root, scroll_view, label, viewport_bounds, screen_size, safe_inset):
-    wanted = label.casefold()
+def _menu_action_accessibility_labels(label, exact_only=True):
+    """Map a visible menu label to its exact clickable-row contentDescription."""
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError("menu action label must be non-empty")
+    if type(exact_only) is not bool:
+        raise ValueError("menu action exact_only must be a Boolean")
+    normalized = label.casefold().strip()
+    if not exact_only:
+        dynamic_status_labels = {
+            "chặn quảng cáo": ("chặn quảng cáo đang bật", "chặn quảng cáo đang tắt"),
+            "chặn theo dõi": ("chặn theo dõi đang bật", "chặn theo dõi đang tắt"),
+        }
+        variants = dynamic_status_labels.get(normalized)
+        if variants is None:
+            raise ValueError(
+                "non-exact menu lookup is restricted to the two live protection status rows: "
+                + repr(label)
+            )
+        accessibility_labels = tuple(
+            menu_destination_dispatch_label(action_label) for action_label in variants
+        )
+        if (
+            len(accessibility_labels) != 2
+            or any(not isinstance(value, str) or not value.strip() for value in accessibility_labels)
+            or len({value.casefold() for value in accessibility_labels}) != 2
+        ):
+            raise ValueError("dynamic menu status labels lack two distinct exact accessibility names")
+        return accessibility_labels
+    dispatch_label = menu_destination_dispatch_label(label)
+    if not isinstance(dispatch_label, str) or not dispatch_label.strip():
+        raise ValueError("menu action has no exact accessibility label: " + repr(label))
+    return (dispatch_label,)
+
+
+def _menu_action_center_in_viewport(
+    root, scroll_view, label, viewport_bounds, screen_size, safe_inset, exact_only=True
+):
+    accessibility_labels = _menu_action_accessibility_labels(label, exact_only=exact_only)
     candidates = []
     for node in _menu_scroll_scoped_nodes(root, scroll_view):
         if node is scroll_view or node.attrib.get("clickable", "").lower() != "true":
@@ -19122,20 +19158,42 @@ def _menu_action_center_in_viewport(root, scroll_view, label, viewport_bounds, s
                 value = descendant.attrib.get(attribute, "").strip()
                 if value:
                     labels.add(value.casefold())
-        if wanted not in labels:
-            continue
-        bounds = tuple(int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
-        candidates.append({"label": label, "bounds": bounds, "clickable": True, "visible": True})
+        for accessibility_label in accessibility_labels:
+            if accessibility_label.casefold() in labels:
+                bounds = tuple(int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+                candidates.append({
+                    "label": accessibility_label,
+                    "bounds": bounds,
+                    "clickable": True,
+                    "visible": True,
+                })
     try:
-        return menu_action_target_center(candidates, label, viewport_bounds, screen_size, safe_inset)
+        resolved = [
+            (
+                accessibility_label,
+                menu_action_target_center(
+                    candidates, accessibility_label, viewport_bounds, screen_size, safe_inset
+                ),
+            )
+            for accessibility_label in accessibility_labels
+        ]
+        resolved = [(accessibility_label, point) for accessibility_label, point in resolved if point is not None]
+        if len(resolved) > 1:
+            raise ValueError(
+                "dynamic accessibility aliases resolved more than one visible action: "
+                + repr([item[0] for item in resolved])
+            )
+        return resolved[0][1] if resolved else None
     except (TypeError, ValueError) as error:
         diagnostic = {
             "classification": "menu-target-ambiguous-or-invalid",
             "target": label,
+            "expectedAccessibilityLabels": list(accessibility_labels),
             "viewportBounds": viewport_bounds,
             "screenSize": screen_size,
             "safeInsetPx": safe_inset,
             "candidateCount": len(candidates),
+            "candidateLabels": [candidate.get("label") for candidate in candidates],
             "candidateBounds": [candidate.get("bounds") for candidate in candidates],
             "reason": str(error),
         }
@@ -19146,13 +19204,13 @@ def _menu_action_center_in_viewport(root, scroll_view, label, viewport_bounds, s
         raise RuntimeError("menu-target-ambiguous-or-invalid: " + repr(label) + "; " + str(error)) from error
 
 
-
 def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):
     """Scroll the live menu with a non-clickable gutter and measured scrollY/maxScrollY."""
     if type(max_swipes) is not int or max_swipes < 0:
         raise ValueError("menu max_swipes must be a non-negative integer")
-    if not exact_only:
-        raise ValueError("menu action lookup requires an exact visible label")
+    if type(exact_only) is not bool:
+        raise ValueError("menu exact_only must be a Boolean")
+    _menu_action_accessibility_labels(needle, exact_only=exact_only)
     trace = []
     previous_offset = None
     previous_signature = None
@@ -19204,7 +19262,7 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
             raise RuntimeError("Cannot determine physical display size for the menu viewport")
         safe_inset = _accessibility_safe_edge_px()
         point = _menu_action_center_in_viewport(
-            root, scroll_view, needle, bounds, screen_size, safe_inset
+            root, scroll_view, needle, bounds, screen_size, safe_inset, exact_only=exact_only
         )
         visible_text = ui_text(root)
         xml_text = ET.tostring(root, encoding="unicode")
@@ -19360,7 +19418,7 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
     if screen_size is None or len(bounds) != 4:
         raise RuntimeError("Final menu viewport could not be measured: " + repr(bounds))
     point = _menu_action_center_in_viewport(
-        root, scroll_view, needle, bounds, screen_size, _accessibility_safe_edge_px()
+        root, scroll_view, needle, bounds, screen_size, _accessibility_safe_edge_px(), exact_only=exact_only
     )
     visible_text = ui_text(root)
     xml_text = ET.tostring(root, encoding="unicode")
@@ -29731,8 +29789,15 @@ menu_divider_descriptions = set()
 for menu_item in menu_items_in_order:
     _, viewport_root = scroll_menu_until_visible(menu_item, return_observation=True)
     viewport_text = ui_text(viewport_root)
-    if menu_item.casefold() not in viewport_text.casefold():
-        raise AssertionError("Menu item did not become visible after exact scroll: " + menu_item)
+    expected_accessibility_labels = _menu_action_accessibility_labels(menu_item)
+    if not any(
+        expected.casefold() in viewport_text.casefold()
+        for expected in expected_accessibility_labels
+    ):
+        raise AssertionError(
+            "Menu action's exact accessibility name did not become visible after measured scroll: "
+            + menu_item + "; expected=" + repr(expected_accessibility_labels)
+        )
     complete_ui_observation_chain_step(menu_item, viewport_root)
     menu_text_parts.append(viewport_text)
     menu_xml_parts.append(ET.tostring(viewport_root, encoding="unicode"))
@@ -29747,7 +29812,13 @@ for menu_item in menu_items_in_order:
         if node.attrib.get("content-desc", "").startswith("Đường phân cách nhóm menu:")
     )
 menu_text_all = "\n--- viewport ---\n".join(menu_text_parts)
-missing_menu = [item for item in menu_items_in_order if item.casefold() not in menu_text_all.casefold()]
+missing_menu = [
+    item for item in menu_items_in_order
+    if not any(
+        expected.casefold() in menu_text_all.casefold()
+        for expected in _menu_action_accessibility_labels(item)
+    )
+]
 if missing_menu:
     raise AssertionError("Menu missing expected items after scrolling: " + repr(missing_menu))
 expected_quick_menu_icons = {
@@ -30642,8 +30713,18 @@ for menu_label in menu_labels:
         return_observation=True,
     )
     viewport_ui = ui_text(viewport_root)
-    if not menu_is_open(viewport_root) or menu_label.casefold() not in viewport_ui.casefold():
-        raise AssertionError("Liquid Glass menu is missing " + menu_label + " after measured scrolling: " + viewport_ui[-2400:])
+    expected_accessibility_labels = _menu_action_accessibility_labels(
+        menu_label, exact_only=exact_only,
+    )
+    if not menu_is_open(viewport_root) or not any(
+        expected.casefold() in viewport_ui.casefold()
+        for expected in expected_accessibility_labels
+    ):
+        raise AssertionError(
+            "Liquid Glass menu is missing the exact accessible action " + menu_label
+            + "; expected=" + repr(expected_accessibility_labels)
+            + "; UI=" + viewport_ui[-2400:]
+        )
     complete_ui_observation_chain_step(menu_label, viewport_root)
     menu_viewport_evidence.append("VISIBLE ROW: " + menu_label + "\n" + viewport_ui)
     if menu_label == "Chặn quảng cáo":
