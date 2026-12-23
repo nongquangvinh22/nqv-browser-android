@@ -2100,6 +2100,9 @@ jobs:
                   "menu-scroll-poll-deadline-not-forwarded",
               ),
           }
+          expected_scroll_deadline_labels = {
+              label for label, _ in expected_scroll_deadline_mutations
+          }
           actual_scroll_deadline_mutations = [
               (entry.elts[1].value, entry.elts[2].value)
               for entry in scroll_mutation_entries
@@ -2109,6 +2112,7 @@ jobs:
                   and isinstance(entry.elts[0], ast.Constant)
                   and entry.elts[0].value == "scroll_menu_until_visible"
                   and isinstance(entry.elts[1], ast.Constant)
+                  and entry.elts[1].value in expected_scroll_deadline_labels
                   and isinstance(entry.elts[2], ast.Constant)
               )
           ]
