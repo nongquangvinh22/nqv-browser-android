@@ -1461,9 +1461,46 @@ def run_menu_scroll_reason_binding_mutations(
     ):
         raise AssertionError("Removing a required menu-scroll diagnostic reason escaped mutation")
 
+    new_reason_typo = "tap_destination_snapshot_retun"
+    new_reason_call = 'menu_scroll_contract_reason("tap_destination_snapshot_return")'
+    mutated_new_reason_harness = harness_source.replace(
+        new_reason_call,
+        'menu_scroll_contract_reason("' + new_reason_typo + '")',
+        1,
+    )
+    if (
+        mutated_new_reason_harness == harness_source
+        or menu_scroll_reason_binding_violations(mutated_new_reason_harness, policy_source)
+        != ("menu-scroll-reason-unregistered:" + new_reason_typo,)
+    ):
+        raise AssertionError("The verified-destination return reason escaped its stale-key mutation")
+
+    removed_new_reason_registry = ast.parse(policy_source)
+    new_reason_nodes = [
+        node for node in removed_new_reason_registry.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_SCROLL_CONTRACT_REASONS") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    if len(new_reason_nodes) != 1:
+        raise AssertionError("Verified-destination reason mutation could not isolate one registry")
+    new_reason_retained = [
+        (key, value)
+        for key, value in zip(new_reason_nodes[0].value.keys, new_reason_nodes[0].value.values)
+        if not (isinstance(key, ast.Constant) and key.value == "tap_destination_snapshot_return")
+    ]
+    if len(new_reason_retained) != len(new_reason_nodes[0].value.keys) - 1:
+        raise AssertionError("Could not remove exactly the verified-destination return reason")
+    new_reason_nodes[0].value.keys = [item[0] for item in new_reason_retained]
+    new_reason_nodes[0].value.values = [item[1] for item in new_reason_retained]
+    if menu_scroll_reason_binding_violations(
+        harness_source, ast.unparse(removed_new_reason_registry)
+    ) != ("menu-scroll-reason-unregistered:tap_destination_snapshot_return",):
+        raise AssertionError("Removing the verified-destination return reason escaped mutation")
+
     print(
         "[preflight][menu-scroll-reason-bindings] PASS all live literal callsites registered; "
-        "stale-key and missing-registry-key mutations rejected=2/2",
+        "stale-key and missing-registry-key mutations rejected=4/4",
         flush=True,
     )
 
@@ -1554,6 +1591,62 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
         and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
         and node.comparators[0].value == 3
     ]
+    destination_result_filter_expressions = (
+        "isinstance(node, ast.Assign)",
+        "len(node.targets) == 1",
+        "isinstance(node.targets[0], ast.Name)",
+        "node.targets[0].id == 'destination_root'",
+        "node.value is destination_calls[0]",
+    )
+    destination_result_filter_dumps = {
+        ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)
+        for expression in destination_result_filter_expressions
+    }
+    destination_result_assignments = [
+        node for node in nodes
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "destination_result_assignments")
+        and isinstance(node.value, ast.ListComp)
+        and len(node.value.generators) == 1
+        and named(node.value.generators[0].target, "node")
+        and exact_expression(node.value.generators[0].iter, "tap_function_body")
+        and len(node.value.generators[0].ifs) == 1
+        and isinstance(node.value.generators[0].ifs[0], ast.BoolOp)
+        and isinstance(node.value.generators[0].ifs[0].op, ast.And)
+        and len(node.value.generators[0].ifs[0].values) == len(destination_result_filter_dumps)
+        and {
+            ast.dump(condition, include_attributes=False)
+            for condition in node.value.generators[0].ifs[0].values
+        } == destination_result_filter_dumps
+    ]
+    destination_return_filter_expressions = (
+        "isinstance(node, ast.Return)",
+        "isinstance(node.value, ast.Name)",
+        "node.value.id == 'destination_root'",
+    )
+    destination_return_filter_dumps = {
+        ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)
+        for expression in destination_return_filter_expressions
+    }
+    destination_return_statements = [
+        node for node in nodes
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "destination_return_statements")
+        and isinstance(node.value, ast.ListComp)
+        and len(node.value.generators) == 1
+        and named(node.value.generators[0].target, "node")
+        and exact_expression(node.value.generators[0].iter, "tap_function_body")
+        and len(node.value.generators[0].ifs) == 1
+        and isinstance(node.value.generators[0].ifs[0], ast.BoolOp)
+        and isinstance(node.value.generators[0].ifs[0].op, ast.And)
+        and len(node.value.generators[0].ifs[0].values) == len(destination_return_filter_dumps)
+        and {
+            ast.dump(condition, include_attributes=False)
+            for condition in node.value.generators[0].ifs[0].values
+        } == destination_return_filter_dumps
+    ]
     destination_baseline = [
         node for node in nodes
         if isinstance(node, ast.Compare)
@@ -1615,6 +1708,47 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
         and len(node.comparators) == 1
         and exact_expression(node.comparators[0], "tap_calls[0].lineno")
     ]
+    destination_result_count_guard = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Call) and named(node.left.func, "len")
+        and len(node.left.args) == 1 and named(node.left.args[0], "destination_result_assignments")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+        and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 1
+    ]
+    destination_return_count_guard = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Call) and named(node.left.func, "len")
+        and len(node.left.args) == 1 and named(node.left.args[0], "destination_return_statements")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+        and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 1
+    ]
+    destination_return_terminal_guard = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and exact_expression(node.left, "destination_return_statements[0]")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.IsNot)
+        and len(node.comparators) == 1
+        and exact_expression(node.comparators[0], "tap_function_body[-1]")
+    ]
+    destination_result_order_guard = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and exact_expression(node.left, "route_assignments[0].lineno")
+        and len(node.ops) == 7
+        and all(isinstance(operation, ast.Lt) for operation in node.ops)
+        and len(node.comparators) == 7
+        and exact_expression(node.comparators[0], "point_assignments[0].lineno")
+        and exact_expression(node.comparators[1], "destination_deadlines[0].lineno")
+        and exact_expression(node.comparators[2], "baseline_assignments[0].lineno")
+        and exact_expression(node.comparators[3], "tap_calls[0].lineno")
+        and exact_expression(node.comparators[4], "close_calls[0].lineno")
+        and exact_expression(node.comparators[5], "destination_result_assignments[0].lineno")
+        and exact_expression(node.comparators[6], "destination_return_statements[0].lineno")
+    ]
     reason_calls = [
         node for node in nodes
         if isinstance(node, ast.Call) and named(node.func, "menu_scroll_contract_reason")
@@ -1622,6 +1756,12 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
         and node.args[0].value == "tap_single_point_and_dismiss"
     ]
 
+    destination_snapshot_reason_calls = [
+        node for node in nodes
+        if isinstance(node, ast.Call) and named(node.func, "menu_scroll_contract_reason")
+        and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "tap_destination_snapshot_return"
+    ]
     issues = []
     if (
         len(tap_function_bindings) != 1
@@ -1638,6 +1778,16 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
         issues.append("menu-action-route-must-validate-the-live-baseline-reader")
     if len(baseline_before_tap) != 1:
         issues.append("menu-action-route-must-capture-baseline-before-tap")
+    if (
+        len(destination_result_assignments) != 1
+        or len(destination_return_statements) != 1
+        or len(destination_result_count_guard) != 1
+        or len(destination_return_count_guard) != 1
+        or len(destination_return_terminal_guard) != 1
+        or len(destination_result_order_guard) != 1
+        or len(destination_snapshot_reason_calls) != 1
+    ):
+        issues.append("menu-action-route-must-return-verified-destination-snapshot")
     if len(reason_calls) != 1:
         issues.append("menu-action-route-must-use-the-registered-single-point-reason")
     return tuple(issues)
@@ -1856,10 +2006,76 @@ def run_menu_action_route_acceptance_mutations(source: str) -> None:
                 label + " escaped its AST-layer mutation; got=" + repr(problems)
             )
 
+    mutated_destination_result_target = mutate_helper(
+        lambda helper: replace_baseline_assignment_filter(
+            helper, "node.targets[0].id", "destination_root", "wrong_destination_root"
+        )
+    )
+    if "menu-action-route-must-return-verified-destination-snapshot" not in menu_action_route_acceptance_helper_violations(mutated_destination_result_target):
+        raise AssertionError("Wrong destination result assignment target escaped its AST mutation")
+
+    mutated_destination_return_target = mutate_helper(
+        lambda helper: replace_baseline_assignment_filter(
+            helper, "node.value.id", "destination_root", "latest_root"
+        )
+    )
+    if "menu-action-route-must-return-verified-destination-snapshot" not in menu_action_route_acceptance_helper_violations(mutated_destination_return_target):
+        raise AssertionError("Wrong destination return target escaped its AST mutation")
+
+    def mutate_destination_result_order(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Compare)
+            and ast.dump(node.left, include_attributes=False)
+                == ast.dump(ast.parse("route_assignments[0].lineno", mode="eval").body, include_attributes=False)
+            and len(node.ops) == 7 and all(isinstance(operation, ast.Lt) for operation in node.ops)
+            and len(node.comparators) == 7
+            and ast.dump(node.comparators[0], include_attributes=False)
+                == ast.dump(ast.parse("point_assignments[0].lineno", mode="eval").body, include_attributes=False)
+            and ast.dump(node.comparators[1], include_attributes=False)
+                == ast.dump(ast.parse("destination_deadlines[0].lineno", mode="eval").body, include_attributes=False)
+            and ast.dump(node.comparators[2], include_attributes=False)
+                == ast.dump(ast.parse("baseline_assignments[0].lineno", mode="eval").body, include_attributes=False)
+            and ast.dump(node.comparators[3], include_attributes=False)
+                == ast.dump(ast.parse("tap_calls[0].lineno", mode="eval").body, include_attributes=False)
+            and ast.dump(node.comparators[4], include_attributes=False)
+                == ast.dump(ast.parse("close_calls[0].lineno", mode="eval").body, include_attributes=False)
+            and ast.dump(node.comparators[5], include_attributes=False)
+                == ast.dump(ast.parse("destination_result_assignments[0].lineno", mode="eval").body, include_attributes=False)
+            and ast.dump(node.comparators[6], include_attributes=False)
+                == ast.dump(ast.parse("destination_return_statements[0].lineno", mode="eval").body, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Destination result order mutation expected one strict chained comparison")
+        matches[0].ops[5] = ast.Gt()
+
+    mutated_destination_result_order = mutate_helper(mutate_destination_result_order)
+    if "menu-action-route-must-return-verified-destination-snapshot" not in menu_action_route_acceptance_helper_violations(mutated_destination_result_order):
+        raise AssertionError("Wrong destination result/return ordering escaped its AST mutation")
+
+    def mutate_destination_return_terminal_guard(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Compare)
+            and ast.dump(node.left, include_attributes=False)
+                == ast.dump(ast.parse("destination_return_statements[0]", mode="eval").body, include_attributes=False)
+            and len(node.ops) == 1 and isinstance(node.ops[0], ast.IsNot)
+            and len(node.comparators) == 1
+            and ast.dump(node.comparators[0], include_attributes=False)
+                == ast.dump(ast.parse("tap_function_body[-1]", mode="eval").body, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Destination terminal-return mutation expected one identity guard")
+        matches[0].ops[0] = ast.Is()
+
+    mutated_destination_return_terminal = mutate_helper(mutate_destination_return_terminal_guard)
+    if "menu-action-route-must-return-verified-destination-snapshot" not in menu_action_route_acceptance_helper_violations(mutated_destination_return_terminal):
+        raise AssertionError("Non-terminal destination return escaped its AST mutation")
+
     print(
         "[preflight][menu-action-route-acceptance] PASS destination arity=3; baseline assignment "
         "AST filter detects wrong reader/function/arity/label/deadline/target; forwarded baseline; "
-        "baseline-before-tap; function-scope selection/body/node traversal; mutations=12/12",
+        "baseline-before-tap; function-scope selection/body/node traversal; mutations=16/16",
         flush=True,
     )
 

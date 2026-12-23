@@ -8800,11 +8800,18 @@ def _test_ui_observation_budget_1071():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id == "wait_for_menu_destination"
         ]
-        direct_destination_calls = [
-            statement.value for statement in tap_function_body
-            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
-            and isinstance(statement.value.func, ast.Name)
-            and statement.value.func.id == "wait_for_menu_destination"
+        destination_result_assignments = [
+            node for node in tap_function_body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "destination_root"
+            and node.value is destination_calls[0]
+        ]
+        destination_return_statements = [
+            node for node in tap_function_body
+            if isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "destination_root"
         ]
         destination_deadlines = [
             node for node in tap_function_body
@@ -8853,7 +8860,7 @@ def _test_ui_observation_budget_1071():
         if (
             len(route_assignments) != 1 or len(point_assignments) != 1
             or len(tap_calls) != 1 or len(close_calls) != 1
-            or len(destination_calls) != 1 or len(direct_destination_calls) != 1
+            or len(destination_calls) != 1
             or len(destination_deadlines) != 1 or len(baseline_assignments) != 1
             or len(action_kind_assignments) != 1 or len(close_guards) != 1
             or len(destination_calls[0].args) != 3
@@ -8868,11 +8875,18 @@ def _test_ui_observation_budget_1071():
                 != ast.dump(expected_deadline, include_attributes=False)
         ):
             raise AssertionError(menu_scroll_contract_reason("tap_single_point_and_dismiss"))
+        if (
+            len(destination_result_assignments) != 1
+            or len(destination_return_statements) != 1
+            or destination_return_statements[0] is not tap_function_body[-1]
+        ):
+            raise AssertionError(menu_scroll_contract_reason("tap_destination_snapshot_return"))
         if not (
             route_assignments[0].lineno < point_assignments[0].lineno
             < destination_deadlines[0].lineno < baseline_assignments[0].lineno
             < tap_calls[0].lineno < close_calls[0].lineno
-            < direct_destination_calls[0].lineno
+            < destination_result_assignments[0].lineno
+            < destination_return_statements[0].lineno
         ):
             raise AssertionError(menu_scroll_contract_reason("tap_dispatch_order"))
 
@@ -10477,14 +10491,14 @@ def _test_ui_observation_budget_1071():
 
     mutated_menu_destination_conditional = mutate_exactly_once(
         tap_menu_member,
-        "    wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
-        "    if label:\n        wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    if label:\n        destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
         "Menu destination dispatch must be unconditional",
     )
     require_mutation_rejected_by(
         mutated_menu_destination_conditional, require_menu_action_route_contract,
         "Menu destination dispatch must be unconditional",
-        menu_scroll_contract_reason("tap_single_point_and_dismiss"),
+        menu_scroll_contract_reason("tap_destination_snapshot_return"),
     )
     mutated_menu_deadline_nested = mutate_exactly_once(
         tap_menu_member,
@@ -10499,8 +10513,8 @@ def _test_ui_observation_budget_1071():
     )
     mutated_menu_destination_baseline = mutate_exactly_once(
         tap_menu_member,
-        "    wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
-        "    wait_for_menu_destination(label, destination_deadline, 0)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, 0)\n",
         "Menu destination must forward the per-tap dispatch baseline",
     )
     require_mutation_rejected_by(
@@ -10508,6 +10522,30 @@ def _test_ui_observation_budget_1071():
         "Menu destination must forward the per-tap dispatch baseline",
         menu_scroll_contract_reason("tap_single_point_and_dismiss"),
     )
+    mutated_menu_destination_result_assignment = mutate_exactly_once(
+        tap_menu_member,
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "",
+        "Menu destination snapshot result assignment must remain explicit",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_destination_result_assignment, require_menu_action_route_contract,
+        "Menu destination snapshot result assignment must remain explicit",
+        menu_scroll_contract_reason("tap_destination_snapshot_return"),
+    )
+
+    mutated_menu_destination_return = mutate_exactly_once(
+        tap_menu_member,
+        "    return destination_root\n",
+        "    return latest_root\n",
+        "Menu destination return must preserve verified snapshot",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_destination_return, require_menu_action_route_contract,
+        "Menu destination return must preserve verified snapshot",
+        menu_scroll_contract_reason("tap_destination_snapshot_return"),
+    )
+
     mutated_menu_baseline_reader = mutate_exactly_once(
         tap_menu_member,
         "    baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)\n",
