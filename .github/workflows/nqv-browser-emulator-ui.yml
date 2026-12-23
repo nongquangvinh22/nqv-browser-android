@@ -1589,6 +1589,8 @@ jobs:
               "MenuStateObservationTracker()",
               "MENU_CLOSED_STABLE_SAMPLES",
               "menu_closed_evidence_signature(",
+              "def menu_observation_nodes(root):",
+              "node.attrib.get(\"source\", \"\") != \"web-dom\"",
               "menu-title-only-transition-poll",
               "menu-partial-snapshot-deadline-exhausted",
               "menu_transition_deadline_outcome(last_state, stable_state)",

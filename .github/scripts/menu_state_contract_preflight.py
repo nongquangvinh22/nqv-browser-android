@@ -89,7 +89,7 @@ def contract(source: str) -> tuple[str, ...]:
     if binding_violations:
         return binding_violations
     required = (
-        "ui_tree", "menu_title_only_transition", "menu_state_observation",
+        "menu_observation_nodes", "ui_tree", "menu_title_only_transition", "menu_state_observation",
         "menu_unknown_observation_signature", "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
         "wait_for_menu_state", "ensure_menu_open", "scroll_menu_until_visible",
         "wait_for_menu_destination", "latest_menu_action_dispatch_id",
@@ -98,6 +98,37 @@ def contract(source: str) -> tuple[str, ...]:
     missing = [name for name in required if name not in defs]
     if missing:
         return ("menu-transition-functions-missing:" + repr(missing),)
+    native_nodes = defs["menu_observation_nodes"]
+    native_generators = [
+        node for node in ast.walk(native_nodes)
+        if isinstance(node, ast.GeneratorExp)
+    ]
+    expected_native_filter = ast.parse(
+        'node.attrib.get("source", "") != "web-dom"', mode="eval"
+    ).body
+    if (
+        len(native_generators) != 1
+        or len(native_generators[0].generators) != 1
+        or len(native_generators[0].ifs) != 1
+        or ast.dump(native_generators[0].ifs[0], include_attributes=False)
+            != ast.dump(expected_native_filter, include_attributes=False)
+    ):
+        return ("menu-native-node-filter-must-exclude-web-dom",)
+    native_consumers = {
+        "menu_is_open": 1,
+        "menu_button_is_visible": 1,
+        "menu_title_only_transition": 1,
+        "menu_unknown_observation_signature": 1,
+        "menu_closed_evidence_signature": 1,
+    }
+    for function_name, expected_calls in native_consumers.items():
+        function = defs[function_name]
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "menu_observation_nodes")
+        ]
+        if len(calls) != expected_calls:
+            return ("menu-native-node-filter-not-used:" + function_name,)
     ui_tree, wait, observer, scroll, classifier = (
         defs["ui_tree"], defs["wait_for_menu_state"],
         defs["wait_for_menu_observation_until_decisive"],
@@ -947,16 +978,17 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     """Reproduce #1333's logged app-view 52/33/19 -> marker-poor UIA transition."""
     tree = ast.parse(source)
     names = (
-        "menu_is_open", "menu_button_is_visible", "menu_title_only_transition",
-        "menu_state_observation", "menu_unknown_observation_signature",
-        "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
+        "menu_observation_nodes", "menu_is_open", "menu_button_is_visible",
+        "menu_title_only_transition", "menu_state_observation",
+        "menu_unknown_observation_signature", "menu_closed_evidence_signature",
+        "wait_for_menu_observation_until_decisive",
     )
     selected = [node for node in tree.body
                 if isinstance(node, ast.FunctionDef) and node.name in names]
     if {node.name for node in selected} != set(names):
         raise AssertionError("menu snapshot fixture could not bind every live observer function")
 
-    def make_snapshot(provider, native_count, web_count, menu_button=False, dialog_open=False):
+    def make_snapshot(provider, native_count, web_count, menu_button=False, dialog_open=False, dom_decoy=False):
         root = ET.Element("hierarchy", {
             "source": provider,
             "snapshot-request-id": "nqv-view-3515623312335" if provider == "app-native-view-plus-webview-dom" else "uiautomator-#1333",
@@ -983,13 +1015,23 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
                 }
             ET.SubElement(root, "node", attrs)
         for index in range(web_count):
-            ET.SubElement(root, "node", {
+            attrs = {
                 "source": "web-dom", "class": "android.webkit.WebView.div",
                 "text": "web-dom fixture node " + str(index), "content-desc": "",
                 "visible-to-user": "true", "clickable": "false",
                 "bounds": f"[{20 + (index % 4) * 44},{400 + index * 4}][{54 + (index % 4) * 44},{430 + index * 4}]",
                 "scrollable": "false",
-            })
+            }
+            if dom_decoy and index == 0:
+                attrs.update({
+                    "text": "Menu NQV Browser", "content-desc": "Menu NQV Browser",
+                    "clickable": "true", "bounds": "[900,2100][1020,2220]",
+                })
+            elif dom_decoy and index == 1:
+                attrs.update({"text": "Danh sách thao tác trong menu"})
+            elif dom_decoy and 2 <= index <= 6:
+                attrs.update({"content-desc": "Menu nhanh: DOM decoy " + str(index)})
+            ET.SubElement(root, "node", attrs)
         if dialog_open:
             ET.SubElement(root, "node", {
                 "source": "native", "class": "android.widget.ScrollView",
@@ -1016,6 +1058,52 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     )
     if app_counts != (52, 33, 19):
         raise AssertionError("#1333 app-view fixture must preserve logged 52/33/19 node counts")
+
+    # #1408: same 14 native Views, with optional 19 WebDOM records in one
+    # snapshot and none in the next; WebDOM also contains deliberate menu decoys.
+    app_closed_webdom_drift = make_snapshot(
+        "app-native-view-plus-webview-dom", 14, 19, dom_decoy=True
+    )
+    app_closed_native_only = make_snapshot(
+        "app-native-view-plus-webview-dom", 14, 0
+    )
+    native_fixture_ns = {}
+    native_module = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(native_module)
+    exec(compile(native_module, "<menu-native-only-evidence-fixture>", "exec"), {
+        "re": re, "ET": ET, "classify_menu_state_observation": classify_menu_state_observation,
+        "menu_unknown_stagnation_outcome": menu_unknown_stagnation_outcome,
+        "menu_transition_deadline_outcome": menu_transition_deadline_outcome,
+        "MenuStateObservationTracker": MenuStateObservationTracker,
+    }, native_fixture_ns)
+    for candidate in (app_closed_webdom_drift, app_closed_native_only):
+        if native_fixture_ns["menu_is_open"](candidate):
+            raise AssertionError("WebDOM-only menu labels must not prove the native menu is open")
+        if native_fixture_ns["menu_button_is_visible"](candidate):
+            raise AssertionError("WebDOM lookalike must not prove the native dock Menu button is visible")
+        if native_fixture_ns["menu_state_observation"](
+            candidate, app_owned_verified=True
+        ) != "closed":
+            raise AssertionError("Verified native snapshot without a Dialog must prove closed state")
+    drift_signature = native_fixture_ns["menu_closed_evidence_signature"](
+        app_closed_webdom_drift, app_owned_verified=True
+    )
+    native_signature = native_fixture_ns["menu_closed_evidence_signature"](
+        app_closed_native_only, app_owned_verified=True
+    )
+    if drift_signature is None or drift_signature != native_signature:
+        raise AssertionError("Optional WebDOM churn changed the native closed-menu signature")
+    native_tracker = MenuStateObservationTracker()
+    if (
+        native_tracker.observe("closed", drift_signature) != "unknown"
+        or native_tracker.observe("closed", native_signature) != "closed"
+    ):
+        raise AssertionError("Identical native trees did not stabilize across WebDOM count/content changes")
+    native_filtered = native_fixture_ns["menu_observation_nodes"](app_closed_webdom_drift)
+    if len(native_filtered) != 14 or any(
+        node.attrib.get("source") == "web-dom" for node in native_filtered
+    ):
+        raise AssertionError("Native menu evidence did not retain exactly 14 native nodes")
 
     def ui_text(root):
         return " ".join(part for node in root.iter("node")
@@ -1134,7 +1222,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
 
     print(
         "[preflight][menu-snapshot-source-transition] PASS #1333 app-view 52/33/19 -> "
-        "UIA unknown 4/3 reproduced; forwarded deadline = same-provider stable closed; Dialog markers = open.",
+        "UIA unknown 4/3 reproduced; native-only proof ignores 19-to-0 WebDOM drift and DOM decoys; forwarded deadline = same-provider stable closed; Dialog markers = open.",
         flush=True,
     )
 

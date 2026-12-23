@@ -16761,11 +16761,25 @@ MENU_ACTIONS = {
     "cập nhật danh sách chặn",
 }
 
+def menu_observation_nodes(root):
+    """Exclude opportunistic WebView DOM records from native menu-state evidence."""
+    return tuple(
+        node for node in root.iter("node")
+        if node.attrib.get("source", "") != "web-dom"
+    )
+
+
 def menu_is_open(root=None):
     root = root if root is not None else ui_tree()
-    visible = ui_text(root)
+    nodes = menu_observation_nodes(root)
+    visible = " ".join(
+        value
+        for node in nodes
+        for value in (node.attrib.get("text", ""), node.attrib.get("content-desc", ""))
+        if value
+    )
     quick_actions = [
-        node for node in root.iter("node")
+        node for node in nodes
         if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
     ]
     return (
@@ -16775,8 +16789,8 @@ def menu_is_open(root=None):
 
 
 def menu_button_is_visible(root):
-    """A closed menu is observable only when its live, clickable dock button is present."""
-    for node in root.iter("node"):
+    """A closed menu is observable only when its live, clickable native dock button is present."""
+    for node in menu_observation_nodes(root):
         labels = (
             node.attrib.get("content-desc", "").strip(),
             node.attrib.get("text", "").strip(),
@@ -16799,7 +16813,7 @@ def menu_button_is_visible(root):
 
 
 def menu_title_only_transition(root):
-    """A visible menu title without its action-list marker is still transitional."""
+    """A visible native menu title without its action-list marker is still transitional."""
     if menu_is_open(root):
         return False
     return any(
@@ -16809,7 +16823,7 @@ def menu_title_only_transition(root):
         )
         and node.attrib.get("visible-to-user", "true").lower() != "false"
         and node.attrib.get("clickable", "false").lower() != "true"
-        for node in root.iter("node")
+        for node in menu_observation_nodes(root)
     )
 
 
@@ -16828,19 +16842,20 @@ def menu_state_observation(root, app_owned_verified=False):
 
 
 def menu_unknown_observation_signature(root):
-    """Fingerprint stable visible structure while a menu observation is still unknown."""
+    """Fingerprint stable native structure while a menu observation is still unknown."""
     keys = ("class", "text", "content-desc", "visible-to-user", "clickable", "bounds", "scrollable")
     nodes = tuple(
         (node.tag, tuple((key, node.attrib.get(key, "")) for key in keys))
-        for node in root.iter("node")
+        for node in menu_observation_nodes(root)
     )
     return ("unknown-menu-tree", nodes) if nodes else None
 
 
 def menu_closed_evidence_signature(root, app_owned_verified=False):
-    """Return a stable fingerprint only for positively observed closed evidence."""
+    """Fingerprint only stable native evidence; transient WebView DOM is not menu state."""
     if menu_title_only_transition(root):
         return None
+    nodes = menu_observation_nodes(root)
 
     def stable_node_fields(node):
         keys = (
@@ -16851,7 +16866,7 @@ def menu_closed_evidence_signature(root, app_owned_verified=False):
 
     visible_buttons = tuple(
         stable_node_fields(node)
-        for node in root.iter("node")
+        for node in nodes
         if (
             any(
                 label.casefold() == "menu nqv browser"
@@ -16872,14 +16887,13 @@ def menu_closed_evidence_signature(root, app_owned_verified=False):
         app_owned_verified
         and root.attrib.get("source") == "app-native-view-plus-webview-dom"
     ):
-        complete_tree = tuple(
-            (node.tag, stable_node_fields(node))
-            for node in root.iter("node")
+        native_tree = tuple(
+            (node.attrib.get("source", ""), node.tag, stable_node_fields(node))
+            for node in nodes
         )
-        if complete_tree:
-            return ("verified-app-owned-tree", complete_tree)
+        if native_tree:
+            return ("verified-app-owned-native-tree", native_tree)
     return None
-
 
 def _menu_state_absolute_deadline(requested_deadline=None):
     """Clamp menu observations to the existing section and suite deadlines."""
