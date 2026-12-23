@@ -8214,11 +8214,14 @@ def _test_ui_observation_budget_1071():
             raise AssertionError("menu ScrollView inset must retain its four-attempt/1,500ms regression fixture")
 
     def require_menu_scroll_inset_retry_callsite(actual):
-        menu_method = member(
-            actual,
-            "private fun showMoreMenu(anchor: View)",
-            "private fun showTabsDialog()",
+        # Kotlin members are nested in MainActivity, not top-level Python definitions.
+        # Use the lexical Kotlin extractor so class indentation and braces/strings/comments
+        # cannot make this harness reject a valid production method.
+        menu_method = _extract_kotlin_braced_member(
+            actual, "private fun showMoreMenu(anchor: View)"
         )
+        if menu_method is None:
+            raise AssertionError("menu ScrollView inset Kotlin member is missing or malformed")
         required = (
             "var menuGeometryScrollInsetRunnable: Runnable? = null",
             "menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }",
@@ -8235,6 +8238,13 @@ def _test_ui_observation_budget_1071():
             "menuGeometryScrollInsetRecheckScheduler?.invoke(",
             "uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)",
             "MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(",
+            "val observer = dialogDecor.viewTreeObserver",
+            "if (!observer.isAlive) {",
+            "scroll-inset-layout-observer-unavailable",
+            "menuGeometryLayoutObserver = observer",
+            "menuGeometryLayoutListener = layoutListener",
+            "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
+            "observer.addOnGlobalLayoutListener(layoutListener)",
             "sheet.setPadding(",
             "adjustedSheetBottomPaddingPx",
             "sheet.requestLayout()",
@@ -8245,9 +8255,41 @@ def _test_ui_observation_budget_1071():
         missing = [token for token in required if token not in menu_method]
         if missing:
             raise AssertionError(
-                "menu ScrollView inset must adjust measured sheet padding, request a completed layout, "
-                "and re-observe within the original absolute deadline: " + repr(missing)
+                "menu ScrollView inset must use one live stored ViewTreeObserver, register before measured sheet padding, "
+                "request completed layout, and re-observe within the original absolute deadline: " + repr(missing)
             )
+        ordered = (
+            "val observer = dialogDecor.viewTreeObserver",
+            "if (!observer.isAlive) {",
+            "val beforeScrollBottomPx = scrollBottomPx",
+            "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
+            "override fun onGlobalLayout()",
+            "menuGeometryLayoutObserver = observer",
+            "menuGeometryLayoutListener = layoutListener",
+            "observer.addOnGlobalLayoutListener(layoutListener)",
+            "menuGeometryCorrectionCount += 1",
+            "sheet.setPadding(",
+            "sheet.requestLayout()",
+            "scroll.requestLayout()",
+            "dialogDecor.requestLayout()",
+        )
+        positions = tuple(menu_method.find(token) for token in ordered)
+        if min(positions) < 0 or not all(left < right for left, right in zip(positions, positions[1:])):
+            raise AssertionError(
+                "menu ScrollView inset must check/store/register the same observer before padding and layout mutation"
+            )
+        guard_start = menu_method.find("if (!observer.isAlive) {")
+        guard_end = menu_method.find("val beforeScrollBottomPx", guard_start)
+        guard_block = menu_method[guard_start:guard_end] if guard_end > guard_start else ""
+        if (
+            guard_start < 0 or guard_end <= guard_start
+            or "failMenuGeometryObservation(" not in guard_block
+            or "scroll-inset-layout-observer-unavailable" not in guard_block
+            or "return" not in guard_block
+        ):
+            raise AssertionError("menu ScrollView inset must fail closed when its captured ViewTreeObserver is not alive")
+        if "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)" in menu_method:
+            raise AssertionError("menu ScrollView inset must register on the exact ViewTreeObserver whose liveness was checked")
         if "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method or "window.attributes = params" in menu_method:
             raise AssertionError("menu ScrollView correction must not use WindowManager y-offset writes")
 
@@ -8264,13 +8306,47 @@ def _test_ui_observation_budget_1071():
     )
     if menu_activity_source.count(menu_padding_anchor) != 1:
         raise AssertionError("menu ScrollView inset mutation must bind the exact live sheet-padding write")
+
+    def reject_menu_inset_mutation(label, candidate):
+        try:
+            require_menu_scroll_inset_retry_callsite(candidate)
+        except AssertionError:
+            return
+        raise AssertionError(label + " escaped the menu ScrollView inset callsite contract")
+
+    without_observer_guard = menu_activity_source.replace(
+        "if (!observer.isAlive) {", "if (observer.isAlive) {", 1
+    )
+    reject_menu_inset_mutation("Removing/inverting the observer liveness guard", without_observer_guard)
+    bypass_checked_observer = menu_activity_source.replace(
+        "observer.addOnGlobalLayoutListener(layoutListener)",
+        "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)", 1
+    )
+    reject_menu_inset_mutation("Registering on a freshly fetched observer", bypass_checked_observer)
+    without_observer_storage = menu_activity_source.replace("menuGeometryLayoutObserver = observer", "Unit", 1)
+    reject_menu_inset_mutation("Dropping the checked observer reference", without_observer_storage)
+    without_listener_storage = menu_activity_source.replace("menuGeometryLayoutListener = layoutListener", "Unit", 1)
+    reject_menu_inset_mutation("Dropping the registered listener reference", without_listener_storage)
+
+    register_before_padding = (
+        "observer.addOnGlobalLayoutListener(layoutListener)" + NL
+        + "                menuGeometryCorrectionCount += 1" + NL
+        + "                " + menu_padding_anchor
+    )
+    register_after_padding = (
+        "menuGeometryCorrectionCount += 1" + NL
+        + "                " + menu_padding_anchor + NL
+        + "                observer.addOnGlobalLayoutListener(layoutListener)"
+    )
+    if menu_activity_source.count(register_before_padding) != 1:
+        raise AssertionError("Menu listener-before-padding mutation anchor must match exactly once")
+    late_observer_registration = menu_activity_source.replace(
+        register_before_padding, register_after_padding, 1
+    )
+    reject_menu_inset_mutation("Registering the observer after sheet padding", late_observer_registration)
+
     without_measured_padding = menu_activity_source.replace(menu_padding_anchor, "Unit", 1)
-    try:
-        require_menu_scroll_inset_retry_callsite(without_measured_padding)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("Removing the measured sheet-bottom padding write escaped its mutation")
+    reject_menu_inset_mutation("Removing the measured sheet-bottom padding write", without_measured_padding)
     for label, anchor in (
         ("sheet", "sheet.requestLayout()"),
         ("decor", "dialogDecor.requestLayout()"),
@@ -8286,7 +8362,7 @@ def _test_ui_observation_budget_1071():
             raise AssertionError("Removing the measured " + label + " layout request escaped its mutation")
     print(
         "[preflight][menu-scroll-bottom-inset] PASS exact 16dp dock gap; measured sheet-padding write; "
-        "sheet/decor relayout; no WindowManager y correction; original 4-attempt/1,500ms bound; mutations=3/3",
+        "sheet/decor relayout; no WindowManager y correction; same checked ViewTreeObserver; original 4-attempt/1,500ms bound; mutations=8/8",
         flush=True,
     )
     def menu_failure_identity_violations(candidate):
