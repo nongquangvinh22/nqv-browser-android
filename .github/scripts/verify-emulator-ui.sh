@@ -8891,7 +8891,7 @@ def _test_ui_observation_budget_1071():
         "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS"
     )
     attempt_call_contract = "minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS"
-    fallback_gate_contract = "if not app_view_fallback_budget_ready(fallback_remaining):"
+    fallback_gate_contract = "if not fallback_budget_ready:"
     marker_gate_contract = "if not app_view_marker_budget_ready(marker_remaining):"
 
     stale_owner_contract = (
@@ -9074,6 +9074,75 @@ def _test_ui_observation_budget_1071():
                 continue
             matches.append(node)
         if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_fallback_budget_dispatch_contract(actual):
+        """Bind the selected cold/warm policy and shared fail-closed gate to the live snapshot call."""
+        reason = (
+            "ui_tree must enforce the cold 5.00s owner/marker gate or the verified "
+            "warm-snapshot gate before starting the app-owned fallback"
+        )
+        tree = parse_live_member(actual, "app-view fallback route selection")
+        assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "fallback_budget_ready"
+                for target in node.targets
+            )
+        ]
+        if len(assignments) != 1 or not isinstance(assignments[0].value, ast.IfExp):
+            raise AssertionError(reason)
+        route = assignments[0].value
+        expected_route = ast.parse(
+            'observation_route == "app-view-warm"', mode="eval"
+        ).body
+        expected_warm = ast.parse(
+            "app_view_warm_snapshot_budget_ready(fallback_remaining)", mode="eval"
+        ).body
+        expected_cold = ast.parse(
+            "app_view_fallback_budget_ready(fallback_remaining)", mode="eval"
+        ).body
+        if (
+            ast.dump(route.test, include_attributes=False)
+                != ast.dump(expected_route, include_attributes=False)
+            or ast.dump(route.body, include_attributes=False)
+                != ast.dump(expected_warm, include_attributes=False)
+            or ast.dump(route.orelse, include_attributes=False)
+                != ast.dump(expected_cold, include_attributes=False)
+        ):
+            raise AssertionError(reason)
+        expected_guard = ast.parse("not fallback_budget_ready", mode="eval").body
+        guards = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected_guard, include_attributes=False)
+        ]
+        if len(guards) != 1 or not any(
+            isinstance(candidate, ast.Raise)
+            and isinstance(candidate.exc, ast.Call)
+            and isinstance(candidate.exc.func, ast.Name)
+            and candidate.exc.func.id == "UiObservationUnavailableError"
+            for statement in guards[0].body
+            for candidate in ast.walk(statement)
+        ):
+            raise AssertionError(reason)
+        snapshot_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "root"
+                for target in node.targets
+            )
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "application_ui_tree_snapshot"
+        ]
+        if (
+            len(snapshot_assignments) != 1
+            or not assignments[0].lineno < guards[0].lineno < snapshot_assignments[0].lineno
+        ):
             raise AssertionError(reason)
 
     def require_grace_formula_contract(actual):
@@ -10892,11 +10961,7 @@ def _test_ui_observation_budget_1071():
 
     reserve_after_contract = require_ui_automator_reserve_contract(ui_tree_member)
     require_ui_automator_attempt_contract(ui_tree_member)
-    require_if_not_call_contract(
-        ui_tree_member, "app_view_fallback_budget_ready", "fallback_remaining",
-        "app-view fallback gate",
-        "ui_tree must refuse to start the app-owned fallback without its live 5.00s gate",
-    )
+    require_fallback_budget_dispatch_contract(ui_tree_member)
     require_if_not_call_contract(
         fallback_member, "app_view_marker_budget_ready", "marker_remaining",
         "app-view marker gate",
@@ -11069,13 +11134,37 @@ def _test_ui_observation_budget_1071():
     )
     require_mutation_rejected_by(
         mutated_fallback_gate,
-        lambda actual: require_if_not_call_contract(
-            actual, "app_view_fallback_budget_ready", "fallback_remaining",
-            "app-view fallback gate",
-            "ui_tree must refuse to start the app-owned fallback without its live 5.00s gate",
-        ),
+        require_fallback_budget_dispatch_contract,
         "Fallback gate",
-        "ui_tree must refuse to start the app-owned fallback without its live 5.00s gate",
+        "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
+    )
+
+    # Mutations 8a-8b: neither branch may be substituted for the other. The
+    # warm path requires the verified prior owner; the cold path requires the
+    # complete owner-probe/marker window.
+    mutated_warm_route = mutate_exactly_once(
+        ui_tree_member,
+        "app_view_warm_snapshot_budget_ready(fallback_remaining)",
+        "app_view_fallback_budget_ready(fallback_remaining)",
+        "Warm fallback route",
+    )
+    require_mutation_rejected_by(
+        mutated_warm_route,
+        require_fallback_budget_dispatch_contract,
+        "Warm fallback route",
+        "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
+    )
+    mutated_cold_route = mutate_exactly_once(
+        ui_tree_member,
+        "app_view_fallback_budget_ready(fallback_remaining)",
+        "app_view_warm_snapshot_budget_ready(fallback_remaining)",
+        "Cold fallback route",
+    )
+    require_mutation_rejected_by(
+        mutated_cold_route,
+        require_fallback_budget_dispatch_contract,
+        "Cold fallback route",
+        "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
     )
 
     # Mutations 9-10: bypass the live marker gate or accept every marker remainder.
