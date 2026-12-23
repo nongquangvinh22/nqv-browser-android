@@ -786,6 +786,50 @@ jobs:
           missing_menu_geometry_wiring = [
               item for item in required_menu_geometry_wiring if item not in menu_method
           ]
+          menu_recheck_start = menu_method.find("menuGeometryScrollInsetRecheckScheduler = fun(")
+          menu_recheck_end = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)", menu_recheck_start)
+          menu_recheck_block = (
+              menu_method[menu_recheck_start:menu_recheck_end]
+              if menu_recheck_start >= 0 and menu_recheck_end > menu_recheck_start else ""
+          )
+          menu_recheck_tokens = (
+              "if (menuGeometryComplete || !dialog.isShowing || menuGeometryScrollInsetRunnable != null) return",
+              "val nowUptimeMs = android.os.SystemClock.uptimeMillis()",
+              "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
+              "if (nextCheckUptimeMs <= nowUptimeMs) return",
+              "val scrollInsetRecheck = object : Runnable",
+              "if (menuGeometryScrollInsetRunnable !== this) return",
+              "menuGeometryScrollInsetRunnable = null",
+              "menuGeometryScrollInsetRunnable = scrollInsetRecheck",
+              "if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))",
+          )
+          menu_recheck_positions = (
+              menu_recheck_block.find(menu_recheck_tokens[0]),
+              menu_recheck_block.find(menu_recheck_tokens[1]),
+              menu_recheck_block.find(menu_recheck_tokens[2]),
+              menu_recheck_block.find(menu_recheck_tokens[3]),
+              menu_recheck_block.find(menu_recheck_tokens[4]),
+              menu_recheck_block.find(menu_recheck_tokens[5]),
+              menu_recheck_block.find("menuGeometryScrollInsetRunnable = null"),
+              menu_recheck_block.find(menu_recheck_tokens[7]),
+              menu_recheck_block.find(menu_recheck_tokens[8]),
+              menu_recheck_block.rfind("menuGeometryScrollInsetRunnable = null"),
+          )
+          if (
+              menu_recheck_start < 0
+              or menu_recheck_end <= menu_recheck_start
+              or menu_method.count("menuGeometryScrollInsetRecheckScheduler = fun(") != 1
+              or any(token not in menu_recheck_block for token in menu_recheck_tokens)
+              or menu_recheck_block.count("menuGeometryScrollInsetRunnable = null") != 2
+              or menu_recheck_block.count("uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)") != 1
+              or menu_recheck_block.count("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))") != 1
+              or min(menu_recheck_positions) < 0
+              or not all(left < right for left, right in zip(menu_recheck_positions, menu_recheck_positions[1:]))
+          ):
+              raise SystemExit(
+                  "Menu scroll inset recheck must retain a single-flight Runnable, 16ms frame, "
+                  "original deadline, identity check, postAtTime dispatch, and failed-post cleanup"
+              )
           menu_scheduler_start = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)")
           menu_scheduler_end = menu_method.find("\n        val completeMenuGeometryAnimation", menu_scheduler_start)
           menu_scheduler = (

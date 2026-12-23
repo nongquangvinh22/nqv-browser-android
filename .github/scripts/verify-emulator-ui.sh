@@ -8459,8 +8459,56 @@ def _test_ui_observation_budget_1071():
         if "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method or "window.attributes = params" in menu_method:
             raise AssertionError("menu ScrollView correction must not use WindowManager y-offset writes")
 
+    menu_recheck_contract_reason = "menu ScrollView inset re-observation must stay single-owner, cancellable, frame-bounded, and inside the original absolute deadline"
+
+    def require_menu_scroll_inset_bounded_recheck_callsite(actual):
+        menu_method = _extract_kotlin_braced_member(
+            actual, "private fun showMoreMenu(anchor: View)"
+        )
+        if menu_method is None:
+            raise AssertionError(menu_recheck_contract_reason)
+        scheduler_start = menu_method.find("menuGeometryScrollInsetRecheckScheduler = fun(")
+        scheduler_end = menu_method.find(
+            "fun scheduleMenuGeometryMeasurement(source: String)", scheduler_start
+        )
+        scheduler = (
+            menu_method[scheduler_start:scheduler_end]
+            if scheduler_start >= 0 and scheduler_end > scheduler_start else ""
+        )
+        first_clear = scheduler.find("menuGeometryScrollInsetRunnable = null")
+        second_clear = (
+            scheduler.find("menuGeometryScrollInsetRunnable = null", first_clear + 1)
+            if first_clear >= 0 else -1
+        )
+        ordered = (
+            scheduler.find("if (menuGeometryComplete || !dialog.isShowing || menuGeometryScrollInsetRunnable != null) return"),
+            scheduler.find("val nowUptimeMs = android.os.SystemClock.uptimeMillis()"),
+            scheduler.find("val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)"),
+            scheduler.find("if (nextCheckUptimeMs <= nowUptimeMs) return"),
+            scheduler.find("val scrollInsetRecheck = object : Runnable"),
+            scheduler.find("if (menuGeometryScrollInsetRunnable !== this) return"),
+            first_clear,
+            scheduler.find("menuGeometryScrollInsetRunnable = scrollInsetRecheck"),
+            scheduler.find("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))"),
+            second_clear,
+        )
+        if (
+            scheduler_start < 0
+            or scheduler_end <= scheduler_start
+            or menu_method.count("menuGeometryScrollInsetRecheckScheduler = fun(") != 1
+            or scheduler.count("menuGeometryScrollInsetRunnable = null") != 2
+            or scheduler.count("uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)") != 1
+            or scheduler.count("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))") != 1
+            or scheduler.count("menuGeometryScrollInsetRunnable != null") != 1
+            or scheduler.count("menuGeometryScrollInsetRunnable !== this") != 1
+            or min(ordered) < 0
+            or not all(left < right for left, right in zip(ordered, ordered[1:]))
+        ):
+            raise AssertionError(menu_recheck_contract_reason)
+
     require_menu_scroll_inset_retry_policy(menu_scroll_inset_retry_policy_member)
     require_menu_scroll_inset_retry_callsite(menu_activity_source)
+    require_menu_scroll_inset_bounded_recheck_callsite(menu_activity_source)
 
     menu_padding_anchor = (
         "sheet.setPadding(\n"
@@ -11207,10 +11255,55 @@ def _test_ui_observation_budget_1071():
     )
     require_mutation_rejected_by(
         mutated_menu_lift_unbounded_scheduler,
-        require_menu_scroll_inset_retry_callsite,
+        require_menu_scroll_inset_bounded_recheck_callsite,
         "Menu ScrollView inset bounded recheck scheduling",
-        "menu ScrollView inset re-observation must stay single-owner, cancellable, frame-bounded, "
-        "and inside the original absolute deadline",
+        menu_recheck_contract_reason,
+    )
+    mutated_menu_recheck_single_flight = mutate_exactly_once(
+        menu_activity_source,
+        "menuGeometryScrollInsetRunnable != null",
+        "menuGeometryScrollInsetRunnable == null",
+        "Menu ScrollView inset duplicate-pending guard",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_recheck_single_flight,
+        require_menu_scroll_inset_bounded_recheck_callsite,
+        "Menu ScrollView inset duplicate-pending guard",
+        menu_recheck_contract_reason,
+    )
+    mutated_menu_recheck_frame = mutate_exactly_once(
+        menu_activity_source,
+        "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
+        "val nextCheckUptimeMs = minOf(nowUptimeMs + 32L, menuGeometryDeadlineUptimeMs - 1L)",
+        "Menu ScrollView inset frame-bounded deadline",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_recheck_frame,
+        require_menu_scroll_inset_bounded_recheck_callsite,
+        "Menu ScrollView inset frame-bounded deadline",
+        menu_recheck_contract_reason,
+    )
+    menu_recheck_enqueue_failure = (
+        "if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)) {\n"
+        "                menuGeometryScrollInsetRunnable = null\n"
+        "            }"
+    )
+    mutated_menu_recheck_enqueue_cleanup = mutate_exactly_once(
+        menu_activity_source,
+        menu_recheck_enqueue_failure,
+        "if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)) {\n                Unit\n            }",
+        "Menu ScrollView inset enqueue-failure cleanup",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_recheck_enqueue_cleanup,
+        require_menu_scroll_inset_bounded_recheck_callsite,
+        "Menu ScrollView inset enqueue-failure cleanup",
+        menu_recheck_contract_reason,
+    )
+    print(
+        "[preflight][menu-scroll-bounded-recheck] PASS single-flight owner; one 16ms frame; "
+        "strict original deadline; identity-checked Runnable; failed-post cleanup; mutations=4/4",
+        flush=True,
     )
 
     mutated_owner_probe_deadline = mutate_exactly_once(
@@ -11548,6 +11641,9 @@ def _test_ui_observation_budget_1071():
         "Menu ScrollView inset fixed dock guard",
         "Menu ScrollView inset strict deadline guard",
         "Menu ScrollView inset bounded recheck scheduling",
+        "Menu ScrollView inset duplicate-pending guard",
+        "Menu ScrollView inset frame-bounded deadline",
+        "Menu ScrollView inset enqueue-failure cleanup",
     }
     expected_harness_mutations.update({
         "Launcher stable sample count",
@@ -11557,9 +11653,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 68 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 71 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 68 unique live-source mutations: "
+            "Harness mutation matrix must reject all 71 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 

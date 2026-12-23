@@ -427,10 +427,28 @@ def classify(
         "if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))",
         "menuGeometryScrollInsetRunnable = null",
     )
+    pending_scheduler_positions = (
+        pending_scheduler_block.find("if (menuGeometryComplete || !dialog.isShowing || menuGeometryScrollInsetRunnable != null) return"),
+        pending_scheduler_block.find("val nowUptimeMs = android.os.SystemClock.uptimeMillis()"),
+        pending_scheduler_block.find("val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)"),
+        pending_scheduler_block.find("if (nextCheckUptimeMs <= nowUptimeMs) return"),
+        pending_scheduler_block.find("val scrollInsetRecheck = object : Runnable"),
+        pending_scheduler_block.find("if (menuGeometryScrollInsetRunnable !== this) return"),
+        pending_scheduler_block.find("menuGeometryScrollInsetRunnable = null"),
+        pending_scheduler_block.find("menuGeometryScrollInsetRunnable = scrollInsetRecheck"),
+        pending_scheduler_block.find("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))"),
+        pending_scheduler_block.rfind("menuGeometryScrollInsetRunnable = null"),
+    )
     if (
         pending_scheduler_start < 0
         or pending_scheduler_end <= pending_scheduler_start
         or any(token not in pending_scheduler_block for token in pending_scheduler_tokens)
+        or method.count("menuGeometryScrollInsetRecheckScheduler = fun(") != 1
+        or pending_scheduler_block.count("menuGeometryScrollInsetRunnable = null") != 2
+        or pending_scheduler_block.count("uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)") != 1
+        or pending_scheduler_block.count("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))") != 1
+        or min(pending_scheduler_positions) < 0
+        or not all(left < right for left, right in zip(pending_scheduler_positions, pending_scheduler_positions[1:]))
     ):
         return "scroll_inset_layout_bounded_retry"
 

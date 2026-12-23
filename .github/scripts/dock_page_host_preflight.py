@@ -210,6 +210,75 @@ def main() -> None:
     ):
         fail("menu geometry must store exactly one checked observer and its matching layout listener")
 
+    def menu_bounded_recheck_violations(candidate):
+        start = candidate.find("menuGeometryScrollInsetRecheckScheduler = fun(")
+        end = candidate.find("fun scheduleMenuGeometryMeasurement(source: String)", start)
+        block = candidate[start:end] if start >= 0 and end > start else ""
+        required = (
+            "if (menuGeometryComplete || !dialog.isShowing || menuGeometryScrollInsetRunnable != null) return",
+            "val nowUptimeMs = android.os.SystemClock.uptimeMillis()",
+            "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
+            "if (nextCheckUptimeMs <= nowUptimeMs) return",
+            "val scrollInsetRecheck = object : Runnable",
+            "if (menuGeometryScrollInsetRunnable !== this) return",
+            "menuGeometryScrollInsetRunnable = null",
+            "menuGeometryScrollInsetRunnable = scrollInsetRecheck",
+            "if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))",
+        )
+        missing = [token for token in required if token not in block]
+        clear_positions = [
+            block.find("menuGeometryScrollInsetRunnable = null"),
+            block.rfind("menuGeometryScrollInsetRunnable = null"),
+        ]
+        positions = tuple(block.find(token) for token in required[:6]) + (
+            clear_positions[0],
+            block.find("menuGeometryScrollInsetRunnable = scrollInsetRecheck"),
+            block.find("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))"),
+            clear_positions[1],
+        )
+        if (
+            start < 0 or end <= start
+            or candidate.count("menuGeometryScrollInsetRecheckScheduler = fun(") != 1
+            or block.count("menuGeometryScrollInsetRunnable = null") != 2
+            or block.count("uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)") != 1
+            or block.count("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))") != 1
+            or missing
+            or min(positions) < 0
+            or not all(left < right for left, right in zip(positions, positions[1:]))
+        ):
+            return ("single-flight-frame-deadline-post-at-time-runnable-owner-failed-post-cleanup",)
+        return ()
+
+    if menu_bounded_recheck_violations(menu_method):
+        fail("menu ScrollView bounded recheck must be single-owner, frame-bounded, deadline-bound, and cancellable")
+    menu_recheck_mutations = (
+        (
+            "unbounded-post",
+            "uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)",
+            "uiHandler.post(scrollInsetRecheck)",
+            "single-flight-frame-deadline-post-at-time-runnable-owner-failed-post-cleanup",
+        ),
+        (
+            "single-flight-guard",
+            "menuGeometryScrollInsetRunnable != null",
+            "menuGeometryScrollInsetRunnable == null",
+            "single-flight-frame-deadline-post-at-time-runnable-owner-failed-post-cleanup",
+        ),
+        (
+            "frame-bound",
+            "nowUptimeMs + 16L",
+            "nowUptimeMs + 32L",
+            "single-flight-frame-deadline-post-at-time-runnable-owner-failed-post-cleanup",
+        ),
+    )
+    for label, before, after, expected in menu_recheck_mutations:
+        if menu_method.count(before) != 1:
+            fail("menu bounded recheck mutation " + label + " did not bind exactly one live token")
+        mutated = menu_method.replace(before, after, 1)
+        violations = menu_bounded_recheck_violations(mutated)
+        if mutated == menu_method or expected not in violations:
+            fail("menu bounded recheck mutation " + label + " escaped its specific contract violation")
+
     # One static registration code site is re-executed by the callback-driven measurement loop.
     # The callback body is declared before the registration statement but runs only after the
     # sheet padding has caused the next decor global-layout pass.
