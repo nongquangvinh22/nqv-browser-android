@@ -277,7 +277,7 @@ def contract(source: str) -> tuple[str, ...]:
         and named(node.func, "_verified_app_owned_snapshot_identity")
     ]
     if (
-        len(observer_ui_calls) != 2
+        len(observer_ui_calls) != 1
         or len(forwarded_warm_owner) != 1
         or len(initial_verified_root_assignments) != 1
         or len(observer_identity_checks) < 2
@@ -1114,7 +1114,7 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             keyword for call in calls for keyword in call.keywords
             if keyword.arg == "previous_snapshot_root" and named(keyword.value, "last_verified_root")
         ]
-        if len(calls) != 2 or len(keywords) != 1:
+        if len(calls) != 1 or len(keywords) != 1:
             raise AssertionError("warm-owner forwarding mutation expected one exact prior-root argument")
         keywords[0].arg = "removed_previous_snapshot_root"
 
