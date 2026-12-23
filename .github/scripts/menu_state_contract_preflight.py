@@ -2622,10 +2622,26 @@ def settings_home_return_contract_violations(source: str) -> tuple[str, ...]:
         return ("settings-home-return-second-unverified-read",)
     if "has_home_search_control(home_after_settings_root)" not in post_capture_source:
         return ("settings-home-return-post-search-control",)
-    if (
-        "settings_home_return_is_active(home_after_settings_snapshot, home_after_settings_root, settings_origin_tab_id)"
-        not in post_capture_source
-    ):
+    try:
+        post_capture_tree = ast.parse(post_capture_source)
+    except SyntaxError:
+        return ("settings-home-return-post-capture-syntax",)
+    post_capture_calls = [
+        candidate
+        for statement in ast.walk(post_capture_tree)
+        if isinstance(statement, ast.If)
+        for candidate in ast.walk(statement.test)
+        if (
+            isinstance(candidate, ast.Call)
+            and named(candidate.func, "settings_home_return_is_active")
+            and len(candidate.args) == 3
+            and not candidate.keywords
+            and named(candidate.args[0], "home_after_settings_snapshot")
+            and named(candidate.args[1], "home_after_settings_root")
+            and named(candidate.args[2], "settings_origin_tab_id")
+        )
+    ]
+    if len(post_capture_calls) != 1:
         return ("settings-home-return-reuse-verified-navigation-and-root",)
     return ()
 
@@ -2663,9 +2679,54 @@ def run_startup_settings_return_mutations(source: str) -> None:
         start = source.index('capture("49-settings-dismissed.png")')
         end = source.index('capture("36-liquid-glass-controls.png")', start)
         region = source[start:end]
+        if original_text == "settings_home_return_is_active(home_after_settings_snapshot, home_after_settings_root, settings_origin_tab_id)":
+            post_return_call_pattern = re.compile(
+                r"settings_home_return_is_active\(\s*home_after_settings_snapshot\s*,"
+                r"\s*home_after_settings_root\s*,\s*settings_origin_tab_id\s*\)"
+            )
+            matches = list(post_return_call_pattern.finditer(region))
+            if len(matches) != 1:
+                raise AssertionError(
+                    "Settings post-return verified-call mutation anchor count mismatch: "
+                    + str(len(matches))
+                )
+            match = matches[0]
+            return (
+                source[:start] + region[:match.start()] + mutated_text
+                + region[match.end():] + source[end:]
+            )
         if region.count(original_text) != 1:
             raise AssertionError("Settings post-return mutation anchor count mismatch: " + original_text)
         return source[:start] + region.replace(original_text, mutated_text, 1) + source[end:]
+
+    post_start = source.index('capture("49-settings-dismissed.png")')
+    post_end = source.index('capture("36-liquid-glass-controls.png")', post_start)
+    post_region = source[post_start:post_end]
+    post_return_call_pattern = re.compile(
+        r"settings_home_return_is_active\(\s*home_after_settings_snapshot\s*,"
+        r"\s*home_after_settings_root\s*,\s*settings_origin_tab_id\s*\)"
+    )
+    post_matches = list(post_return_call_pattern.finditer(post_region))
+    if len(post_matches) != 1:
+        raise AssertionError(
+            "Settings post-return format fixture could not bind exactly one verified call: "
+            + str(len(post_matches))
+        )
+    post_match = post_matches[0]
+    formatted_call = (
+        "settings_home_return_is_active(\n"
+        "        home_after_settings_snapshot,\n"
+        "        home_after_settings_root,\n"
+        "        settings_origin_tab_id\n"
+        ")"
+    )
+    formatted_source = (
+        source[:post_start] + post_region[:post_match.start()] + formatted_call
+        + post_region[post_match.end():] + source[post_end:]
+    )
+    if settings_home_return_contract_violations(formatted_source):
+        raise AssertionError("Multiline Settings postcondition formatting fixture was rejected")
+    print("[preflight][settings-back-home-format] PASS equivalent multiline args accepted=1/1", flush=True)
 
     mutations = (
         ("navigation", 'snapshot.get("tabId") == expected_tab_id', "True", "settings-home-return-tab-identity"),
@@ -2696,7 +2757,8 @@ def run_startup_settings_return_mutations(source: str) -> None:
             raise AssertionError(expected_reason + " escaped or failed for wrong reason: " + repr(observed))
     print(
         "[preflight][settings-back-home-mutations] PASS original-tab/dock/modal/owner/home-DOM; "
-        "fresh app-owned tree; same-tab navigation; unchanged 15s deadline; verified-root reuse; mutations=11/11",
+        "fresh app-owned tree; same-tab navigation; unchanged 15s deadline; verified-root reuse; "
+        "multiline-postcondition-format-fixture=1/1; mutations=11/11",
         flush=True,
     )
 
