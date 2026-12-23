@@ -1465,7 +1465,7 @@ jobs:
               "run_embedded_mutation_fixtures(embedded_source)",
               "run_live_scroll_menu_target_fixture(embedded_source)",
               "scroll-provider-deadline-forwarding=PASS; ",
-              "scroll-deadline-mutations=2/2; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+              "scroll-deadline-mutations=2/2; snapshot-handoff-mutations=4/4; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
               "from startup_foreground_policy import (",
               "run_startup_foreground_fixtures()",
               "def wait_for_start_page_until_ready(deadline):",
