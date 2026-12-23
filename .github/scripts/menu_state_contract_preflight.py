@@ -1255,7 +1255,11 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
                 "warm-owner forwarding mutation expected two exclusive ui_tree branches "
                 "and one exact prior-root argument"
             )
-        keywords[0].arg = "removed_previous_snapshot_root"
+        owner_keyword = keywords[0]
+        owner_calls = [call for call in calls if owner_keyword in call.keywords]
+        if len(owner_calls) != 1:
+            raise AssertionError("warm-owner forwarding mutation could not isolate the warm ui_tree branch")
+        owner_calls[0].keywords.remove(owner_keyword)
 
     elif kind == "warm-owner-cold-route-forwarding":
         route_test = ast.parse("observation_deadline is None", mode="eval").body
