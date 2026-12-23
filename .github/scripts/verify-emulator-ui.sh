@@ -11815,7 +11815,7 @@ def _test_ui_observation_budget_1071():
     mutated_owner_probe_hidden_retry_side_call = mutate_exactly_once(
         fallback_member,
         "owner_result = bounded_adb_command(",
-        "adb([\"shell\", \"dumpsys\", \"activity\", \"activities\"], timeout=owner_timeout)\n            owner_result = bounded_adb_command (",
+        "adb([\"shell\", \"dumpsys\", \"activity\", \"activities\"], timeout=owner_timeout)\n                owner_result = bounded_adb_command (",
         "Owner probe hidden ADB side retry",
     )
     require_mutation_rejected_by(
