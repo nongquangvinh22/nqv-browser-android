@@ -171,7 +171,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "val measurementReady = animationLayoutReady && layoutStable",
         "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
         "if (!measurementReady)",
-        "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
+        "scroll.postOnAnimation(this)",
         "measureMenuGeometry()",
     )
     if any(token not in scheduler_block for token in required_scheduler):
@@ -198,7 +198,8 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     if min(settle_positions) < 0 or not all(left < right for left, right in zip(settle_positions, settle_positions[1:])):
         return "window_layout_initial_observation"
     if (
-        "menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }" not in method
+        "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }" not in method
+        or "scroll.removeCallbacks(pendingSettle!!)" not in method
         or "menuGeometrySettleRunnable = null" not in method
         or "menuGeometryDeadlineUptimeMs = now + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS" not in method
         or "phase=initial-layout-or-correction" not in method
@@ -579,6 +580,7 @@ def classify(
         "assertFalse(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = false))",
         "assertTrue(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = true))",
         "initialGeometrySettleStopsAtDeadline",
+        "initialGeometrySecondFrameMustArriveBeforeOriginalDeadline",
         "animationCompletionPrioritizesPendingSettleOnlyWhenPending",
         "shouldPrioritizeInitialGeometrySettle(",
         "menuRejectsFifteenPixelDockOverlapAndAddsExactMeasuredSheetInset",
@@ -760,8 +762,16 @@ def run_fixtures() -> None:
          "menuGeometryAnimatorHandle?.setListener(null)",
          "Unit", "scroll_inset_layout_bounded_retry"),
         ("remove-settle-runnable-cleanup", main_source,
-         "menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }",
+         "menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }",
          "Unit", "window_layout_initial_observation"),
+        ("replace-frame-cadence-with-handler-post", main_source,
+         "scroll.postOnAnimation(this)",
+         "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
+         "window_layout_initial_observation"),
+        ("remove-view-owned-animation-callback-cleanup", main_source,
+         "scroll.removeCallbacks(pendingSettle!!)",
+         "uiHandler.removeCallbacks(pendingSettle!!)",
+         "window_layout_initial_observation"),
         ("remove-observer-liveness-guard", main_source,
          OBSERVER_ALIVE_GUARD, "if (observer.isAlive) {", "scroll_inset_layout_sync"),
         ("bypass-checked-view-tree-observer", main_source,

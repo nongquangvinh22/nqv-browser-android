@@ -130,6 +130,14 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun initialGeometrySecondFrameMustArriveBeforeOriginalDeadline() {
+        assertTrue(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_483, 1_500, false))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_500, 1_500, false))
+        assertFalse(MenuScrollLayoutPolicy.hasStableInitialGeometry("bounds-A", "bounds-A", 0))
+        assertTrue(MenuScrollLayoutPolicy.hasStableInitialGeometry("bounds-A", "bounds-A", 1))
+    }
+
+    @Test
     fun animationCompletionPrioritizesPendingSettleOnlyWhenPending() {
         assertFalse(MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(
             animationFinished = false, settleRunnablePending = true

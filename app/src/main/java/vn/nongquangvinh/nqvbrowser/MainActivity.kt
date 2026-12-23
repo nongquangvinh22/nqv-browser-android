@@ -11246,7 +11246,7 @@ open class MainActivity : android.app.Activity() {
             menuGeometryDeadlineRunnable = null
             menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometryScrollInsetRunnable = null
-            menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }
+            menuGeometrySettleRunnable?.let { scroll.removeCallbacks(it); uiHandler.removeCallbacks(it) }
             menuGeometrySettleRunnable = null
             // Clear the listener before cancellation so a disposed Dialog cannot re-enter settlement.
             menuGeometryAnimatorHandle?.setListener(null)
@@ -11943,6 +11943,14 @@ open class MainActivity : android.app.Activity() {
                         currentSignature = currentLayoutSignature,
                         stableSamples = menuGeometryStableLayoutSamples
                     )
+                    if (currentLayoutSignature != null) {
+                        android.util.Log.d(
+                            "NQV-Menu",
+                            "MENU_LAYOUT_SAMPLE|source=$source|elapsedMs=$elapsedMs|" +
+                                "layoutReady=$layoutReady|animationFinished=$menuGeometryAnimationFinished|" +
+                                "signatureHash=${currentLayoutSignature.hashCode()}"
+                        )
+                    }
                     if (currentLayoutSignature != null &&
                         currentLayoutSignature == menuGeometryPreviousStableLayoutSignature
                     ) {
@@ -11980,7 +11988,9 @@ open class MainActivity : android.app.Activity() {
                             )
                             return
                         }
-                        uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))
+                        // Use the View frame queue so each stability sample follows actual frame cadence.
+                    // The absolute 1,500ms uptime deadline remains unchanged and independently enforced.
+                    scroll.postOnAnimation(this)
                         return
                     }
                     menuGeometrySettleRunnable = null
@@ -12012,6 +12022,7 @@ open class MainActivity : android.app.Activity() {
                         settleRunnablePending = pendingSettle != null
                     )
                 ) {
+                    scroll.removeCallbacks(pendingSettle!!)
                     uiHandler.removeCallbacks(pendingSettle!!)
                     menuGeometrySettleRunnable = null
                 }
