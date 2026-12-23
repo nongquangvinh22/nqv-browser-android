@@ -393,13 +393,19 @@ def contract(source: str) -> tuple[str, ...]:
         and isinstance(keyword.value.comparators[0], ast.Constant)
         and keyword.value.comparators[0].value is None
     ]
+    # Keep transition-provider policy diagnostics separate from warm-owner
+    # identity: planner mutations must not be misreported as owner handoff faults.
     if (
-        len(planner_calls) != 1 or len(planner_calls[0].args) != 1
+        len(planner_calls) != 1
+        or len(planner_calls[0].args) != 1
         or not named(planner_calls[0].args[0], "transition_remaining")
-        or len(warm_owner_keywords) != 1
-        or any(isinstance(node, ast.Call) and named(node.func, "ui_observation_plan")
-               for node in ast.walk(ui_tree))
+        or any(
+            isinstance(node, ast.Call) and named(node.func, "ui_observation_plan")
+            for node in ast.walk(ui_tree)
+        )
     ):
+        return ("menu-transition-ui-automator-not-allowed",)
+    if len(warm_owner_keywords) != 1:
         return ("menu-warm-snapshot-owner-not-forwarded",)
     # This assignment lives inside ui_tree's fallback try-suite. Walk the whole
     # function AST rather than only its top-level body, or a valid nested owner
@@ -1793,7 +1799,7 @@ def expect_rejected(
         )
 
 
-def run_embedded_mutation_fixtures(source: str) -> None:
+def run_embedded_mutation_fixtures(source: str) -> int:
     """Run identical live-AST mutations in preflight and emulator acceptance."""
     mutations = (
         ("menu_state_observation", "title-only", "menu-title-only-marker-not-forwarded"),
@@ -1848,6 +1854,11 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("_scroll_progress_update", "progress-signature-target",
          "menu-scroll-progress-signature-mismatch"),
     )
+    if len(mutations) != 31:
+        raise AssertionError(
+            "embedded menu AST mutation matrix must remain exactly 31: "
+            + str(len(mutations))
+        )
     for function_name, kind, expected_reason in mutations:
         expect_rejected(
             source, function_name, kind, expected_reason,
@@ -1896,6 +1907,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         expected = "menu-unknown-stagnation-helper-not-imported"
         if not any(reason.startswith(expected) for reason in observed):
             raise AssertionError(label + " escaped the menu helper binding contract; observed=" + repr(observed))
+
+    return len(mutations)
 
 
 def run_live_scroll_menu_target_fixture(source: str) -> None:
@@ -4227,7 +4240,7 @@ def main() -> None:
     run_menu_action_accessibility_target_mutations(embedded)
     run_menu_action_accessibility_target_fixtures(embedded)
     run_destination_dispatch_contract_mutations(embedded)
-    run_embedded_mutation_fixtures(embedded)
+    embedded_mutation_count = run_embedded_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
     run_menu_snapshot_source_transition_fixture(embedded)
 
@@ -4252,7 +4265,7 @@ def main() -> None:
         "[preflight][menu-state-contract] PASS live-classifier-title-only-mutation; "
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
-        f"AST-mutations=20/20; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
+        f"AST-mutations={embedded_mutation_count}/{embedded_mutation_count}; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
         "all-menu-action-dispatch-labels=PASS; accessibility-label-aliases=PASS; dynamic-status=PASS; "
         "fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "

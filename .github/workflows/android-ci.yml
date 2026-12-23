@@ -1999,6 +1999,10 @@ jobs:
               "menu-scroll-initial-snapshot-deadline-not-forwarded",
               "menu-scroll-poll-deadline-not-forwarded",
               "menu-warm-snapshot-owner-not-forwarded",
+              "planner_calls = [",
+              "len(planner_calls[0].args) != 1",
+              "menu-transition-ui-automator-not-allowed",
+              "len(warm_owner_keywords) != 1",
               "observer_route_guards = [",
               "expected_observer_cold_route_call",
               "expected_observer_warm_route_call",
@@ -2041,7 +2045,7 @@ jobs:
               "def normal_profile_home_restore_contract_violations(source: str)",
               "def run_normal_profile_home_restore_mutations(source: str)",
               "normal-profile-home-restore-mutations=4/4",
-              'f"AST-mutations=20/20; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "',
+              'f"AST-mutations={embedded_mutation_count}/{embedded_mutation_count}; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "',
               '"scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "',
               "run_live_scroll_menu_target_fixture(embedded)",
           )
@@ -2220,6 +2224,35 @@ jobs:
               raise SystemExit(
                   "Warm menu owner route mutations are missing, duplicated, or misbound: "
                   + repr(actual_warm_owner_mutations)
+              )
+          expected_planner_mutations = {
+              ("planner-grace", "menu-transition-ui-automator-not-allowed"),
+              ("planner-reserve", "menu-transition-ui-automator-not-allowed"),
+              ("planner-route", "menu-transition-ui-automator-not-allowed"),
+          }
+          expected_planner_labels = {
+              name for name, _ in expected_planner_mutations
+          }
+          actual_planner_mutations = [
+              (entry.elts[1].value, entry.elts[2].value)
+              for entry in scroll_mutation_entries
+              if (
+                  isinstance(entry, ast.Tuple)
+                  and len(entry.elts) == 3
+                  and isinstance(entry.elts[0], ast.Constant)
+                  and entry.elts[0].value == "ui_tree"
+                  and isinstance(entry.elts[1], ast.Constant)
+                  and entry.elts[1].value in expected_planner_labels
+                  and isinstance(entry.elts[2], ast.Constant)
+              )
+          ]
+          if (
+              len(actual_planner_mutations) != 3
+              or set(actual_planner_mutations) != expected_planner_mutations
+          ):
+              raise SystemExit(
+                  "Menu transition planner mutations are missing, duplicated, or misbound: "
+                  + repr(actual_planner_mutations)
               )
           lines = source.splitlines()
           starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
