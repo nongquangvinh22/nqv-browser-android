@@ -311,36 +311,13 @@ def contract(source: str) -> tuple[str, ...]:
     if len(ensure_wait_calls) != 3 or len(ensure_wait_deadline_calls) != 3:
         return ("menu-ensure-open-poll-deadline-not-forwarded",)
 
-    # Validate the partial-snapshot poll path structurally. ast.unparse() rewrites
-    # string quoting, so source-substring checks can misclassify unrelated mutations.
-    scroll_ui_calls = [
-        node for node in ast.walk(scroll)
-        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
-    ]
-    scroll_ui_deadline_calls = [
-        call for call in scroll_ui_calls
-        if any(
-            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
-            for keyword in call.keywords
-        )
-    ]
-    if len(scroll_ui_calls) != 2 or len(scroll_ui_deadline_calls) != 2:
-        return ("menu-scroll-initial-snapshot-deadline-not-forwarded",)
-
+    # Validate partial-snapshot polling before the newer deadline-forwarding
+    # checks. This preserves the mutation's most specific diagnostic: removing
+    # the poller must report the missing poll path, not the downstream deadline.
     poll_calls = [
         node for node in ast.walk(scroll)
         if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
     ]
-    scroll_poll_deadline_calls = [
-        call for call in poll_calls
-        if any(
-            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
-            for keyword in call.keywords
-        )
-    ]
-    if len(poll_calls) != 2 or len(scroll_poll_deadline_calls) != 2:
-        return ("menu-scroll-poll-deadline-not-forwarded",)
-
     stable_closed_guards = [
         node for node in ast.walk(scroll)
         if isinstance(node, ast.If)
@@ -358,6 +335,30 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(poll_calls) != 2 or not stable_closed_guards or naive_menu_checks:
         return ("menu-transition-partial-snapshot-not-polled",)
+
+    scroll_ui_calls = [
+        node for node in ast.walk(scroll)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ]
+    scroll_ui_deadline_calls = [
+        call for call in scroll_ui_calls
+        if any(
+            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+            for keyword in call.keywords
+        )
+    ]
+    if len(scroll_ui_calls) != 2 or len(scroll_ui_deadline_calls) != 2:
+        return ("menu-scroll-initial-snapshot-deadline-not-forwarded",)
+
+    scroll_poll_deadline_calls = [
+        call for call in poll_calls
+        if any(
+            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+            for keyword in call.keywords
+        )
+    ]
+    if len(scroll_poll_deadline_calls) != 2:
+        return ("menu-scroll-poll-deadline-not-forwarded",)
     tap_action = defs["tap_menu_action"]
     destination_calls = [
         node for node in ast.walk(tap_action)

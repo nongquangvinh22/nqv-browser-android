@@ -324,6 +324,7 @@ from menu_state_observation_policy import menu_unknown_stagnation_outcome
 from menu_state_contract_preflight import (
     contract as menu_transition_contract_violations,
     run_embedded_mutation_fixtures,
+    run_live_scroll_menu_target_fixture,
 )
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
 from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
@@ -16774,11 +16775,13 @@ def _test_menu_state_observation_hierarchy_fixtures():
         )
 
     run_embedded_mutation_fixtures(embedded_source)
+    run_live_scroll_menu_target_fixture(embedded_source)
 
     print(
         "[acceptance][menu-transition-observation-contract] PASS local-deadline-forwarding; "
         "10.0s/8.75s/5.50s app-owned-direct; no UIAutomator deadline consumption; "
-        "5.499s/2.096s fail-closed; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+        "5.499s/2.096s fail-closed; scroll-provider-deadline-forwarding=PASS; "
+        "scroll-deadline-mutations=2/2; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
         flush=True,
     )
 

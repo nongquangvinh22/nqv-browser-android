@@ -1463,7 +1463,9 @@ jobs:
               "observation_deadline=menu_deadline",
               "from menu_state_contract_preflight import (",
               "run_embedded_mutation_fixtures(embedded_source)",
-              "AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+              "run_live_scroll_menu_target_fixture(embedded_source)",
+              "scroll-provider-deadline-forwarding=PASS; ",
+              "scroll-deadline-mutations=2/2; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
               "from startup_foreground_policy import (",
               "run_startup_foreground_fixtures()",
               "def wait_for_start_page_until_ready(deadline):",
@@ -1996,6 +1998,19 @@ jobs:
               'elif mutation == "baseline-reader-assignment":',
               "mutations=8/8",
               "mutations=12/12",
+              "scroll_ui_deadline_calls = [",
+              "scroll_poll_deadline_calls = [",
+              "menu-scroll-initial-snapshot-deadline-not-forwarded",
+              "menu-scroll-poll-deadline-not-forwarded",
+              '"scroll-initial-deadline-forwarding"',
+              '"scroll-poll-deadline-forwarding"',
+              "def run_live_scroll_menu_target_fixture(source: str) -> None:",
+              '"observation_deadline": observation_deadline,',
+              'or wait_calls[0]["observation_deadline"] != 123.0',
+              "same-provider initial/poll deadline=123.0 result=PASS",
+              'f"AST-mutations=20/20; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "',
+              '"scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "',
+              "run_live_scroll_menu_target_fixture(embedded)",
           )
           missing_menu_route_preflight = [
               item for item in menu_route_preflight_required
@@ -2046,6 +2061,64 @@ jobs:
               raise SystemExit(
                   "Menu-route AST baseline mutation calls are incomplete or duplicated: "
                   + repr(actual_baseline_mutation_kinds)
+              )
+
+          scroll_mutation_helpers = [
+              node for node in menu_route_preflight_tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "run_embedded_mutation_fixtures"
+          ]
+          if len(scroll_mutation_helpers) != 1:
+              raise SystemExit(
+                  "Menu-scroll AST mutation helper must be unique: "
+                  + str(len(scroll_mutation_helpers))
+              )
+          scroll_mutation_assignments = [
+              node for node in scroll_mutation_helpers[0].body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "mutations" for target in node.targets)
+              and isinstance(node.value, ast.Tuple)
+          ]
+          if len(scroll_mutation_assignments) != 1:
+              raise SystemExit(
+                  "Menu-scroll mutation matrix must have one literal tuple: "
+                  + str(len(scroll_mutation_assignments))
+              )
+          scroll_mutation_entries = scroll_mutation_assignments[0].value.elts
+          if len(scroll_mutation_entries) != 20:
+              raise SystemExit(
+                  "Menu-scroll AST mutation count must remain exactly 20: "
+                  + str(len(scroll_mutation_entries))
+              )
+          expected_scroll_deadline_mutations = {
+              (
+                  "scroll-initial-deadline-forwarding",
+                  "menu-scroll-initial-snapshot-deadline-not-forwarded",
+              ),
+              (
+                  "scroll-poll-deadline-forwarding",
+                  "menu-scroll-poll-deadline-not-forwarded",
+              ),
+          }
+          actual_scroll_deadline_mutations = [
+              (entry.elts[1].value, entry.elts[2].value)
+              for entry in scroll_mutation_entries
+              if (
+                  isinstance(entry, ast.Tuple)
+                  and len(entry.elts) == 3
+                  and isinstance(entry.elts[0], ast.Constant)
+                  and entry.elts[0].value == "scroll_menu_until_visible"
+                  and isinstance(entry.elts[1], ast.Constant)
+                  and isinstance(entry.elts[2], ast.Constant)
+              )
+          ]
+          if (
+              len(actual_scroll_deadline_mutations) != 2
+              or set(actual_scroll_deadline_mutations) != expected_scroll_deadline_mutations
+          ):
+              raise SystemExit(
+                  "Menu-scroll deadline mutations are missing, duplicated, or misbound: "
+                  + repr(actual_scroll_deadline_mutations)
               )
           lines = source.splitlines()
           starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
