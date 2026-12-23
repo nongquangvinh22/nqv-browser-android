@@ -11,7 +11,9 @@ MAIN = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
 POLICY = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt")
 TESTS = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicyTest.kt")
 PY_POLICY = Path(".github/scripts/menu_scroll_policy.py")
-LISTENER_CALLSITE = "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)"
+OBSERVER_ACQUIRE_CALLSITE = "val observer = dialogDecor.viewTreeObserver"
+OBSERVER_ALIVE_GUARD = "if (!observer.isAlive) {"
+LISTENER_CALLSITE = "observer.addOnGlobalLayoutListener(layoutListener)"
 MISPLACED_SOURCES = (
     Path("app/src/main/java/vn/nongquangvinh22/nqvbrowser/MainActivity.kt"),
     Path("app/src/main/java/vn/nongquangvinh22/nqvbrowser/MenuScrollLayoutPolicy.kt"),
@@ -322,6 +324,8 @@ def classify(
     sheet_layout_anchor = "sheet.requestLayout()"
     counts = (
         method.count(branch_anchor),
+        method.count(OBSERVER_ACQUIRE_CALLSITE),
+        method.count(OBSERVER_ALIVE_GUARD),
         method.count(object_anchor),
         method.count(LISTENER_CALLSITE),
         method.count(sheet_padding_anchor),
@@ -329,15 +333,24 @@ def classify(
     )
     positions = (
         method.find(branch_anchor),
+        method.find(OBSERVER_ACQUIRE_CALLSITE),
+        method.find(OBSERVER_ALIVE_GUARD),
         method.find(object_anchor),
         method.find(LISTENER_CALLSITE),
         method.find(sheet_padding_anchor),
         method.find(sheet_layout_anchor),
     )
-    sheet_padding_value = method.find("adjustedSheetBottomPaddingPx", positions[3])
-    scroll_layout_request = method.find("scroll.requestLayout()", positions[4])
+    observer_guard_end = method.find("val beforeScrollBottomPx", positions[2])
+    observer_guard_block = (
+        method[positions[2]:observer_guard_end]
+        if observer_guard_end > positions[2] else ""
+    )
+    observer_store = method.find("menuGeometryLayoutObserver = observer", positions[3])
+    listener_store = method.find("menuGeometryLayoutListener = layoutListener", positions[3])
+    sheet_padding_value = method.find("adjustedSheetBottomPaddingPx", positions[5])
+    scroll_layout_request = method.find("scroll.requestLayout()", positions[6])
     request_layout = method.find("dialogDecor.requestLayout()", scroll_layout_request)
-    callback = method.find("override fun onGlobalLayout()", positions[1])
+    callback = method.find("override fun onGlobalLayout()", positions[3])
     pending_scheduler_start = method.find("menuGeometryScrollInsetRecheckScheduler = fun(")
     pending_scheduler_end = method.find(
         "fun scheduleMenuGeometryMeasurement(source: String)", pending_scheduler_start
@@ -357,18 +370,25 @@ def classify(
         "MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(", remeasure
     )
     pending_scheduler = method.find("retryScheduler.invoke(", pending_observation)
-    terminal_failure = method.find(
-        'failMenuGeometryObservation("scroll-inset-layout-stale-or-dock-moved"', pending_scheduler
+    terminal_failure = method.find("failMenuGeometryObservation(", pending_scheduler)
+    terminal_failure_reason = method.find(
+        '"scroll-inset-layout-stale-or-dock-moved"', terminal_failure
     )
     if counts[0] != 1:
         return "scroll_inset_layout_bounded_retry"
     if (
-        counts[1:] != (1, 1, 1, 1)
+        counts[1:] != (1, 1, 1, 1, 1, 1)
         or min(positions) < 0
         or not all(left < right for left, right in zip(positions, positions[1:]))
-        or sheet_padding_value <= positions[3]
-        or sheet_padding_value >= positions[4]
-        or scroll_layout_request <= positions[4]
+        or observer_guard_end <= positions[2]
+        or "scroll-inset-layout-observer-unavailable" not in observer_guard_block
+        or "failMenuGeometryObservation(" not in observer_guard_block
+        or "return" not in observer_guard_block
+        or observer_store <= positions[3] or observer_store >= positions[4]
+        or listener_store <= positions[3] or listener_store >= positions[4]
+        or sheet_padding_value <= positions[5]
+        or sheet_padding_value >= positions[6]
+        or scroll_layout_request <= positions[6]
         or request_layout <= scroll_layout_request
         or "params.y = adjustedSheetBottomPaddingPx.toInt()" in method
         or "window.attributes = params" in method
@@ -378,7 +398,9 @@ def classify(
         or pending_observation <= remeasure
         or pending_scheduler <= pending_observation
         or terminal_failure <= pending_scheduler
-        or pending_scheduler_start <= terminal_failure
+        or terminal_failure_reason <= terminal_failure
+        or pending_scheduler_start <= terminal_failure_reason
+        or "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)" in method
         or "menuGeometryLayoutObserver = observer" not in method
         or "menuGeometryLayoutListener = layoutListener" not in method
         or "observer.removeOnGlobalLayoutListener(listener)" not in method
@@ -701,6 +723,11 @@ def run_fixtures() -> None:
         ("remove-settle-runnable-cleanup", main_source,
          "menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }",
          "Unit", "window_layout_initial_observation"),
+        ("remove-observer-liveness-guard", main_source,
+         OBSERVER_ALIVE_GUARD, "if (observer.isAlive) {", "scroll_inset_layout_sync"),
+        ("bypass-checked-view-tree-observer", main_source,
+         LISTENER_CALLSITE, "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)",
+         "scroll_inset_layout_sync"),
         ("remove-global-layout-listener", main_source,
          LISTENER_CALLSITE, "dialogDecor.post { measureMenuGeometry() }", "scroll_inset_layout_sync"),
         ("register-after-sheet-padding", main_source,
@@ -790,7 +817,7 @@ def run_fixtures() -> None:
                 + "; actual=" + repr(actual)
             )
     print(
-        "PASS: one dynamic per-correction listener callsite/order; measured ScrollView inset and post-layout proof; "
+        "PASS: one live checked ViewTreeObserver, same-observer registration and pre-layout ordering; measured ScrollView inset and post-layout proof; "
         "4 attempts/1,500ms; animation-end settle priority without deadline reset; closed deadline diagnostic; "
         "exact layout/animation-start/animation-end gate bindings; requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
         + str(len(mutations)) + " exact-reason mutations",

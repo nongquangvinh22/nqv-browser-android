@@ -171,8 +171,11 @@ def main() -> None:
         "fun failMenuGeometryObservation(reason: String, details: String)",
         "MenuScrollLayoutPolicy.canAttemptScrollBottomInset(",
         "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(",
+        "val observer = dialogDecor.viewTreeObserver",
+        "if (!observer.isAlive) {",
+        "scroll-inset-layout-observer-unavailable",
         "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
-        "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)",
+        "observer.addOnGlobalLayoutListener(layoutListener)",
         "MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(",
         "sheet.setPadding(",
         "adjustedSheetBottomPaddingPx",
@@ -212,9 +215,20 @@ def main() -> None:
     correction_branch_index = menu_method.find(
         "if (additionalInsetPx > 0 &&", geometry_measure_index
     )
+    observer_acquire_index = menu_method.find(
+        "val observer = dialogDecor.viewTreeObserver", correction_branch_index
+    )
+    observer_alive_guard_index = menu_method.find(
+        "if (!observer.isAlive) {", observer_acquire_index
+    )
+    observer_guard_end_index = menu_method.find("val beforeScrollBottomPx", observer_alive_guard_index)
+    observer_guard_block = (
+        menu_method[observer_alive_guard_index:observer_guard_end_index]
+        if observer_guard_end_index > observer_alive_guard_index else ""
+    )
     listener_object_index = menu_method.find(
         "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
-        correction_branch_index,
+        observer_guard_end_index,
     )
     callback_index = menu_method.find("override fun onGlobalLayout()", listener_object_index)
     callback_remove_index = menu_method.find("removeMenuGeometryLayoutListener()", callback_index)
@@ -222,8 +236,10 @@ def main() -> None:
         "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(", callback_index
     )
     callback_remeasure_index = menu_method.find("measureMenuGeometry()", callback_proof_index)
+    observer_store_index = menu_method.find("menuGeometryLayoutObserver = observer", listener_object_index)
+    listener_store_index = menu_method.find("menuGeometryLayoutListener = layoutListener", listener_object_index)
     listener_registration_index = menu_method.find(
-        "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)", listener_object_index
+        "observer.addOnGlobalLayoutListener(layoutListener)", listener_object_index
     )
     sheet_padding_index = menu_method.find("sheet.setPadding(", listener_registration_index)
     sheet_padding_value_index = menu_method.find("adjustedSheetBottomPaddingPx", sheet_padding_index)
@@ -241,19 +257,23 @@ def main() -> None:
     )
     if min(
         window_layout_index, measure_function_index, geometry_measure_index, correction_branch_index,
+        observer_acquire_index, observer_alive_guard_index, observer_guard_end_index,
         listener_object_index, callback_index, callback_remove_index, callback_proof_index,
-        callback_remeasure_index, listener_registration_index, sheet_padding_index, sheet_padding_value_index,
+        callback_remeasure_index, observer_store_index, listener_store_index,
+        listener_registration_index, sheet_padding_index, sheet_padding_value_index,
         sheet_layout_index, scroll_layout_index, request_layout_index, geometry_log_index, invalid_branch_index, invalid_log_index
     ) < 0:
         fail("menu geometry must have a live measured ScrollView inset correction and a fresh decor-layout proof")
     if not (
         window_layout_index < measure_function_index < geometry_measure_index < correction_branch_index
+        < observer_acquire_index < observer_alive_guard_index < observer_guard_end_index
         < listener_object_index < callback_index < callback_remove_index < callback_proof_index
-        < callback_remeasure_index < listener_registration_index < sheet_padding_index
+        < callback_remeasure_index < observer_store_index < listener_store_index
+        < listener_registration_index < sheet_padding_index
         < sheet_padding_value_index < sheet_layout_index < scroll_layout_index < request_layout_index < geometry_log_index
         < invalid_branch_index < invalid_log_index
     ):
-        fail("menu listener callback/register/sheet-padding/layout/fresh-measure ordering is invalid")
+        fail("menu checked-observer acquisition/liveness/store/register/sheet-padding/fresh-measure ordering is invalid")
     if "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method or "window.attributes = params" in menu_method:
         fail("menu measured correction must not fall back to WindowManager y-offset writes")
     # All three initial-observation entry points converge on one idempotent,
@@ -476,8 +496,16 @@ def main() -> None:
                 ),
             })
         )
-    if menu_method.count("dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)") != 1:
-        fail("menu must use one dynamic per-correction global-layout registration callsite")
+    if (
+        "scroll-inset-layout-observer-unavailable" not in observer_guard_block
+        or "failMenuGeometryObservation(" not in observer_guard_block
+        or "return" not in observer_guard_block
+    ):
+        fail("menu must fail closed when the exact ViewTreeObserver is not alive")
+    if menu_method.count("observer.addOnGlobalLayoutListener(layoutListener)") != 1:
+        fail("menu must register one per-correction listener on the exact checked ViewTreeObserver")
+    if "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)" in menu_method:
+        fail("menu must not fetch a different ViewTreeObserver at registration")
     if menu_method.count("MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(") != 1:
         fail("menu Dialog must calculate one exact measured ScrollView inset correction")
     if "scroll.post menuMeasure@{" in menu_method:

@@ -11738,7 +11738,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 menuGeometryLayoutObserver = observer
                 menuGeometryLayoutListener = layoutListener
-                dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+                observer.addOnGlobalLayoutListener(layoutListener)
                 menuGeometryCorrectionCount += 1
                 sheet.setPadding(
                     sheet.paddingLeft,
