@@ -4627,7 +4627,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=28/28 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=29/29 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )

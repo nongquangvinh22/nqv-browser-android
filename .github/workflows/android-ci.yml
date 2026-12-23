@@ -1821,8 +1821,8 @@ jobs:
               "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
               "fast-Activity-transition-poll=11/12",
               "persistent-no-owner-fail-closed",
-              "len(policy_mutations_rejected) != 28",
-              "policy-mutations=28/28 exact-live-policy-match/correct-contract-rejection;",
+              "len(policy_mutations_rejected) != 29",
+              "policy-mutations=29/29 exact-live-policy-match/correct-contract-rejection;",
               "app_view_snapshot_progress_timeout(legacy_menu_progress_remaining) is None",
           )
           menu_state_policy = Path(".github/scripts/menu_state_observation_policy.py").read_text(encoding="utf-8")
