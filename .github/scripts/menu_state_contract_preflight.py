@@ -1362,17 +1362,25 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         ).body
 
     elif kind == "warm-snapshot-root-forwarding":
-        calls = [
-            node for node in ast.walk(function)
-            if isinstance(node, ast.Call) and named(node.func, "application_ui_tree_snapshot")
+        # ui_tree also defines nested app-owned callbacks for YouTube and Google
+        # Suggest. Select the one warm-owner handoff by its argument binding,
+        # not by the total number of application_ui_tree_snapshot callsites.
+        owner_handoffs = [
+            (call, keyword)
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and named(node.func, "application_ui_tree_snapshot")
+            for keyword in node.keywords
+            if keyword.arg == "previous_snapshot_root"
+            and named(keyword.value, "warm_snapshot_root")
         ]
-        keywords = [
-            keyword for call in calls for keyword in call.keywords
-            if keyword.arg == "previous_snapshot_root" and named(keyword.value, "warm_snapshot_root")
-        ]
-        if len(calls) != 1 or len(keywords) != 1:
-            raise AssertionError("warm snapshot forwarding mutation expected one exact owner handoff")
-        keywords[0].value = ast.Constant(value=None)
+        if len(owner_handoffs) != 1:
+            raise AssertionError(
+                "warm snapshot forwarding mutation expected one exact warm-owner argument binding; "
+                + "found " + str(len(owner_handoffs))
+            )
+        _, owner_keyword = owner_handoffs[0]
+        owner_keyword.value = ast.Constant(value=None)
 
     elif kind == "warm-identity-validation":
         calls = [
