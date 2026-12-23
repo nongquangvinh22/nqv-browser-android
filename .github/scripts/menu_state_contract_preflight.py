@@ -2533,12 +2533,154 @@ def run_menu_destination_snapshot_handoff_fixtures(source: str) -> None:
     )
 
 
+
+def settings_home_return_contract_violations(source: str) -> tuple[str, ...]:
+    """Require same-tab navigation evidence plus a fresh app-owned home DOM after Back."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("settings-home-return-syntax:" + str(error),)
+    try:
+        navigation_helper = _function(tree, "settings_home_navigation_matches")
+        return_helper = _function(tree, "settings_home_return_is_active")
+    except AssertionError as error:
+        return ("settings-home-return-helper-missing:" + str(error),)
+    if [arg.arg for arg in navigation_helper.args.args] != ["snapshot", "expected_tab_id"]:
+        return ("settings-home-navigation-helper-signature",)
+    if [arg.arg for arg in return_helper.args.args] != ["snapshot", "root", "expected_tab_id"]:
+        return ("settings-home-return-helper-signature",)
+
+    navigation_source = ast.get_source_segment(source, navigation_helper) or ""
+    navigation_requirements = (
+        ('snapshot.get("tabId") == expected_tab_id', "settings-home-return-tab-identity"),
+        ('snapshot.get("pageKind") == "home"', "settings-home-return-page-kind"),
+        ('snapshot.get("privateMode") is False', "settings-home-return-normal-profile"),
+        ('snapshot.get("activity") == "MainActivity"', "settings-home-return-main-activity"),
+        ('snapshot.get("activityResumed") is True', "settings-home-return-resumed"),
+        ('snapshot.get("activityForeground") is True', "settings-home-return-foreground"),
+        ('snapshot.get("dockPageVisible") is False', "settings-home-return-dock-closed"),
+        ('snapshot.get("chromeVisible") is True', "settings-home-return-chrome-visible"),
+        ('snapshot.get("addressVisible") is True', "settings-home-return-address-visible"),
+        ('snapshot.get("modalKinds") == []', "settings-home-return-no-modal"),
+    )
+    missing_navigation = [reason for expression, reason in navigation_requirements if expression not in navigation_source]
+    if missing_navigation:
+        return tuple(missing_navigation)
+
+    return_source = ast.get_source_segment(source, return_helper) or ""
+    return_requirements = (
+        ("settings_home_navigation_matches(snapshot, expected_tab_id)", "settings-home-return-navigation-owner"),
+        ('root.attrib.get("source") == "app-native-view-plus-webview-dom"', "settings-home-return-app-owned-source"),
+        ("start_page_is_active(root)", "settings-home-return-start-page-markers"),
+    )
+    missing_return = [reason for expression, reason in return_requirements if expression not in return_source]
+    if missing_return:
+        return tuple(missing_return)
+
+    origin_snapshot = 'settings_origin_snapshot = request_app_navigation_snapshot(timeout=3.0)'
+    origin_tab = 'settings_origin_tab_id = str(settings_origin_snapshot.get("tabId") or "")'
+    origin_guard = 'settings_home_navigation_matches(settings_origin_snapshot, settings_origin_tab_id)'
+    menu_press = 'capture_pointer_press("Menu NQV Browser", "47-native-toolbar-liquid-touch-pressed.png")'
+    if not all(item in source for item in (origin_snapshot, origin_tab, origin_guard, menu_press)):
+        return ("settings-home-origin-tab-capture-missing",)
+    if not (
+        source.index(origin_snapshot) < source.index(menu_press)
+        and source.index(origin_tab) < source.index(menu_press)
+        and source.index(origin_guard) < source.index(menu_press)
+    ):
+        return ("settings-home-origin-tab-must-precede-menu",)
+
+    back_anchor = 'adb("shell", "input", "keyevent", "4")\nhome_deadline = time.monotonic() + 15.0'
+    if source.count(back_anchor) != 1:
+        return ("settings-home-return-original-15s-deadline-required",)
+    back_start = source.index(back_anchor)
+    back_end = source.find('capture("49-settings-dismissed.png")', back_start)
+    if back_end <= back_start:
+        return ("settings-home-return-post-back-flow-missing",)
+    back_source = source[back_start:back_end]
+    back_requirements = (
+        ("home_after_settings_snapshot = request_app_navigation_snapshot(", "settings-home-return-navigation-snapshot"),
+        ("settings_home_navigation_matches(home_after_settings_snapshot, settings_origin_tab_id)", "settings-home-return-original-tab-check"),
+        ("home_after_settings_root = application_ui_tree_snapshot(", "settings-home-return-app-owned-snapshot-required"),
+        ('reason="settings-back-home-return"', "settings-home-return-reason-bound"),
+        ("require_web_dom=True", "settings-home-return-web-dom-required"),
+        ("settings_home_return_is_active(", "settings-home-return-final-postcondition"),
+        ("startup_page_marker_details(home_after_settings_root)", "settings-home-return-marker-diagnostics"),
+        ("[settings-back-home-return] FAIL ", "settings-home-return-log-diagnostics"),
+    )
+    missing_back = [reason for expression, reason in back_requirements if expression not in back_source]
+    if missing_back:
+        return tuple(missing_back)
+    return ()
+
+
+def run_startup_settings_return_mutations(source: str) -> None:
+    """Reject loss of original-tab, dock, owner, home-DOM, and bounded-deadline checks."""
+
+    def replace_function_text(function_name: str, original_text: str, mutated_text: str) -> str:
+        tree = ast.parse(source)
+        matches = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(matches) != 1:
+            raise AssertionError("expected one scoped helper " + function_name)
+        function = matches[0]
+        lines = source.splitlines(keepends=True)
+        start, end = function.lineno - 1, function.end_lineno
+        segment = "".join(lines[start:end])
+        if segment.count(original_text) != 1:
+            raise AssertionError(function_name + " mutation anchor count mismatch: " + original_text)
+        return "".join(lines[:start]) + segment.replace(original_text, mutated_text, 1) + "".join(lines[end:])
+
+    def replace_back_flow_text(original_text: str, mutated_text: str) -> str:
+        back_anchor = 'adb("shell", "input", "keyevent", "4")\nhome_deadline = time.monotonic() + 15.0'
+        start = source.index(back_anchor)
+        end = source.index('capture("49-settings-dismissed.png")', start)
+        region = source[start:end]
+        if region.count(original_text) != 1:
+            raise AssertionError("Settings Back flow mutation anchor count mismatch: " + original_text)
+        return source[:start] + region.replace(original_text, mutated_text, 1) + source[end:]
+
+    mutations = (
+        ("navigation", 'snapshot.get("tabId") == expected_tab_id', "True", "settings-home-return-tab-identity"),
+        ("navigation", 'snapshot.get("dockPageVisible") is False', "True", "settings-home-return-dock-closed"),
+        ("navigation", 'snapshot.get("modalKinds") == []', "True", "settings-home-return-no-modal"),
+        ("return", 'root.attrib.get("source") == "app-native-view-plus-webview-dom"', "True", "settings-home-return-app-owned-source"),
+        ("return", "start_page_is_active(root)", "True", "settings-home-return-start-page-markers"),
+        ("back", "require_web_dom=True", "require_web_dom=False", "settings-home-return-web-dom-required"),
+        ("back", 'home_after_settings_root = application_ui_tree_snapshot(', 'home_after_settings_root = ui_tree(', "settings-home-return-app-owned-snapshot-required"),
+        ("back", "home_deadline = time.monotonic() + 15.0", "home_deadline = time.monotonic() + 30.0", "settings-home-return-original-15s-deadline-required"),
+    )
+    for scope, original_text, mutated_text, expected_reason in mutations:
+        if scope == "navigation":
+            candidate = replace_function_text("settings_home_navigation_matches", original_text, mutated_text)
+        elif scope == "return":
+            candidate = replace_function_text("settings_home_return_is_active", original_text, mutated_text)
+        elif scope == "back":
+            candidate = replace_back_flow_text(original_text, mutated_text)
+        else:
+            raise AssertionError("unknown Settings Back mutation scope: " + scope)
+        observed = settings_home_return_contract_violations(candidate)
+        if expected_reason not in observed:
+            raise AssertionError(expected_reason + " escaped or failed for wrong reason: " + repr(observed))
+    print(
+        "[preflight][settings-back-home-mutations] PASS original-tab/dock/modal/owner/home-DOM; "
+        "fresh app-owned tree; same-tab navigation; unchanged 15s deadline; mutations=8/8",
+        flush=True,
+    )
+
+
 def startup_settings_pointer_flow_violations(source: str) -> tuple[str, ...]:
     """Require the startup Settings press capture to use the live measured menu target."""
     try:
         tree = ast.parse(source)
     except SyntaxError as error:
         return ("startup-settings-press-flow-syntax:" + str(error),)
+    settings_return_violations = settings_home_return_contract_violations(source)
+    if settings_return_violations:
+        return settings_return_violations
 
     def call_of(statement: ast.stmt, name: str) -> ast.Call | None:
         if (
@@ -2778,6 +2920,10 @@ def main() -> None:
     if startup_flow_violations:
         raise AssertionError("startup Settings press flow is incomplete: " + repr(startup_flow_violations))
     run_startup_settings_pointer_flow_mutations(embedded)
+    settings_return_violations = settings_home_return_contract_violations(embedded)
+    if settings_return_violations:
+        raise AssertionError("Settings Back acceptance contract is incomplete: " + repr(settings_return_violations))
+    run_startup_settings_return_mutations(embedded)
     handoff_violations = menu_destination_snapshot_handoff_violations(embedded)
     if handoff_violations:
         raise AssertionError("menu destination snapshot handoff is incomplete: " + repr(handoff_violations))
@@ -2872,7 +3018,7 @@ def main() -> None:
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
         "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
-        "startup-settings-flow-mutations=3/3; startup-settings-snapshot-handoff-mutations=4/4; "
+        "startup-settings-flow-mutations=3/3; settings-back-home-mutations=8/8; startup-settings-snapshot-handoff-mutations=4/4; "
         "menu-destination-snapshot-handoff=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )

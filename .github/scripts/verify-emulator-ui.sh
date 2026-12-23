@@ -16953,6 +16953,36 @@ def start_page_is_active(root=None):
     )
 
 
+
+def settings_home_navigation_matches(snapshot, expected_tab_id):
+    """Require the exact original normal home tab with Settings and every modal dismissed."""
+    return (
+        isinstance(snapshot, dict)
+        and isinstance(expected_tab_id, str)
+        and bool(expected_tab_id)
+        and snapshot.get("tabId") == expected_tab_id
+        and snapshot.get("pageKind") == "home"
+        and snapshot.get("privateMode") is False
+        and snapshot.get("activity") == "MainActivity"
+        and snapshot.get("activityResumed") is True
+        and snapshot.get("activityForeground") is True
+        and snapshot.get("dockPageVisible") is False
+        and snapshot.get("chromeVisible") is True
+        and snapshot.get("addressVisible") is True
+        and snapshot.get("modalKinds") == []
+    )
+
+
+def settings_home_return_is_active(snapshot, root, expected_tab_id):
+    """Combine the nonce-bound navigation owner with the fresh app-owned home tree."""
+    return (
+        settings_home_navigation_matches(snapshot, expected_tab_id)
+        and root is not None
+        and root.attrib.get("source") == "app-native-view-plus-webview-dom"
+        and start_page_is_active(root)
+    )
+
+
 def startup_page_marker_details(root):
     visible = ui_text(root)
     menu_state = menu_state_observation(
@@ -23796,6 +23826,15 @@ if "NQV_HOME_LIQUID_TOUCH_READY" not in home_touch_runtime or "NQV_HOME_LIQUID_T
 (out / "46-home-liquid-touch-events.txt").write_text(home_touch_runtime, encoding="utf-8")
 # Capture the native QWEA0 toolbar surface while held; releasing opens the menu.
 adb("logcat", "-c")
+# Capture the active home tab before opening the native menu; the return path must
+# restore this exact tab, not merely any page that resembles the start page.
+settings_origin_snapshot = request_app_navigation_snapshot(timeout=3.0)
+settings_origin_tab_id = str(settings_origin_snapshot.get("tabId") or "")
+if not settings_home_navigation_matches(settings_origin_snapshot, settings_origin_tab_id):
+    raise AssertionError(
+        "Settings acceptance did not start from a verified normal home tab: "
+        + repr(settings_origin_snapshot)
+    )
 capture_pointer_press("Menu NQV Browser", "47-native-toolbar-liquid-touch-pressed.png")
 native_touch_runtime = adb("logcat", "-d", "-s", "NQV-LiquidTouch:D", check=False)
 if "TOUCH_DOWN" not in native_touch_runtime or "TOUCH_RELEASE" not in native_touch_runtime:
@@ -23822,20 +23861,99 @@ capture("49-settings-liquid-glass.png")
 (out / "49-settings-liquid-glass-ui.txt").write_text(ui_text(), encoding="utf-8")
 adb("shell", "input", "keyevent", "4")
 home_deadline = time.monotonic() + 15.0
+home_after_settings_snapshot = None
 home_after_settings_root = None
+home_return_last_error = ""
 while time.monotonic() < home_deadline:
-    home_after_settings_root = ui_tree()
-    if start_page_is_active(home_after_settings_root):
+    remaining = home_deadline - time.monotonic()
+    if remaining <= 0.05:
         break
-    time.sleep(0.25)
-if home_after_settings_root is None or not start_page_is_active(home_after_settings_root):
-    capture("49-settings-return-home-failed.png")
-    (out / "49-settings-return-home-failed.txt").write_text(
-        ui_text(home_after_settings_root) + "\\n\\n" +
-        ET.tostring(home_after_settings_root, encoding="unicode"),
-        encoding="utf-8"
+    home_after_settings_snapshot = request_app_navigation_snapshot(
+        timeout=min(3.0, remaining)
     )
-    raise AssertionError("Back from Settings did not restore the original active home tab.")
+    home_after_settings_root = None
+    if settings_home_navigation_matches(home_after_settings_snapshot, settings_origin_tab_id):
+        remaining = home_deadline - time.monotonic()
+        if remaining > 0.05:
+            try:
+                home_after_settings_root = application_ui_tree_snapshot(
+                    reason="settings-back-home-return",
+                    timeout=min(12.0, remaining),
+                    require_web_dom=True,
+                )
+                home_return_last_error = ""
+            except UiObservationUnavailableError as error:
+                home_return_last_error = repr(error)
+                home_after_settings_root = None
+        if settings_home_return_is_active(
+            home_after_settings_snapshot,
+            home_after_settings_root,
+            settings_origin_tab_id,
+        ):
+            break
+    remaining = home_deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(0.25, remaining))
+if not settings_home_return_is_active(
+    home_after_settings_snapshot,
+    home_after_settings_root,
+    settings_origin_tab_id,
+):
+    capture("49-settings-return-home-failed.png")
+    home_return_markers = (
+        startup_page_marker_details(home_after_settings_root)[0]
+        if home_after_settings_root is not None else {}
+    )
+    home_return_navigation = (
+        {
+            key: home_after_settings_snapshot.get(key)
+            for key in (
+                "activity", "activityResumed", "activityForeground", "privateMode",
+                "tabId", "pageKind", "dockPageVisible", "dockPageTitle",
+                "chromeVisible", "addressVisible", "modalKinds",
+            )
+        }
+        if isinstance(home_after_settings_snapshot, dict) else None
+    )
+    home_return_diagnostics = {
+        "expectedOriginalTabId": settings_origin_tab_id,
+        "originSnapshot": {
+            key: settings_origin_snapshot.get(key)
+            for key in (
+                "activity", "activityResumed", "activityForeground", "privateMode",
+                "tabId", "pageKind", "dockPageVisible", "chromeVisible",
+                "addressVisible", "modalKinds",
+            )
+        },
+        "observedNavigation": home_return_navigation,
+        "rootSource": (
+            home_after_settings_root.attrib.get("source")
+            if home_after_settings_root is not None else None
+        ),
+        "homeMarkers": home_return_markers,
+        "lastObservationError": home_return_last_error,
+        "visibleTextTail": (
+            ui_text(home_after_settings_root)[-1800:]
+            if home_after_settings_root is not None else ""
+        ),
+        "xmlTail": (
+            ET.tostring(home_after_settings_root, encoding="unicode")[-4500:]
+            if home_after_settings_root is not None else ""
+        ),
+    }
+    (out / "49-settings-return-home-failed.txt").write_text(
+        json.dumps(home_return_diagnostics, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][settings-back-home-return] FAIL "
+        + json.dumps(home_return_diagnostics, ensure_ascii=False, separators=(",", ":")),
+        flush=True,
+    )
+    raise AssertionError(
+        "Back from Settings did not restore the original active home tab: "
+        + json.dumps(home_return_diagnostics, ensure_ascii=False, separators=(",", ":"))
+    )
 # Return to the original home tab before normal navigation acceptance continues.
 capture("49-settings-dismissed.png")
 # Verify the exact visible search placeholder and accessibility semantics in the
