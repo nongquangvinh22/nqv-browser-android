@@ -727,7 +727,7 @@ def run_fixtures() -> None:
          "fun shouldBeginInitialGeometryObservation(animationStarted: Boolean): Boolean =\n        true",
          "window_layout_initial_observation"),
         ("remove-animation-end-settle-priority", main_source,
-         "                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n", "                ", "window_layout_initial_observation"),
+         "                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n", "                ", "window_layout_initial_observation"),
         ("weaken-animation-end-settle-priority", policy_source,
          "animationFinished && settleRunnablePending",
          "animationFinished || settleRunnablePending", "window_layout_initial_observation"),
