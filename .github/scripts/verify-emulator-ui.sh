@@ -11872,6 +11872,9 @@ def _test_ui_observation_budget_1071():
         "Retry dispatch readiness cross-check removed",
         "Retry dispatch readiness identity changed",
         "Snapshot progress four-second reserve regression",
+        "Retry broadcast hidden transport retries",
+        "Retry receipt hidden transport retries",
+        "Retry snapshot nonce reuse",
         "Snapshot retry escapes original deadline",
         "Snapshot retry progress deadline bypasses bounded timeout",
         "Snapshot retry result-read reserve removed",
@@ -11898,9 +11901,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 71 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 74 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 71 unique live-source mutations: "
+            "Harness mutation matrix must reject all 74 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -11914,7 +11917,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=71; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=74; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "

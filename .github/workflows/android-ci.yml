@@ -1226,8 +1226,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 71 unique live-source mutations",
-              "len(harness_mutations_rejected) != 71",
+              "all 74 unique live-source mutations",
+              "len(harness_mutations_rejected) != 74",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1403,9 +1403,9 @@ jobs:
               "Menu destination must read the callback baseline before tap",
               "Menu tap coordinates must be bound before deadline planning",
               "expected_harness_mutations = {",
-              "len(harness_mutations_rejected) != 71",
+              "len(harness_mutations_rejected) != 74",
               "set(harness_mutations_rejected) != expected_harness_mutations",
-              "mutations=71",
+              "mutations=74",
               "def mutate_unique_call_target(",
               "def mutate_unique_assignment_call(",
               "def mutate_unique_call_argument(",
