@@ -10524,7 +10524,7 @@ def _test_ui_observation_budget_1071():
     )
     mutated_menu_destination_result_assignment = mutate_exactly_once(
         tap_menu_member,
-        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    unobserved_destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
         "",
         "Menu destination snapshot result assignment must remain explicit",
     )
