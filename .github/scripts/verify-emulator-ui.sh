@@ -6451,6 +6451,7 @@ def application_ui_tree_snapshot(
             "class": str(item.get("class", "")),
             "text": str(item.get("text", "")),
             "content-desc": str(item.get("contentDescription", "")),
+            "visible-to-user": "true",
             "clickable": str(bool(item.get("clickable", False))).lower(),
             "enabled": str(bool(item.get("enabled", True))).lower(),
             "focusable": str(bool(item.get("focusable", False))).lower(),
@@ -16234,7 +16235,25 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 f"request={request_id}; problems={metadata_problems!r}; metadata={metadata!r}; "
                 f"receipt={receipt!r}; owner={resumed!r}"
             )
-        root = ET.Element("hierarchy", {"source": source})
+        root = ET.Element("hierarchy", {
+            "source": "app-native-view-plus-webview-dom",
+            "snapshot-request-id": request_id,
+            "activity": str(metadata["activity"]),
+            "activity-instance-id": str(metadata["activityInstanceId"]),
+            "process-id": str(metadata["processId"]),
+            "process-name": str(metadata["processName"]),
+            "process-instance-id": str(metadata["processInstanceId"]),
+            "activity-resumed": str(metadata["activityResumed"]).lower(),
+            "activity-foreground": str(metadata["activityForeground"]).lower(),
+            "receiver-pid": str(readiness["pid"]),
+            "receiver-process-instance-id": str(readiness["processInstanceId"]),
+            "receiver-instance-id": str(readiness["receiverInstanceId"]),
+            "receiver-activity-instance-id": str(readiness["activityInstanceId"]),
+            "receiver-application-start-elapsed-realtime-ms": str(readiness["applicationOnCreateElapsedRealtimeMs"]),
+            "receiver-ready-elapsed-realtime-ms": str(readiness["receiverReadyElapsedRealtimeMs"]),
+            "receiver-activity-lifecycle-elapsed-realtime-ms": str(readiness["activityLifecycleElapsedRealtimeMs"]),
+            "snapshot-receipt-request-id": str(receipt_validation["requestId"]),
+        })
         for item in records:
             if not isinstance(item, dict):
                 continue
@@ -16246,6 +16265,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 "class": str(item.get("class", "")),
                 "text": str(item.get("text", "")),
                 "content-desc": str(item.get("contentDescription", "")),
+                "visible-to-user": "true",
                 "clickable": str(bool(item.get("clickable", False))).lower(),
                 "enabled": str(bool(item.get("enabled", True))).lower(),
                 "focusable": str(bool(item.get("focusable", False))).lower(),

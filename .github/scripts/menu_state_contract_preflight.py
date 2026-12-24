@@ -1467,6 +1467,127 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
 def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     """Reproduce #1333's logged app-view 52/33/19 -> marker-poor UIA transition."""
     tree = ast.parse(source)
+
+    def source_member(text: str, start_anchor: str, end_anchor: str) -> str:
+        start = text.find(start_anchor)
+        end = text.find(end_anchor, start) if start >= 0 else -1
+        if start < 0 or end <= start:
+            raise AssertionError("app-owned snapshot adapter source boundary is incomplete: " + start_anchor)
+        return text[start:end]
+
+    def adapter_contract_violations(text: str) -> tuple[str, ...]:
+        problems = []
+        app_adapter = source_member(
+            text,
+            "def application_ui_tree_snapshot(",
+            "\ndef _classify_debug_receiver_delivery(",
+        )
+        visual_adapter = source_member(
+            text,
+            "def visual_application_ui_tree_snapshot(",
+            "\ndef _capture_ui_tree_recovery_diagnostics(",
+        )
+        if '"visible-to-user": "true"' not in app_adapter:
+            problems.append("fallback-visible-node-proof")
+        if '"visible-to-user": "true"' not in visual_adapter:
+            problems.append("visual-visible-node-proof")
+        root_start = visual_adapter.find('root = ET.Element("hierarchy", {')
+        root_end = visual_adapter.find("\n        for item in records:", root_start)
+        root_contract = visual_adapter[root_start:root_end] if root_start >= 0 and root_end > root_start else ""
+        required_root_fields = (
+            '"source": "app-native-view-plus-webview-dom"',
+            '"snapshot-request-id": request_id',
+            '"activity": str(metadata["activity"])',
+            '"activity-instance-id": str(metadata["activityInstanceId"])',
+            '"process-id": str(metadata["processId"])',
+            '"process-name": str(metadata["processName"])',
+            '"process-instance-id": str(metadata["processInstanceId"])',
+            '"activity-resumed": str(metadata["activityResumed"]).lower()',
+            '"activity-foreground": str(metadata["activityForeground"]).lower()',
+            '"receiver-pid": str(readiness["pid"])',
+            '"receiver-process-instance-id": str(readiness["processInstanceId"])',
+            '"receiver-instance-id": str(readiness["receiverInstanceId"])',
+            '"receiver-activity-instance-id": str(readiness["activityInstanceId"])',
+            '"receiver-application-start-elapsed-realtime-ms": str(readiness["applicationOnCreateElapsedRealtimeMs"])',
+            '"receiver-ready-elapsed-realtime-ms": str(readiness["receiverReadyElapsedRealtimeMs"])',
+            '"receiver-activity-lifecycle-elapsed-realtime-ms": str(readiness["activityLifecycleElapsedRealtimeMs"])',
+            '"snapshot-receipt-request-id": str(receipt_validation["requestId"])',
+        )
+        if not root_contract:
+            problems.append("visual-owner-bound-root-missing")
+        else:
+            if required_root_fields[0] not in root_contract:
+                problems.append("visual-root-source-not-canonical")
+            for token in required_root_fields[1:]:
+                if token not in root_contract:
+                    problems.append("visual-root-owner-or-receipt-field-missing")
+                    break
+        return tuple(problems)
+
+    adapter_problems = adapter_contract_violations(source)
+    if adapter_problems:
+        raise AssertionError("App-owned normal/visual snapshot adapters diverged: " + repr(adapter_problems))
+
+    def replace_in_function(text: str, function_start: str, function_end: str, before: str, after: str) -> str:
+        member_start = text.find(function_start)
+        member_end = text.find(function_end, member_start) if member_start >= 0 else -1
+        if member_start < 0 or member_end <= member_start:
+            raise AssertionError("snapshot adapter mutation boundary missing: " + function_start)
+        member = text[member_start:member_end]
+        if member.count(before) != 1:
+            raise AssertionError("snapshot adapter mutation anchor must be unique: " + before)
+        mutated = member.replace(before, after, 1)
+        return text[:member_start] + mutated + text[member_end:]
+
+    visual_start_anchor = "def visual_application_ui_tree_snapshot("
+    visual_end_anchor = "\ndef _capture_ui_tree_recovery_diagnostics("
+    app_start_anchor = "def application_ui_tree_snapshot("
+    app_end_anchor = "\ndef _classify_debug_receiver_delivery("
+    visibility_token = '            "visible-to-user": "true",\n'
+    mutations = (
+        (
+            "visual-visible-to-user",
+            replace_in_function(
+                source, visual_start_anchor, visual_end_anchor,
+                visibility_token, '            "visible-node-unverified": "true",\n',
+            ),
+            "visual-visible-node-proof",
+        ),
+        (
+            "fallback-visible-to-user",
+            replace_in_function(
+                source, app_start_anchor, app_end_anchor,
+                visibility_token, '            "visible-node-unverified": "true",\n',
+            ),
+            "fallback-visible-node-proof",
+        ),
+        (
+            "visual-root-source",
+            replace_in_function(
+                source, visual_start_anchor, visual_end_anchor,
+                '"source": "app-native-view-plus-webview-dom",',
+                '"source": source,',
+            ),
+            "visual-root-source-not-canonical",
+        ),
+        (
+            "visual-root-receipt",
+            replace_in_function(
+                source, visual_start_anchor, visual_end_anchor,
+                '            "snapshot-receipt-request-id": str(receipt_validation["requestId"]),\n',
+                "",
+            ),
+            "visual-root-owner-or-receipt-field-missing",
+        ),
+    )
+    for mutation_name, changed_source, expected_problem in mutations:
+        observed = adapter_contract_violations(changed_source)
+        if expected_problem not in observed:
+            raise AssertionError(
+                mutation_name + " mutation escaped the app-owned snapshot schema guard: "
+                + repr(observed)
+            )
+
     names = (
         "_verified_app_owned_snapshot_identity",
         "menu_observation_nodes", "menu_is_open", "menu_button_is_visible",
