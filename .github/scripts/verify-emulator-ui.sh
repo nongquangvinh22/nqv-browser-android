@@ -483,10 +483,10 @@ run_menu_state_observation_fixtures()
 run_browser_chrome_visibility_fixtures()
 if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
     raise AssertionError("live harness and menu policy reason-map keys diverged")
-if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 6:
+if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 8:
     raise AssertionError("live harness and app menu diagnostic prefix registry diverged")
 _validate_menu_window_layout_acceptance_bindings()
-print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; exact instance/event marker classification=6-prefixes; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
+print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; exact instance/event marker classification=8-prefixes; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True, write_through=True)

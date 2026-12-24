@@ -1360,6 +1360,8 @@ jobs:
               "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
               'menu_scroll_contract_reason("diagnostic_marker_publication")',
               "MENU_SCROLL_DIAGNOSTIC_PREFIXES",
+              "if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 8:",
+              "exact instance/event marker classification=8-prefixes",
               'menu_scroll_contract_reason("diagnostic_marker_classification")',
               "regex_pattern_prefix =",
               "regex_pattern_line = next(",
