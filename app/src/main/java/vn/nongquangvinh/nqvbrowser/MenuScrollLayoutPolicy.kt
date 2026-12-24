@@ -83,6 +83,7 @@ internal object MenuScrollLayoutPolicy {
             nowUptimeMs >= 0L &&
             deadlineUptimeMs > nowUptimeMs
 
+    const val DIAGNOSTIC_OPENING_MARKER = "MENU_SCROLL_OPENING"
     const val DIAGNOSTIC_STATE_MARKER = "MENU_SCROLL_STATE"
     const val DIAGNOSTIC_OFFSET_MARKER = "MENU_SCROLL_OFFSET"
     const val DIAGNOSTIC_GEOMETRY_MARKER = "MENU_SCROLL_GEOMETRY"

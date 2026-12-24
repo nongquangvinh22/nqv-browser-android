@@ -408,6 +408,7 @@ from menu_scroll_policy import (
     menu_scroll_viewport_clears_dock,
     validate_marker_classification,
     observe_menu_scroll_marker_publication,
+    pending_menu_layout_opening_instance,
     run_fixtures as run_menu_scroll_policy_fixtures,
     validate_menu_scroll_contract_reasons,
 )
@@ -479,10 +480,10 @@ run_menu_state_observation_fixtures()
 run_browser_chrome_visibility_fixtures()
 if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
     raise AssertionError("live harness and menu policy reason-map keys diverged")
-if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
+if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 6:
     raise AssertionError("live harness and app menu diagnostic prefix registry diverged")
 _validate_menu_window_layout_acceptance_bindings()
-print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; exact instance/event marker classification=5-prefixes; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
+print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; exact instance/event marker classification=6-prefixes; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True, write_through=True)
@@ -8861,6 +8862,65 @@ def _test_ui_observation_budget_1071():
             + repr(missing_live_dock_measurements)
         )
     tap_menu_member = member(source, "def tap_menu_action(label, attempts=8):", "\ndef wait_log(")
+    def menu_snapshot_gate_violations(candidate):
+        try:
+            tree = ast.parse(candidate)
+        except SyntaxError:
+            return ("tap-menu-source-invalid",)
+        gate_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "wait_for_menu_layout_before_snapshot"
+        ]
+        root_snapshots = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "root" for target in node.targets)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "ui_tree"
+        ]
+        violations = []
+        if len(gate_calls) != 1 or len(root_snapshots) != 1:
+            violations.append("exact-menu-layout-gate-and-first-snapshot")
+        elif gate_calls[0].lineno >= root_snapshots[0].lineno:
+            violations.append("layout-publication-gate-before-first-snapshot")
+        return tuple(violations)
+
+    gate_violations = menu_snapshot_gate_violations(tap_menu_member)
+    if gate_violations:
+        raise AssertionError("Menu action must await layout publication before its first UI tree: " + repr(gate_violations))
+    removed_menu_gate = tap_menu_member.replace(
+        "    wait_for_menu_layout_before_snapshot(_menu_state_absolute_deadline())\n",
+        "", 1,
+    )
+    if "exact-menu-layout-gate-and-first-snapshot" not in menu_snapshot_gate_violations(removed_menu_gate):
+        raise AssertionError("Removing the menu layout publication gate escaped its AST mutation")
+
+    ui_tree_gate_token = "wait_for_menu_layout_before_snapshot(observation_deadline)"
+    ui_tree_transition_token = "observation_route = menu_transition_observation_plan("
+    def ui_tree_layout_gate_violations(candidate):
+        gate_position = candidate.find(ui_tree_gate_token)
+        transition_position = candidate.find(ui_tree_transition_token)
+        if (
+            candidate.count(ui_tree_gate_token) != 1
+            or gate_position < 0
+            or transition_position < 0
+        ):
+            return ("exact-menu-layout-publication-gate",)
+        if gate_position >= transition_position:
+            return ("layout-publication-gate-before-app-view-route",)
+        return ()
+    if ui_tree_layout_gate_violations(ui_tree_member):
+        raise AssertionError(
+            "Menu transition UI snapshots must wait for layout publication before app-view routing: "
+            + repr(ui_tree_layout_gate_violations(ui_tree_member))
+        )
+    removed_ui_tree_gate = ui_tree_member.replace("        " + ui_tree_gate_token + "\n", "", 1)
+    if "exact-menu-layout-publication-gate" not in ui_tree_layout_gate_violations(removed_ui_tree_gate):
+        raise AssertionError("Removing the ui_tree layout publication gate escaped its source-bound mutation")
+
     route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
@@ -16296,6 +16356,8 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         # independently reserved owner/marker app-view window.
         if not math.isfinite(float(observation_deadline)):
             raise ValueError("UI observation deadline must be a finite monotonic timestamp")
+        check_acceptance_deadline("ui-tree-menu-layout-publication-gate")
+        wait_for_menu_layout_before_snapshot(observation_deadline)
         phase_remaining = check_acceptance_deadline("ui-tree-menu-transition-budget")
         transition_remaining = min(
             phase_remaining,
@@ -18764,6 +18826,7 @@ def exact_visible_center(root, label):
     return ((left + right) // 2, (top + bottom) // 2)
 
 def tap_menu_action(label, attempts=8):
+    wait_for_menu_layout_before_snapshot(_menu_state_absolute_deadline())
     root = ui_tree()
     if destination_is_active(label, root):
         print(f"[acceptance][state] destination already active; skipped duplicate action: {label}", flush=True)
@@ -19547,6 +19610,52 @@ def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
         remaining = deadline - time.monotonic()
         if remaining > 0.0:
             time.sleep(min(0.05, remaining))
+
+
+
+def wait_for_menu_layout_before_snapshot(observation_deadline):
+    """Wait on filtered logcat markers before any snapshot can contend with layout frames."""
+    if not math.isfinite(float(observation_deadline)):
+        raise ValueError("menu layout publication deadline must be finite")
+    deadline = min(
+        float(observation_deadline),
+        check_acceptance_deadline("menu-layout-publication-deadline"),
+    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication"
+        )
+    log_text = bounded_adb_command(
+        _menu_scroll_diagnostic_logcat_args(),
+        timeout=min(0.45, remaining),
+    )
+    pending_instance = pending_menu_layout_opening_instance(log_text)
+    if pending_instance is None:
+        return None
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired before snapshot"
+        )
+    diagnostics = wait_for_menu_scroll_diagnostics(
+        expected_instance_id=pending_instance,
+        timeout=min(2.0, remaining),
+    )
+    active = diagnostics.get("active")
+    if active is None or active.get("instance") != pending_instance:
+        raise RuntimeError(
+            "menu-layout-publication-gate returned no active matching Dialog instance: "
+            + repr({"expected": pending_instance, "active": active})
+        )
+    print(
+        "[acceptance][menu-layout-publication-gate] "
+        + f"instance={pending_instance} geometryPassed={active['geometryPassed']} "
+        + "snapshot=allowed-after-complete-marker-set",
+        flush=True,
+    )
+    return diagnostics
 
 
 def _menu_scroll_live_state(root, scroll_view):

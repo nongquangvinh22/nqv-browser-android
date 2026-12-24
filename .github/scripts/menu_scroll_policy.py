@@ -34,6 +34,7 @@ MENU_SCROLL_CONTRACT_REASONS = {
 }
 
 MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
+    "MENU_SCROLL_OPENING|",
     "MENU_SCROLL_STATE|",
     "MENU_SCROLL_OFFSET|",
     "MENU_SCROLL_GEOMETRY|",
@@ -168,6 +169,8 @@ def validate_marker_classification(
             raise ValueError("expected Dialog instance cannot be zero")
 
     sessions: dict[int, dict] = {}
+    opening_instances: set[int] = set()
+    dismissed_before_layout: set[int] = set()
     classified: list[str] = []
 
     def parse_fields(parts, expected_fields, line_number, marker):
@@ -226,6 +229,16 @@ def validate_marker_classification(
             raise ValueError(f"menu diagnostic line {line_number} marker boundary is invalid")
         classified.append(marker)
 
+        if marker == "MENU_SCROLL_OPENING":
+            fields = parse_fields(parts[1:], {"instance"}, line_number, marker)
+            instance = as_int(fields, "instance", line_number, marker)
+            if instance <= 0 or instance in opening_instances:
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has an invalid/duplicate opening for Dialog instance {instance}"
+                )
+            opening_instances.add(instance)
+            continue
+
         if marker == "MENU_SCROLL_STATE":
             if len(parts) >= 2 and parts[1] == "event=dismissed":
                 fields = parse_fields(parts[1:], {"event", "instance"}, line_number, marker)
@@ -246,6 +259,8 @@ def validate_marker_classification(
             if instance == 0:
                 raise ValueError(f"menu diagnostic line {line_number} has zero Dialog instance")
             if event == "layout":
+                if instance in dismissed_before_layout:
+                    raise ValueError(f"menu diagnostic line {line_number} lays out dismissed Dialog instance {instance}")
                 if instance in sessions:
                     raise ValueError(f"menu diagnostic line {line_number} duplicates layout for Dialog instance {instance}")
                 scroll_y = as_int(fields, "scrollY", line_number, marker)
@@ -281,6 +296,18 @@ def validate_marker_classification(
                     "dismissed": False, "dispatchBeforeAction": False,
                 }
             else:
+                session = sessions.get(instance)
+                if session is None:
+                    if instance not in opening_instances:
+                        raise ValueError(
+                            f"menu diagnostic line {line_number} dismisses unknown Dialog instance {instance}"
+                        )
+                    if instance in dismissed_before_layout:
+                        raise ValueError(
+                            f"menu diagnostic line {line_number} duplicates pre-layout dismissal for Dialog instance {instance}"
+                        )
+                    dismissed_before_layout.add(instance)
+                    continue
                 session = require_session(instance, line_number, marker)
                 if session["dismissed"]:
                     raise ValueError(f"menu diagnostic line {line_number} duplicates dismissal for Dialog instance {instance}")
@@ -434,7 +461,7 @@ def validate_marker_classification(
 
         raise ValueError(f"menu diagnostic line {line_number} has unhandled marker {marker}")
 
-    if not sessions:
+    if not sessions and not opening_instances:
         raise ValueError("menu diagnostic layout marker is missing")
     for instance, session in sessions.items():
         geometry = session["geometry"]
@@ -449,8 +476,14 @@ def validate_marker_classification(
     if len(active_sessions) > 1:
         raise ValueError("menu diagnostic log has multiple active Dialog instances")
     active = active_sessions[0] if active_sessions else None
+    expected_opening_unpublished = (
+        expected_instance is not None
+        and expected_instance in opening_instances
+        and expected_instance not in sessions
+    )
     if expected_instance is not None and (
-        active is None or active["instance"] != expected_instance
+        (active is None and not expected_opening_unpublished)
+        or (active is not None and active["instance"] != expected_instance)
     ):
         actual = None if active is None else active["instance"]
         raise ValueError(f"menu diagnostic active Dialog instance mismatch expected={expected_instance} actual={actual}")
@@ -526,6 +559,99 @@ def observe_menu_scroll_marker_publication(
                 + f"expected={expected_instance} actual={active['instance']}"
             )
     return {"state": "ready", "diagnostics": diagnostics}
+
+
+
+def pending_menu_layout_opening_instance(log_text: str) -> int | None:
+    """Find one newly opened Dialog whose full layout+geometry publication is pending."""
+    if not isinstance(log_text, str):
+        raise TypeError("menu opening diagnostic log must be text")
+    marker_pattern = re.compile(r"(?:MENU_SCROLL_[A-Z_]+|MENU_WINDOW_[A-Z_]+)\|")
+    opening_instances: set[int] = set()
+    layout_instances: set[int] = set()
+    geometry_instances: set[int] = set()
+    dismissed_instances: set[int] = set()
+
+    for line_number, line in enumerate(log_text.splitlines(), 1):
+        matches = list(marker_pattern.finditer(line))
+        if not matches:
+            continue
+        if len(matches) != 1:
+            if "MENU_SCROLL_OPENING|" in line:
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has multiple markers during menu opening"
+                )
+            continue
+        marker = matches[0].group(0)[:-1]
+        parts = line[matches[0].start():].strip().split("|")
+        fields = {}
+        for part in parts[1:]:
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            if not key or key in fields:
+                continue
+            fields[key] = value
+
+        if marker == "MENU_SCROLL_OPENING":
+            if set(fields) != {"instance"}:
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has malformed opening marker fields"
+                )
+            try:
+                instance = int(fields["instance"])
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has invalid opening instance"
+                ) from error
+            if instance <= 0 or instance in opening_instances:
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has an invalid/duplicate opening instance"
+                )
+            opening_instances.add(instance)
+        elif marker == "MENU_SCROLL_STATE":
+            event = fields.get("event")
+            if event in ("layout", "dismissed"):
+                try:
+                    instance = int(fields["instance"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if instance > 0:
+                    if event == "layout":
+                        layout_instances.add(instance)
+                    else:
+                        dismissed_instances.add(instance)
+        elif marker in ("MENU_SCROLL_GEOMETRY", "MENU_SCROLL_GEOMETRY_INVALID"):
+            try:
+                instance = int(fields["instance"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if instance > 0:
+                geometry_instances.add(instance)
+
+    complete_instances = layout_instances & geometry_instances
+    pending_instances = opening_instances - complete_instances - dismissed_instances
+    if len(pending_instances) > 1:
+        raise ValueError(
+            "multiple active menu openings are awaiting layout publication: "
+            + repr(sorted(pending_instances))
+        )
+    if not pending_instances:
+        return None
+
+    expected_instance = next(iter(pending_instances))
+    publication = observe_menu_scroll_marker_publication(
+        log_text, expected_instance_id=expected_instance
+    )
+    if publication["state"] == "app-failed":
+        raise RuntimeError(
+            "menu-scroll-app-layout-observation-failed: " + publication["failure"]
+        )
+    if publication["state"] not in ("pending", "ready"):
+        raise RuntimeError(
+            "menu opening publication state is invalid: " + repr(publication)
+        )
+    return expected_instance
 
 
 def _run_menu_scroll_diagnostic_fixtures() -> None:
@@ -716,6 +842,27 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     )
     assert failed_publication == {"state": "app-failed", "failure": app_layout_failure}
 
+    opening = "I/NQV-Menu: MENU_SCROLL_OPENING|instance=41"
+    assert pending_menu_layout_opening_instance(opening) == 41
+    assert pending_menu_layout_opening_instance(opening + "\n" + layout) == 41
+    assert pending_menu_layout_opening_instance(
+        "\n".join((opening, layout, geometry))
+    ) is None
+    early_dismissal = "I/NQV-Menu: MENU_SCROLL_STATE|event=dismissed|instance=41"
+    early_closed = validate_marker_classification(
+        "\n".join((opening, early_dismissal))
+    )
+    assert early_closed["active"] is None
+    assert pending_menu_layout_opening_instance(
+        "\n".join((opening, early_dismissal))
+    ) is None
+    try:
+        pending_menu_layout_opening_instance("\n".join((opening, opening)))
+    except ValueError as error:
+        assert "duplicate opening" in str(error)
+    else:
+        raise AssertionError("duplicate menu opening markers were accepted")
+
     partial_publication = observe_menu_scroll_marker_publication(layout, expected_instance_id=41)
     assert partial_publication["state"] == "pending"
     noisy_history = "\n".join(
@@ -745,8 +892,8 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     else:
         raise AssertionError("publication reader accepted a different active Dialog instance")
 
-    if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
-        raise AssertionError("menu diagnostics must register exactly five app-emitted prefixes")
+    if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 6:
+        raise AssertionError("menu diagnostics must register exactly six app-emitted prefixes")
 
 
 def menu_scroll_gutter_x(

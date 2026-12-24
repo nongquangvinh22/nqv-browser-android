@@ -11591,6 +11591,10 @@ open class MainActivity : android.app.Activity() {
             }
         }
         val menuDialogDecor = dialog.window?.decorView
+        android.util.Log.i(
+            "NQV-Menu",
+            MenuScrollLayoutPolicy.DIAGNOSTIC_OPENING_MARKER + "|instance=" + menuGeometryInstanceId
+        )
         fun menuGeometryObservationState(source: String): String {
             val decorLaidOut = menuDialogDecor?.isLaidOut == true
             val sheetLaidOut = sheet.isLaidOut
