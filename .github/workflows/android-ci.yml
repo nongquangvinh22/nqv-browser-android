@@ -877,7 +877,7 @@ jobs:
           )
           animation_started_index = menu_method.find("menuGeometryAnimationStarted = true", dialog_open_trigger)
           animation_listener_start = menu_method.find(
-              ".setListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger
+              "addListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger
           )
           animation_cancel_index = menu_method.find(
               "override fun onAnimationCancel(animation: android.animation.Animator)", animation_listener_start
@@ -888,7 +888,7 @@ jobs:
           animation_end_route = menu_method.find(
               'completeMenuGeometryAnimation("animation-end")', animation_end_index
           )
-          animation_listener_finish = menu_method.find(".start()", animation_listener_start)
+          animation_listener_finish = menu_method.find("entranceAnimator.start()", animation_listener_start)
           animation_listener_body = (
               menu_method[animation_listener_start:animation_listener_finish]
               if animation_listener_start >= 0 and animation_listener_finish > animation_listener_start else ""
@@ -981,22 +981,15 @@ jobs:
               'completeMenuGeometryAnimation("animation-end")',
           )
           missing_listener = [item for item in listener_required if item not in animation_listener_body]
-          legacy_listener_marker = ".setListener(object : android.animation.AnimatorListenerAdapter() {"
-          legacy_end_action_mutant = menu_method.replace(legacy_listener_marker, ".withEndAction {", 1)
-          legacy_mutant_listener_start = legacy_end_action_mutant.find(legacy_listener_marker, dialog_open_trigger)
-          legacy_mutant_listener_finish = (legacy_end_action_mutant.find(".start()", legacy_mutant_listener_start) if legacy_mutant_listener_start >= 0 else -1)
-          legacy_mutant_listener_body = (
-              legacy_end_action_mutant[legacy_mutant_listener_start:legacy_mutant_listener_finish]
-              if legacy_mutant_listener_start >= 0 and legacy_mutant_listener_finish > legacy_mutant_listener_start else ""
+          animator_driver_marker = "val entranceAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {"
+          legacy_driver_mutant = menu_method.replace(
+              animator_driver_marker, "val entranceAnimator = sheet.animate().apply {", 1
           )
-          legacy_mutant_missing_callbacks = [
-              item for item in listener_required if item not in legacy_mutant_listener_body
-          ]
           legacy_mutation_rejected = (
-              legacy_end_action_mutant != menu_method
-              and legacy_listener_marker in menu_method
-              and ".withEndAction {" in legacy_end_action_mutant
-              and bool(legacy_mutant_missing_callbacks)
+              menu_method.count(animator_driver_marker) == 1
+              and legacy_driver_mutant != menu_method
+              and animator_driver_marker not in legacy_driver_mutant
+              and "sheet.animate()" in legacy_driver_mutant
           )
           completion_order_anchor = "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)"
           mutated_completion_order = menu_method.replace(
@@ -1057,7 +1050,8 @@ jobs:
           stable_layout_predicate = "previousSignature != null && currentSignature != null && previousSignature == currentSignature && stableSamples >= 1"
           settle_deadline_predicate = "!measurementReady && nowUptimeMs < deadlineUptimeMs"
           animator_cleanup_required = (
-              "menuGeometryAnimatorHandle?.setListener(null)",
+              "menuGeometryAnimatorHandle?.removeAllUpdateListeners()",
+              "menuGeometryAnimatorHandle?.removeAllListeners()",
               "menuGeometryAnimatorHandle?.cancel()",
               "menuGeometryAnimatorHandle = null",
               "menuGeometryInstanceId = System.identityHashCode(scroll)",
@@ -1079,6 +1073,19 @@ jobs:
               or not completion_order_mutation_rejected
               or initial_state_declaration > menu_method.find("menuGeometryAnimationFinished = true")
               or menu_method.count("menuGeometryAnimationFinished = true") != 1
+              or "var menuGeometryAnimatorHandle: android.animation.ValueAnimator? = null" not in menu_method
+              or menu_method.count("android.animation.ValueAnimator.ofFloat(0f, 1f)") != 1
+              or "duration = 400L" not in menu_method
+              or "interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)" not in menu_method
+              or "addUpdateListener { frame ->" not in menu_method
+              or "sheet.alpha = progress" not in menu_method
+              or "sheet.translationY = entranceOffsetPx * (1f - progress)" not in menu_method
+              or "menuGeometryAnimatorHandle = entranceAnimator" not in menu_method
+              or "entranceAnimator.start()" not in menu_method
+              or "driver=value-animator|durationMs=400" not in menu_method
+              or "sheet.animate()" in menu_method
+              or "ViewPropertyAnimator" in menu_method
+              or ".setListener(" in menu_method
               or missing_completion or missing_listener or missing_failure_state or missing_animator_cleanup
               or not legacy_mutation_rejected
               or normalized_menu_layout_policy_source.count(stable_layout_predicate) != 1
@@ -1111,7 +1118,7 @@ jobs:
               or mutated_terminal_listener == menu_method or terminal_route not in menu_method
           ):
               raise SystemExit("Dropping animationFinished must be rejected by the negative fixture")
-          print("[preflight][menu-animation-settle] PASS Animator terminal/cancel routes, completed layout and two stable samples, original 1,500ms deadline, cleanup and Dialog identity; stability/deadline/requestLayout-order/legacy-withEndAction mutations rejected", flush=True)
+          print("[preflight][menu-animation-settle] PASS standalone ValueAnimator terminal/cancel routes, same 400ms path, completed layout and two stable samples, original 1,500ms deadline, cleanup and Dialog identity; driver/stability/deadline/requestLayout-order mutations rejected", flush=True)
           required_geometry_policy = (
               "windowHeightPx > 0",
               "sheetHeightPx > 0",

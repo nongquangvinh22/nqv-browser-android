@@ -385,7 +385,7 @@ def main() -> None:
         completion_helper_index, completion_helper.find("scheduleMenuGeometryMeasurement(source)")
     )
     animation_listener_index = menu_method.find(
-        ".setListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger_index
+        "addListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger_index
     )
     animation_cancel_index = menu_method.find(
         "override fun onAnimationCancel(animation: android.animation.Animator)", animation_listener_index
@@ -396,7 +396,7 @@ def main() -> None:
     animation_end_route_index = menu_method.find(
         'completeMenuGeometryAnimation("animation-end")', animation_end_index
     )
-    animation_listener_finish = menu_method.find(".start()", animation_listener_index)
+    animation_listener_finish = menu_method.find("entranceAnimator.start()", animation_listener_index)
     animation_callback = (
         menu_method[animation_listener_index:animation_listener_finish]
         if animation_listener_index >= 0 and animation_listener_finish > animation_listener_index else ""
@@ -494,22 +494,15 @@ def main() -> None:
         'completeMenuGeometryAnimation("animation-end")',
     )
     missing_listener = [item for item in required_listener if item not in animation_callback]
-    legacy_listener_marker = ".setListener(object : android.animation.AnimatorListenerAdapter() {"
-    legacy_end_action_mutant = menu_method.replace(legacy_listener_marker, ".withEndAction {", 1)
-    legacy_mutant_listener_start = legacy_end_action_mutant.find(legacy_listener_marker, dialog_open_trigger_index)
-    legacy_mutant_listener_finish = legacy_end_action_mutant.find(".start()", legacy_mutant_listener_start)
-    legacy_mutant_listener_body = (
-        legacy_end_action_mutant[legacy_mutant_listener_start:legacy_mutant_listener_finish]
-        if legacy_mutant_listener_start >= 0 and legacy_mutant_listener_finish > legacy_mutant_listener_start else ""
+    animator_driver_marker = "val entranceAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {"
+    legacy_driver_mutant = menu_method.replace(
+        animator_driver_marker, "val entranceAnimator = sheet.animate().apply {", 1
     )
-    legacy_mutant_missing_callbacks = [
-        item for item in required_listener if item not in legacy_mutant_listener_body
-    ]
     legacy_mutation_rejected = (
-        legacy_end_action_mutant != menu_method
-        and legacy_listener_marker in menu_method
-        and ".withEndAction {" in legacy_end_action_mutant
-        and bool(legacy_mutant_missing_callbacks)
+        menu_method.count(animator_driver_marker) == 1
+        and legacy_driver_mutant != menu_method
+        and animator_driver_marker not in legacy_driver_mutant
+        and "sheet.animate()" in legacy_driver_mutant
     )
     sample_counter_update_index = menu_method.find(
         "menuGeometryStableLayoutSamples = if (currentLayoutSignature == null) 0 else 1",
@@ -561,6 +554,19 @@ def main() -> None:
         or menu_method.count("var menuGeometryAnimationFinished = false") != 1
         or menu_method.count("menuGeometryAnimationFinished = true") != 1
         or initial_animation_state > animation_finished_write
+        or "var menuGeometryAnimatorHandle: android.animation.ValueAnimator? = null" not in menu_method
+        or menu_method.count("android.animation.ValueAnimator.ofFloat(0f, 1f)") != 1
+        or "duration = 400L" not in menu_method
+        or "interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)" not in menu_method
+        or "addUpdateListener { frame ->" not in menu_method
+        or "sheet.alpha = progress" not in menu_method
+        or "sheet.translationY = entranceOffsetPx * (1f - progress)" not in menu_method
+        or "menuGeometryAnimatorHandle = entranceAnimator" not in menu_method
+        or "entranceAnimator.start()" not in menu_method
+        or "driver=value-animator|durationMs=400" not in menu_method
+        or "sheet.animate()" in menu_method
+        or "ViewPropertyAnimator" in menu_method
+        or ".setListener(" in menu_method
         or ".withEndAction {" in menu_method
         or "sheet.alpha >= 0.999f" in scheduler_block
         or "kotlin.math.abs(sheet.translationY)" in scheduler_block
@@ -628,7 +634,8 @@ def main() -> None:
         and "disposeMenuGeometryObservation()" in dismissal_block
         and success_complete_index >= 0 and success_cleanup_index > success_complete_index
         and "menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }" in menu_method
-        and "menuGeometryAnimatorHandle?.setListener(null)" in menu_method
+        and "menuGeometryAnimatorHandle?.removeAllUpdateListeners()" in menu_method
+        and "menuGeometryAnimatorHandle?.removeAllListeners()" in menu_method
         and "menuGeometryAnimatorHandle?.cancel()" in menu_method
         and "menuGeometryAnimatorHandle = null" in menu_method
         and 'completeMenuGeometryAnimation("animation-cancel")' in menu_method
@@ -788,7 +795,7 @@ def main() -> None:
     mutated_missing_cancel = menu_method.replace(cancel_callback, "Unit", 1)
     if mutated_missing_cancel == menu_method or cancel_callback not in menu_method:
         fail("removing Animator.onAnimationCancel escaped the master-OFF cancellation fixture")
-    print("[preflight][menu-animation-settle] PASS Animator terminal/cancel callbacks, requestLayout-before-settle, two identical post-animation samples, completed layout, original 1,500ms deadline, animator cleanup and Dialog instance; stability/deadline/order/legacy-withEndAction mutations rejected", flush=True)
+    print("[preflight][menu-animation-settle] PASS standalone ValueAnimator terminal/cancel callbacks, same 400ms path, requestLayout-before-settle, two identical post-animation samples, completed layout, original 1,500ms deadline, listener cleanup and Dialog instance; driver/stability/deadline/order mutations rejected", flush=True)
 
     required_policy = (
         "const val HOST_CLICKABLE = false",

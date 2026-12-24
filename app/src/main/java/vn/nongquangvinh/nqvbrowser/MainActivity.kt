@@ -11226,7 +11226,7 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
         var menuGeometryScrollView: ScrollView? = null
-        var menuGeometryAnimatorHandle: android.view.ViewPropertyAnimator? = null
+        var menuGeometryAnimatorHandle: android.animation.ValueAnimator? = null
         var menuGeometryPreviousStableLayoutSignature: String? = null
         var menuGeometryStableLayoutSamples = 0
         var menuGeometryAnimationStarted = false
@@ -11267,8 +11267,9 @@ open class MainActivity : android.app.Activity() {
             menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }
             menuGeometrySettleRunnable = null
             menuGeometryScrollView = null
-            // Clear the listener before cancellation so a disposed Dialog cannot re-enter settlement.
-            menuGeometryAnimatorHandle?.setListener(null)
+            // Detach frame updates and terminal callbacks before cancelling a disposed Dialog's animator.
+            menuGeometryAnimatorHandle?.removeAllUpdateListeners()
+            menuGeometryAnimatorHandle?.removeAllListeners()
             menuGeometryAnimatorHandle?.cancel()
             menuGeometryAnimatorHandle = null
         }
@@ -12033,8 +12034,8 @@ open class MainActivity : android.app.Activity() {
             uiHandler.post(settle)
         }
 
-        // The terminal Animator listener handles both natural completion and cancellation.
-        // ViewPropertyAnimator.withEndAction is not guaranteed to run after cancellation.
+        // Explicit Animator terminal callbacks handle both natural completion and cancellation.
+        // Avoid View-owned completion actions that can be skipped during transient window reparenting.
         val completeMenuGeometryAnimation: (String) -> Unit = { source ->
             if (!menuGeometryComplete && dialog.isShowing && !menuGeometryAnimationFinished) {
                 sheet.alpha = 1f
@@ -12238,19 +12239,23 @@ open class MainActivity : android.app.Activity() {
                 menuGeometryAnimationStarted = true
                 android.util.Log.d(
                     "NQV-Menu",
-                    "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler"
+                    "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler|" +
+                        "driver=value-animator|durationMs=400"
                 )
                 scheduleMenuGeometryMeasurement("animation-start")
                 sheet.alpha = 0f
-                sheet.translationY = dp(12).toFloat()
-                val entranceAnimator = sheet.animate()
-                menuGeometryAnimatorHandle = entranceAnimator
-                entranceAnimator
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(400L)
-                    .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
-                    .setListener(object : android.animation.AnimatorListenerAdapter() {
+                val entranceOffsetPx = dp(12).toFloat()
+                sheet.translationY = entranceOffsetPx
+                // Keep animation timing independent of the transient Dialog View attach/reparent queue.
+                val entranceAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 400L
+                    interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)
+                    addUpdateListener { frame ->
+                        val progress = frame.animatedValue as Float
+                        sheet.alpha = progress
+                        sheet.translationY = entranceOffsetPx * (1f - progress)
+                    }
+                    addListener(object : android.animation.AnimatorListenerAdapter() {
                         override fun onAnimationCancel(animation: android.animation.Animator) {
                             completeMenuGeometryAnimation("animation-cancel")
                         }
@@ -12258,7 +12263,9 @@ open class MainActivity : android.app.Activity() {
                             completeMenuGeometryAnimation("animation-end")
                         }
                     })
-                    .start()
+                }
+                menuGeometryAnimatorHandle = entranceAnimator
+                entranceAnimator.start()
             }
             if (!animationStartPosted) {
                 menuGeometryAnimationStartQueued = false
