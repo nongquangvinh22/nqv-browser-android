@@ -8579,11 +8579,19 @@ def _test_ui_observation_budget_1071():
     )
     if "NQV-Menu-tag-filter" not in menu_log_reader_violations(no_tag_filter_mutation):
         raise AssertionError("Changing the NQV-Menu tag filter escaped its exact mutation")
+    full_buffer_dump_anchor = 'return ["logcat", "-b", "main", "-v", "time", "-s", "NQV-Menu:V"]'
+    command_start = reader_member.find("def _menu_scroll_diagnostic_logcat_args():")
+    command_end = reader_member.find("\ndef _menu_scroll_diagnostic_logcat_snapshot(", command_start)
+    command_member = reader_member[command_start:command_end] if command_start >= 0 and command_end > command_start else ""
+    if command_member.count(full_buffer_dump_anchor) != 1:
+        raise AssertionError("Expected exactly one live NQV-Menu argv anchor for the filtered dump mutation")
     full_buffer_dump_mutation = reader_member.replace(
-        '"-s", "NQV-Menu:V",',
-        '"-d", "-m", "1024", "-e", MENU_SCROLL_LOGCAT_REGEX, "-s", "NQV-Menu:V",',
+        full_buffer_dump_anchor,
+        'return ["logcat", "-b", "main", "-v", "time", "-d", "-t", "1000", "-m", "1024", "-e", MENU_SCROLL_LOGCAT_REGEX, "-s", "NQV-Menu:V"]',
         1,
     )
+    if full_buffer_dump_mutation == reader_member:
+        raise AssertionError("Filtered logcat dump mutation did not change the live argv helper")
     if "persistent-stream-no-buffer-dump" not in menu_log_reader_violations(full_buffer_dump_mutation):
         raise AssertionError("Reintroducing a filtered logcat dump escaped its exact mutation")
     blocking_reader_process_mutation = reader_member.replace(

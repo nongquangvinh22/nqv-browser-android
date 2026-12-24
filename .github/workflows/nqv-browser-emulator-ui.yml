@@ -2127,6 +2127,17 @@ jobs:
               or any(token in menu_snapshot_gate for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen("))
           ):
               raise SystemExit("UI snapshot menu gate must inspect the in-memory marker buffer without blocking ADB")
+          menu_logcat_args = top_level_source_member(
+              harness,
+              "def _menu_scroll_diagnostic_logcat_args():",
+              "def _menu_scroll_diagnostic_logcat_snapshot(",
+          )
+          if (
+              not menu_logcat_args
+              or '"-s", "NQV-Menu:V"' not in menu_logcat_args
+              or any(token in menu_logcat_args for token in ('"-d"', '"-t"', '"-m"', '"-e"'))
+          ):
+              raise SystemExit("Persistent NQV-Menu argv must keep tag filtering and reject historical logcat dump options")
           menu_press = harness.rfind('capture_pointer_press("Menu NQV Browser"')
           settings_origin = harness.rfind("settings_origin_snapshot = request_app_navigation_snapshot(")
           logcat_clear = harness.rfind('adb("logcat", "-c")', 0, settings_origin)

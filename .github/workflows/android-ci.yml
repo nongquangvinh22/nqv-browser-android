@@ -1776,6 +1776,17 @@ jobs:
               or any(token in menu_snapshot_gate for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen("))
           ):
               raise SystemExit("UI snapshot menu gate must inspect the in-memory marker buffer without blocking ADB")
+          menu_logcat_args = top_level_source_member(
+              harness,
+              "def _menu_scroll_diagnostic_logcat_args():",
+              "def _menu_scroll_diagnostic_logcat_snapshot(",
+          )
+          if (
+              not menu_logcat_args
+              or '"-s", "NQV-Menu:V"' not in menu_logcat_args
+              or any(token in menu_logcat_args for token in ('"-d"', '"-t"', '"-m"', '"-e"'))
+          ):
+              raise SystemExit("Persistent NQV-Menu argv must keep tag filtering and reject historical logcat dump options")
 
           startup_foreground_policy = Path(".github/scripts/startup_foreground_policy.py").read_text(encoding="utf-8")
           startup_foreground_preflight = Path(".github/scripts/startup_foreground_preflight.py").read_text(encoding="utf-8")
