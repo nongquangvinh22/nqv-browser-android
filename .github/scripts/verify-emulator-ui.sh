@@ -11204,8 +11204,8 @@ def _test_ui_observation_budget_1071():
         "cold relaunch must await a focused current-process snapshot before navigation",
     )
     require_call_count(
-        fallback_member, "wait_for_acceptance_channel_ready", 1,
-        "app-owned snapshot must wait for the current resumed receiver/Activity",
+        fallback_member, "wait_for_acceptance_channel_ready", 2,
+        "app-owned warm and cold snapshot routes must each wait for the current resumed receiver/Activity",
     )
     owner_probe_member = require_app_view_owner_probe_contract(fallback_member)
     require_app_view_owner_probe_deadline_policy(owner_probe_deadline_policy)
@@ -13186,7 +13186,89 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             and isinstance(node.func, ast.Name)
             and node.func.id == "wait_for_acceptance_channel_ready"
         ]
-        if len(readiness_calls) != 2:
+        warm_readiness_guard_test = ast.parse(
+            'owner_kind == previous_identity["ownerKind"]', mode="eval"
+        ).body
+        cold_readiness_guard_test = ast.parse(
+            "readiness is None", mode="eval"
+        ).body
+        warm_readiness_guards = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(warm_readiness_guard_test, include_attributes=False)
+        ]
+        cold_readiness_guards = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(cold_readiness_guard_test, include_attributes=False)
+        ]
+
+        def readiness_assignment_in_guard(guard):
+            return [
+                node for node in ast.walk(guard)
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "readiness"
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "wait_for_acceptance_channel_ready"
+            ]
+
+        expected_warm_readiness = ast.parse(
+            "wait_for_acceptance_channel_ready("
+            "owner_kind, "
+            "'PrivateActivity' if owner_kind == 'private' else 'MainActivity', "
+            "package + (':private' if owner_kind == 'private' else ''), "
+            "timeout=min(8.0, marker_remaining), "
+            "label='uiautomator-app-snapshot-owner-revalidation', "
+            "external_deadline=readiness_deadline)",
+            mode="eval",
+        ).body
+        expected_cold_readiness = ast.parse(
+            "wait_for_acceptance_channel_ready("
+            "owner_kind, expected_activity, expected_process, "
+            "timeout=min(8.0, marker_remaining), "
+            "label='uiautomator-app-snapshot', external_deadline=deadline)",
+            mode="eval",
+        ).body
+        warm_readiness_assignments = (
+            readiness_assignment_in_guard(warm_readiness_guards[0])
+            if len(warm_readiness_guards) == 1 else []
+        )
+        cold_readiness_assignments = (
+            readiness_assignment_in_guard(cold_readiness_guards[0])
+            if len(cold_readiness_guards) == 1 else []
+        )
+        all_readiness_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "readiness"
+        ]
+        readiness_initializers = [
+            node for node in all_readiness_assignments
+            if isinstance(node.value, ast.Constant) and node.value.value is None
+        ]
+        if (
+            len(readiness_calls) != 2
+            or len(warm_readiness_guards) != 1
+            or len(cold_readiness_guards) != 1
+            or len(warm_readiness_assignments) != 1
+            or len(cold_readiness_assignments) != 1
+            or ast.dump(warm_readiness_assignments[0].value, include_attributes=False)
+                != ast.dump(expected_warm_readiness, include_attributes=False)
+            or ast.dump(cold_readiness_assignments[0].value, include_attributes=False)
+                != ast.dump(expected_cold_readiness, include_attributes=False)
+            or len(all_readiness_assignments) != 3
+            or len(readiness_initializers) != 1
+            or not (
+                warm_readiness_guards[0].lineno < cold_readiness_guards[0].lineno
+            )
+        ):
             violations.append("warm-and-cold-routes-must-read-current-owner-readiness")
         identity_calls = [
             node for node in ast.walk(tree)
@@ -13245,6 +13327,46 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         removed_identity_gate_mutation
     ):
         raise AssertionError("Removing exact current-owner identity validation escaped its mutation")
+
+    def mutate_owner_readiness_route(candidate, guard_expression):
+        mutation_tree = ast.parse(candidate, filename="<owner-readiness-route-mutation>")
+        expected_guard = ast.parse(guard_expression, mode="eval").body
+        guards = [
+            node for node in ast.walk(mutation_tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected_guard, include_attributes=False)
+        ]
+        if len(guards) != 1:
+            raise AssertionError("Owner readiness route mutation could not bind one exact route guard")
+        assignments = [
+            node for node in ast.walk(guards[0])
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "readiness"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "wait_for_acceptance_channel_ready"
+        ]
+        if len(assignments) != 1:
+            raise AssertionError("Owner readiness route mutation expected one guarded live readiness call")
+        assignments[0].value.func.id = "wait_for_acceptance_channel_ready_removed"
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    for route_label, route_guard in (
+        ("warm", 'owner_kind == previous_identity["ownerKind"]'),
+        ("cold", "readiness is None"),
+    ):
+        changed_route = mutate_owner_readiness_route(normal_snapshot_member, route_guard)
+        route_violations = warm_owner_revalidation_violations(changed_route)
+        if "warm-and-cold-routes-must-read-current-owner-readiness" not in route_violations:
+            raise AssertionError(
+                "Removing the " + route_label
+                + " current-owner readiness call escaped its route mutation: "
+                + repr(route_violations)
+            )
     if metadata_callsite_violations(normal_snapshot_member, "deadline"):
         raise AssertionError(
             "Normal snapshot metadata reader must preserve its nonce path and menu/section deadline: "
@@ -13343,6 +13465,13 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         "[acceptance][app-view-metadata-read-fixtures] PASS same-nonce-timeout-retry=2x1.2s; "
         "80ms-backoff; original-deadline-preserved; stale-nonce-rejected; "
         "deadline-exhaustion-fail-closed; no-new-dispatch",
+        flush=True,
+    )
+
+    print(
+        "[acceptance][app-view-owner-revalidation] PASS two guarded live readiness routes; "
+        "warm-owner exact PID/process/receiver/Activity identity; cold-current-owner handoff; "
+        "warm-call mutation=REJECTED; cold-call mutation=REJECTED",
         flush=True,
     )
 
