@@ -9229,7 +9229,6 @@ def _test_ui_observation_budget_1071():
     )
     attempt_call_contract = "minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS"
     fallback_gate_contract = "if not fallback_budget_ready:"
-    marker_gate_contract = "if not app_view_marker_budget_ready(marker_remaining):"
 
     stale_owner_contract = (
         '    if not process_instance or process_instance != str(activity.get("processInstanceId") or ""):\n'
@@ -9391,27 +9390,87 @@ def _test_ui_observation_budget_1071():
                 "UIAutomator minimum_attempt_seconds must evaluate to exactly 3.25s"
             )
 
-    def require_if_not_call_contract(actual, function_name, argument_name, label, reason):
-        tree = parse_live_member(actual, label)
-        matches = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.If):
-                continue
-            test = node.test
-            if not (
-                isinstance(test, ast.UnaryOp)
-                and isinstance(test.op, ast.Not)
-                and isinstance(test.operand, ast.Call)
-                and isinstance(test.operand.func, ast.Name)
-                and test.operand.func.id == function_name
-                and len(test.operand.args) == 1
-                and isinstance(test.operand.args[0], ast.Name)
-                and test.operand.args[0].id == argument_name
-            ):
-                continue
-            matches.append(node)
-        if len(matches) != 1:
+    def require_app_view_marker_gate_contract(actual):
+        reason = "app-view snapshot must preserve independent warm and cold 2.75s marker gates before receiver/Activity reads"
+        tree = parse_live_member(actual, "app-view warm/cold marker-gate routes")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "application_ui_tree_snapshot"
+        ]
+        if len(functions) != 1:
             raise AssertionError(reason)
+        function = functions[0]
+        warm_condition = ast.parse(
+            'owner_kind == previous_identity["ownerKind"]', mode="eval"
+        ).body
+        cold_condition = ast.parse("readiness is None", mode="eval").body
+        marker_condition = ast.parse(
+            "not app_view_marker_budget_ready(marker_remaining)", mode="eval"
+        ).body
+        warm_routes = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(warm_condition, include_attributes=False)
+        ]
+        cold_routes = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(cold_condition, include_attributes=False)
+        ]
+        all_marker_gates = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(marker_condition, include_attributes=False)
+        ]
+        if len(warm_routes) != 1 or len(cold_routes) != 1 or len(all_marker_gates) != 2:
+            raise AssertionError(reason)
+
+        def validate_route(route, marker_expression):
+            gates = [
+                node for node in ast.walk(route)
+                if isinstance(node, ast.If)
+                and ast.dump(node.test, include_attributes=False)
+                    == ast.dump(marker_condition, include_attributes=False)
+            ]
+            marker_assignments = [
+                node for node in route.body
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "marker_remaining"
+            ]
+            expected_marker = ast.parse(marker_expression, mode="eval").body
+            readiness_calls = [
+                node for node in ast.walk(route)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "wait_for_acceptance_channel_ready"
+            ]
+            fail_closed_raises = [
+                statement for gate in gates for statement in gate.body
+                if isinstance(statement, ast.Raise)
+                and isinstance(statement.exc, ast.Call)
+                and isinstance(statement.exc.func, ast.Name)
+                and statement.exc.func.id == "UiObservationUnavailableError"
+            ]
+            if (
+                len(gates) != 1 or gates[0] not in route.body
+                or len(marker_assignments) != 1
+                or ast.dump(marker_assignments[0].value, include_attributes=False)
+                    != ast.dump(expected_marker, include_attributes=False)
+                or route.body.index(marker_assignments[0]) >= route.body.index(gates[0])
+                or len(readiness_calls) != 1
+                or gates[0].lineno >= readiness_calls[0].lineno
+                or len(fail_closed_raises) != 1
+            ):
+                raise AssertionError(reason)
+
+        validate_route(warm_routes[0], "readiness_deadline - time.monotonic()")
+        validate_route(cold_routes[0], "deadline - time.monotonic()")
 
     def require_fallback_budget_dispatch_contract(actual):
         """Bind the selected cold/warm policy and shared fail-closed gate to the live snapshot call."""
@@ -10906,6 +10965,41 @@ def _test_ui_observation_budget_1071():
             raise AssertionError("Launcher fixture mutation target has an invalid AST source span")
         return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
+    def mutate_app_view_marker_gate_route(actual, route_name):
+        tree = parse_live_member(actual, "app-view marker-gate route mutation")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "application_ui_tree_snapshot"
+        ]
+        route_conditions = {
+            "warm": 'owner_kind == previous_identity["ownerKind"]',
+            "cold": "readiness is None",
+        }
+        if route_name not in route_conditions or len(functions) != 1:
+            raise AssertionError("app-view marker-gate mutation must identify one warm or cold route")
+        expected_route = ast.parse(route_conditions[route_name], mode="eval").body
+        routes = [
+            node for node in ast.walk(functions[0])
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected_route, include_attributes=False)
+        ]
+        marker_condition = ast.parse(
+            "not app_view_marker_budget_ready(marker_remaining)", mode="eval"
+        ).body
+        gates = [
+            gate for route in routes for gate in ast.walk(route)
+            if isinstance(gate, ast.If)
+            and ast.dump(gate.test, include_attributes=False)
+                == ast.dump(marker_condition, include_attributes=False)
+        ]
+        if len(routes) != 1 or len(gates) != 1:
+            raise AssertionError(
+                "app-view " + route_name + " marker-gate mutation expected one route gate"
+            )
+        return replace_ast_source_node(actual, gates[0].test, "False")
+
     def mutate_launcher_assignment(actual, name, replacement, label):
         tree = ast.parse(actual)
         values = []
@@ -11423,11 +11517,8 @@ def _test_ui_observation_budget_1071():
     reserve_after_contract = require_ui_automator_reserve_contract(ui_tree_member)
     require_ui_automator_attempt_contract(ui_tree_member)
     require_fallback_budget_dispatch_contract(ui_tree_member)
-    require_if_not_call_contract(
-        fallback_member, "app_view_marker_budget_ready", "marker_remaining",
-        "app-view marker gate",
-        "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
-    )
+    marker_gate_reason = "app-view snapshot must preserve independent warm and cold 2.75s marker gates before receiver/Activity reads"
+    require_app_view_marker_gate_contract(fallback_member)
     require_grace_formula_contract(grace_policy)
     require_if_returns(
         grace_policy, "not grace_available", "None",
@@ -11628,20 +11719,20 @@ def _test_ui_observation_budget_1071():
         "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
     )
 
-    # Mutations 9-10: bypass the live marker gate or accept every marker remainder.
-    mutated_marker_gate = mutate_exactly_once(
-        fallback_member, marker_gate_contract, "if False:", "Marker gate",
-    )
-    require_mutation_rejected_by(
-        mutated_marker_gate,
-        lambda actual: require_if_not_call_contract(
-            actual, "app_view_marker_budget_ready", "marker_remaining",
-            "app-view marker gate",
-            "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
-        ),
-        "Marker gate",
-        "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
-    )
+    # Mutations 9-10: independently remove the warm and cold route marker gates.
+    for marker_route, marker_label in (
+        ("warm", "Warm marker gate"),
+        ("cold", "Cold marker gate"),
+    ):
+        mutated_marker_gate = mutate_app_view_marker_gate_route(
+            fallback_member, marker_route,
+        )
+        require_mutation_rejected_by(
+            mutated_marker_gate,
+            require_app_view_marker_gate_contract,
+            marker_label,
+            marker_gate_reason,
+        )
     marker_minimum_contract = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
     mutated_marker_minimum = mutate_exactly_once(
         marker_policy, marker_minimum_contract, "return True", "Marker minimum",
@@ -12652,7 +12743,8 @@ def _test_ui_observation_budget_1071():
         "Fallback gate",
         "Warm fallback route",
         "Cold fallback route",
-        "Marker gate",
+        "Warm marker gate",
+        "Cold marker gate",
         "Marker minimum",
         "One-shot grace gate",
         "One-shot grace consumption",
@@ -12711,12 +12803,12 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 85 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 86 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 85 unique live-source mutations: "
+            "Harness mutation matrix must reject all 86 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
-    print("[acceptance][harness-mutation-matrix] PASS mutations=85", flush=True)
+    print("[acceptance][harness-mutation-matrix] PASS mutations=86", flush=True)
 
     if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
         raise AssertionError("8.75s must select a complete UIAutomator observation cycle")
