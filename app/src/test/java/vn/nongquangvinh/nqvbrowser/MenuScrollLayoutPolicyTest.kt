@@ -101,6 +101,81 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun dialogPreplacementMovesOnlyTheBottomEdgeAndVerifiesFreshMeasuredBounds() {
+        val placement = MenuScrollLayoutPolicy.planDialogPlacementAboveDock(
+            scrollBottomPx = 2_129,
+            dockTopPx = 2_114,
+            windowTopPx = 100,
+            windowBottomPx = 2_200,
+            windowYOffsetPx = 66,
+            requiredClearancePx = 44,
+            minimumWindowHeightPx = 300
+        )
+        assertTrue(placement != null)
+        val planned = placement!!
+        assertEquals(59, planned.shiftUpPx)
+        assertEquals(125, planned.yOffsetPx)
+        assertEquals(2_041, planned.heightPx)
+        assertTrue(
+            MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(
+                beforeWindowTopPx = 100,
+                afterWindowTopPx = 100,
+                beforeWindowBottomPx = 2_200,
+                afterWindowBottomPx = 2_141,
+                beforeScrollBottomPx = 2_129,
+                afterScrollBottomPx = 2_070,
+                beforeDockTopPx = 2_114,
+                afterDockTopPx = 2_114,
+                shiftUpPx = planned.shiftUpPx,
+                requiredClearancePx = 44
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(
+                100, 101, 2_200, 2_141, 2_129, 2_070, 2_114, 2_114, 59, 44
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(
+                100, 100, 2_200, 2_141, 2_129, 2_070, 2_114, 2_115, 59, 44
+            )
+        )
+    }
+
+    @Test
+    fun dialogPreplacementPreservesExistingFitAndRejectsInsufficientOrInvalidWindowSpace() {
+        val alreadyFits = MenuScrollLayoutPolicy.planDialogPlacementAboveDock(
+            scrollBottomPx = 2_050,
+            dockTopPx = 2_114,
+            windowTopPx = 100,
+            windowBottomPx = 2_200,
+            windowYOffsetPx = 66,
+            requiredClearancePx = 44,
+            minimumWindowHeightPx = 300
+        )
+        assertTrue(alreadyFits != null)
+        assertEquals(0, alreadyFits!!.shiftUpPx)
+        assertEquals(66, alreadyFits.yOffsetPx)
+        assertEquals(2_100, alreadyFits.heightPx)
+
+        assertTrue(
+            MenuScrollLayoutPolicy.planDialogPlacementAboveDock(
+                2_129, 2_114, 100, 450, 66, 44, 300
+            ) == null
+        )
+        assertTrue(
+            MenuScrollLayoutPolicy.planDialogPlacementAboveDock(
+                2_129, 2_114, 100, 2_200, Int.MAX_VALUE, 44, 300
+            ) == null
+        )
+        assertTrue(
+            MenuScrollLayoutPolicy.planDialogPlacementAboveDock(
+                0, 2_114, 100, 2_200, 66, 44, 300
+            ) == null
+        )
+    }
+
+    @Test
     fun menuInitialGeometryDeadlineStartsOnlyAfterEntranceAnimationStarts() {
         assertFalse(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = false))
         assertTrue(MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(animationStarted = true))

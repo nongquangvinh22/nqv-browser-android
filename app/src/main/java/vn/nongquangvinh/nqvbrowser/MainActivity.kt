@@ -11232,6 +11232,22 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryAnimationStarted = false
         var menuGeometryAnimationFinished = false
         var menuGeometryInstanceId = 0
+        var menuGeometryPlacementPrepared = false
+        var menuGeometryPlacementPending = false
+        var menuGeometryAnimationStartQueued = false
+        var menuGeometryPlacementObserver: android.view.ViewTreeObserver? = null
+        var menuGeometryPlacementListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
+        var startMenuGeometryEntranceAnimation: (() -> Unit)? = null
+
+        fun removeMenuGeometryPlacementListener() {
+            val observer = menuGeometryPlacementObserver
+            val listener = menuGeometryPlacementListener
+            if (observer?.isAlive == true && listener != null) {
+                observer.removeOnGlobalLayoutListener(listener)
+            }
+            menuGeometryPlacementObserver = null
+            menuGeometryPlacementListener = null
+        }
 
         fun removeMenuGeometryLayoutListener() {
             val observer = menuGeometryLayoutObserver
@@ -11242,6 +11258,7 @@ open class MainActivity : android.app.Activity() {
         }
 
         fun disposeMenuGeometryObservation() {
+            removeMenuGeometryPlacementListener()
             removeMenuGeometryLayoutListener()
             menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometryDeadlineRunnable = null
@@ -12042,6 +12059,141 @@ open class MainActivity : android.app.Activity() {
             failMenuGeometryObservation("initial-dialog-decor-unavailable", "dialog-showed-without-decor")
             return
         }
+        fun prepareMenuWindowPlacement() {
+            if (
+                menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed ||
+                menuGeometryPlacementPrepared || menuGeometryPlacementPending
+            ) return
+            val decor = menuDialogDecor
+            val menuWindow = dialog.window
+            if (decor == null || menuWindow == null) {
+                failMenuGeometryObservation("window-placement-owner-unavailable",
+                    "dialogDecor=\${decor != null};window=\${menuWindow != null}")
+                return
+            }
+            val layoutRequested = decor.isLayoutRequested || sheet.isLayoutRequested ||
+                scroll.isLayoutRequested || content.isLayoutRequested || toolbarRoot.isLayoutRequested
+            if (
+                !decor.isLaidOut || !sheet.isLaidOut || !scroll.isLaidOut ||
+                !toolbarRoot.isLaidOut || layoutRequested ||
+                scroll.width <= 0 || scroll.height <= 0 || toolbarRoot.height <= 0
+            ) return
+
+            val scrollLocation = IntArray(2)
+            val dockLocation = IntArray(2)
+            val windowLocation = IntArray(2)
+            scroll.getLocationOnScreen(scrollLocation)
+            toolbarRoot.getLocationOnScreen(dockLocation)
+            decor.getLocationOnScreen(windowLocation)
+            val beforeScrollBottomPx = scrollLocation[1] + scroll.height
+            val beforeDockTopPx = dockLocation[1]
+            val beforeWindowTopPx = windowLocation[1]
+            val beforeWindowBottomPx = beforeWindowTopPx + decor.height
+            val windowAttributes = menuWindow.attributes
+            val requiredClearancePx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)
+            val minimumWindowHeightPx = sheet.paddingTop + sheet.paddingBottom +
+                dp(50 + 76 + 160)
+            val placement = MenuScrollLayoutPolicy.planDialogPlacementAboveDock(
+                scrollBottomPx = beforeScrollBottomPx,
+                dockTopPx = beforeDockTopPx,
+                windowTopPx = beforeWindowTopPx,
+                windowBottomPx = beforeWindowBottomPx,
+                windowYOffsetPx = windowAttributes.y,
+                requiredClearancePx = requiredClearancePx,
+                minimumWindowHeightPx = minimumWindowHeightPx
+            )
+            if (placement == null) {
+                failMenuGeometryObservation(
+                    "window-placement-insufficient-space",
+                    "scrollBottomPx=$beforeScrollBottomPx;dockTopPx=$beforeDockTopPx;" +
+                        "windowTopPx=$beforeWindowTopPx;windowBottomPx=$beforeWindowBottomPx;" +
+                        "windowYOffsetPx=\${windowAttributes.y};minimumWindowHeightPx=$minimumWindowHeightPx"
+                )
+                return
+            }
+            if (placement.shiftUpPx == 0) {
+                menuGeometryPlacementPrepared = true
+                android.util.Log.i(
+                    "NQV-Menu",
+                    "MENU_WINDOW_PLACEMENT_VERIFIED|shiftUpPx=0|scrollBottomPx=$beforeScrollBottomPx|" +
+                        "dockTopPx=$beforeDockTopPx|windowTopPx=$beforeWindowTopPx|windowBottomPx=$beforeWindowBottomPx"
+                )
+                startMenuGeometryEntranceAnimation?.invoke()
+                return
+            }
+
+            val placementObserver = decor.viewTreeObserver
+            if (!placementObserver.isAlive) {
+                failMenuGeometryObservation(
+                    "window-placement-layout-observer-unavailable",
+                    "scrollBottomPx=$beforeScrollBottomPx;dockTopPx=$beforeDockTopPx"
+                )
+                return
+            }
+            menuGeometryPlacementPending = true
+            val placementListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    removeMenuGeometryPlacementListener()
+                    menuGeometryPlacementPending = false
+                    if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return
+                    val afterScrollLocation = IntArray(2)
+                    val afterDockLocation = IntArray(2)
+                    val afterWindowLocation = IntArray(2)
+                    scroll.getLocationOnScreen(afterScrollLocation)
+                    toolbarRoot.getLocationOnScreen(afterDockLocation)
+                    decor.getLocationOnScreen(afterWindowLocation)
+                    val afterScrollBottomPx = afterScrollLocation[1] + scroll.height
+                    val afterDockTopPx = afterDockLocation[1]
+                    val afterWindowTopPx = afterWindowLocation[1]
+                    val afterWindowBottomPx = afterWindowTopPx + decor.height
+                    val placementPassed = MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(
+                        beforeWindowTopPx = beforeWindowTopPx,
+                        afterWindowTopPx = afterWindowTopPx,
+                        beforeWindowBottomPx = beforeWindowBottomPx,
+                        afterWindowBottomPx = afterWindowBottomPx,
+                        beforeScrollBottomPx = beforeScrollBottomPx,
+                        afterScrollBottomPx = afterScrollBottomPx,
+                        beforeDockTopPx = beforeDockTopPx,
+                        afterDockTopPx = afterDockTopPx,
+                        shiftUpPx = placement.shiftUpPx,
+                        requiredClearancePx = requiredClearancePx
+                    )
+                    if (!placementPassed) {
+                        failMenuGeometryObservation(
+                            "window-placement-post-layout-mismatch",
+                            "shiftUpPx=\${placement.shiftUpPx};beforeWindowTopPx=$beforeWindowTopPx;" +
+                                "afterWindowTopPx=$afterWindowTopPx;beforeWindowBottomPx=$beforeWindowBottomPx;" +
+                                "afterWindowBottomPx=$afterWindowBottomPx;beforeScrollBottomPx=$beforeScrollBottomPx;" +
+                                "afterScrollBottomPx=$afterScrollBottomPx;beforeDockTopPx=$beforeDockTopPx;" +
+                                "afterDockTopPx=$afterDockTopPx;requiredClearancePx=$requiredClearancePx"
+                        )
+                        return
+                    }
+                    menuGeometryPlacementPrepared = true
+                    android.util.Log.i(
+                        "NQV-Menu",
+                        "MENU_WINDOW_PLACEMENT_VERIFIED|shiftUpPx=\${placement.shiftUpPx}|" +
+                            "scrollBottomPx=$afterScrollBottomPx|dockTopPx=$afterDockTopPx|" +
+                            "windowTopPx=$afterWindowTopPx|windowBottomPx=$afterWindowBottomPx"
+                    )
+                    startMenuGeometryEntranceAnimation?.invoke()
+                }
+            }
+            menuGeometryPlacementObserver = placementObserver
+            menuGeometryPlacementListener = placementListener
+            placementObserver.addOnGlobalLayoutListener(placementListener)
+            windowAttributes.height = placement.heightPx
+            windowAttributes.y = placement.yOffsetPx
+            menuWindow.attributes = windowAttributes
+            android.util.Log.i(
+                "NQV-Menu",
+                "MENU_WINDOW_PLACEMENT_REQUESTED|shiftUpPx=\${placement.shiftUpPx}|" +
+                    "beforeScrollBottomPx=$beforeScrollBottomPx|dockTopPx=$beforeDockTopPx|" +
+                    "beforeWindowTopPx=$beforeWindowTopPx|beforeWindowBottomPx=$beforeWindowBottomPx|" +
+                    "nextHeightPx=\${placement.heightPx}|nextYOffsetPx=\${placement.yOffsetPx}"
+            )
+        }
+
         val initialObserver = menuDialogDecor.viewTreeObserver
         if (!initialObserver.isAlive) {
             failMenuGeometryObservation("initial-dialog-layout-observer-unavailable", "decorObserverAlive=false")
@@ -12049,54 +12201,69 @@ open class MainActivity : android.app.Activity() {
         }
         val initialLayoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
             override fun onGlobalLayout() {
-                removeMenuGeometryLayoutListener()
+                val layoutRequested = menuDialogDecor.isLayoutRequested || sheet.isLayoutRequested ||
+                    scroll.isLayoutRequested || content.isLayoutRequested || toolbarRoot.isLayoutRequested
+                if (
+                    !menuDialogDecor.isLaidOut || !sheet.isLaidOut || !scroll.isLaidOut ||
+                    !toolbarRoot.isLaidOut || layoutRequested ||
+                    scroll.width <= 0 || scroll.height <= 0 || toolbarRoot.height <= 0
+                ) return
+                removeMenuGeometryPlacementListener()
+                prepareMenuWindowPlacement()
                 scheduleMenuGeometryMeasurement("dialog-global-layout")
             }
         }
-        menuGeometryLayoutObserver = initialObserver
-        menuGeometryLayoutListener = initialLayoutListener
+        menuGeometryPlacementObserver = initialObserver
+        menuGeometryPlacementListener = initialLayoutListener
         initialObserver.addOnGlobalLayoutListener(initialLayoutListener)
 
-        // Dialog-open may be observed before the entrance animation terminates.
-        // Animator.onAnimationEnd releases the same bounded gate after normal end or cancellation.
+        // Dialog-open remains a non-starting hint. Animation still starts only after
+        // measured window placement, and the same 1,500ms deadline starts at animation-start.
         scheduleMenuGeometryMeasurement("dialog-open")
-        // Use the Activity's main Handler rather than View.post on a Dialog decor.
-        // Decor View.post can remain queued behind a detached-view attach run queue after
-        // transient WindowManager reparenting; the menu OPENING marker is already visible
-        // at this point, so the animation-start callback must not depend on decor attachment.
-        val animationStartPosted = uiHandler.post {
-            if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return@post
-            menuGeometryAnimationStarted = true
-            android.util.Log.d(
-                "NQV-Menu",
-                "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler"
-            )
-            // Start the unchanged absolute layout deadline only when the entrance animation can run.
-            scheduleMenuGeometryMeasurement("animation-start")
-            sheet.alpha = 0f
-            sheet.translationY = dp(12).toFloat()
-            val entranceAnimator = sheet.animate()
-            menuGeometryAnimatorHandle = entranceAnimator
-            entranceAnimator
-                .alpha(1f)
-                .translationY(0f)
-                .setDuration(400L)
-                .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
-                .setListener(object : android.animation.AnimatorListenerAdapter() {
-                    override fun onAnimationCancel(animation: android.animation.Animator) {
-                        completeMenuGeometryAnimation("animation-cancel")
-                    }
-                    override fun onAnimationEnd(animation: android.animation.Animator) {
-                        completeMenuGeometryAnimation("animation-end")
-                    }
-                })
-                .start()
-        }
-        if (!animationStartPosted) {
-            failMenuGeometryObservation(
-                "animation-start-main-handler-rejected",
-                "mainLooperHandlerAccepted=false;instance=$menuGeometryInstanceId"
-            )
+        startMenuGeometryEntranceAnimation = entranceStart@{
+            if (
+                menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed ||
+                !menuGeometryPlacementPrepared || menuGeometryAnimationStarted || menuGeometryAnimationStartQueued
+            ) return@entranceStart
+            menuGeometryAnimationStartQueued = true
+            val animationStartPosted = uiHandler.post {
+                menuGeometryAnimationStartQueued = false
+                if (
+                    menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed ||
+                    !menuGeometryPlacementPrepared || menuGeometryAnimationStarted
+                ) return@post
+                menuGeometryAnimationStarted = true
+                android.util.Log.d(
+                    "NQV-Menu",
+                    "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler"
+                )
+                scheduleMenuGeometryMeasurement("animation-start")
+                sheet.alpha = 0f
+                sheet.translationY = dp(12).toFloat()
+                val entranceAnimator = sheet.animate()
+                menuGeometryAnimatorHandle = entranceAnimator
+                entranceAnimator
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(400L)
+                    .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
+                    .setListener(object : android.animation.AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: android.animation.Animator) {
+                            completeMenuGeometryAnimation("animation-cancel")
+                        }
+                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                            completeMenuGeometryAnimation("animation-end")
+                        }
+                    })
+                    .start()
+            }
+            if (!animationStartPosted) {
+                menuGeometryAnimationStartQueued = false
+                failMenuGeometryObservation(
+                    "animation-start-main-handler-rejected",
+                    "mainLooperHandlerAccepted=false;instance=$menuGeometryInstanceId"
+                )
+            }
         }
     }
 

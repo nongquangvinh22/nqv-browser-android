@@ -11,6 +11,79 @@ internal object MenuScrollLayoutPolicy {
     const val MAX_SCROLL_BOTTOM_INSET_ATTEMPTS = 4
     const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L
 
+    data class DialogPlacement(
+        val yOffsetPx: Int,
+        val heightPx: Int,
+        val shiftUpPx: Int
+    )
+
+    /**
+     * Plan an exact bottom-edge correction using measured Dialog/ScrollView/dock coordinates.
+     * Increasing the bottom gravity offset while reducing height by the same amount preserves
+     * the Dialog top and moves only its bottom edge; a minimum content height is mandatory.
+     */
+    fun planDialogPlacementAboveDock(
+        scrollBottomPx: Int,
+        dockTopPx: Int,
+        windowTopPx: Int,
+        windowBottomPx: Int,
+        windowYOffsetPx: Int,
+        requiredClearancePx: Int,
+        minimumWindowHeightPx: Int
+    ): DialogPlacement? {
+        if (
+            scrollBottomPx <= 0 || dockTopPx <= 0 || windowTopPx < 0 ||
+            windowBottomPx <= windowTopPx || windowYOffsetPx < 0 ||
+            requiredClearancePx <= 0 || minimumWindowHeightPx <= 0
+        ) return null
+
+        val shiftLong = (
+            scrollBottomPx.toLong() -
+                (dockTopPx.toLong() - requiredClearancePx.toLong())
+            ).coerceAtLeast(0L)
+        if (shiftLong > Int.MAX_VALUE.toLong()) return null
+        val shift = shiftLong.toInt()
+        val currentHeight = windowBottomPx.toLong() - windowTopPx.toLong()
+        val nextHeight = currentHeight - shiftLong
+        val nextYOffset = windowYOffsetPx.toLong() + shiftLong
+        if (
+            nextHeight < minimumWindowHeightPx.toLong() ||
+            nextHeight > Int.MAX_VALUE.toLong() ||
+            nextYOffset > Int.MAX_VALUE.toLong()
+        ) return null
+
+        return DialogPlacement(
+            yOffsetPx = nextYOffset.toInt(),
+            heightPx = nextHeight.toInt(),
+            shiftUpPx = shift
+        )
+    }
+
+    /** Verify the actual post-layout Dialog, ScrollView, and stationary dock coordinates. */
+    fun acceptsAppliedDialogPlacement(
+        beforeWindowTopPx: Int,
+        afterWindowTopPx: Int,
+        beforeWindowBottomPx: Int,
+        afterWindowBottomPx: Int,
+        beforeScrollBottomPx: Int,
+        afterScrollBottomPx: Int,
+        beforeDockTopPx: Int,
+        afterDockTopPx: Int,
+        shiftUpPx: Int,
+        requiredClearancePx: Int
+    ): Boolean =
+        beforeWindowTopPx >= 0 &&
+            afterWindowTopPx == beforeWindowTopPx &&
+            beforeWindowBottomPx > beforeWindowTopPx &&
+            afterWindowBottomPx.toLong() == beforeWindowBottomPx.toLong() - shiftUpPx.toLong() &&
+            beforeScrollBottomPx > 0 &&
+            afterScrollBottomPx.toLong() == beforeScrollBottomPx.toLong() - shiftUpPx.toLong() &&
+            beforeDockTopPx > 0 &&
+            afterDockTopPx == beforeDockTopPx &&
+            shiftUpPx > 0 &&
+            requiredClearancePx > 0 &&
+            afterScrollBottomPx.toLong() <= afterDockTopPx.toLong() - requiredClearancePx.toLong()
+
     fun canAttemptScrollBottomInset(correctionCount: Int, elapsedMs: Long): Boolean =
         correctionCount in 0 until MAX_SCROLL_BOTTOM_INSET_ATTEMPTS &&
             elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS

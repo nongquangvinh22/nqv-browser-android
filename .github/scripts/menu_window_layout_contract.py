@@ -33,6 +33,10 @@ REASONS = {
         "the unchanged absolute 1,500ms deadline begins at animation-start, animation-end reprioritizes the pending "
         "post-animation settle sample without resetting it; two identical screen-space samples remain mandatory"
     ),
+    "window_layout_pre_animation_placement": (
+        "the real measured ScrollView must be positioned above the stationary fixed dock before its entrance animation; "
+        "preserve the Dialog top, verify exact post-layout movement, and reject insufficient remaining height"
+    ),
 }
 
 
@@ -145,7 +149,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         return "window_layout_initial_observation"
     listener_registration = method[initial_listener:register]
     if (
-        "removeMenuGeometryLayoutListener()" not in listener_registration
+        "removeMenuGeometryPlacementListener()" not in listener_registration
         or 'scheduleMenuGeometryMeasurement("dialog-global-layout")' not in listener_registration
         or method.count("initialObserver.addOnGlobalLayoutListener(initialLayoutListener)") != 1
     ):
@@ -253,6 +257,126 @@ def _classify_initial_menu_observation(method: str) -> str | None:
 
 
 
+def _classify_pre_animation_dialog_placement(
+    method: str, policy_source: str, test_source: str
+) -> str | None:
+    """Require measured pre-animation Dialog fit and exact post-layout owner/bounds proof."""
+    state_tokens = (
+        "var menuGeometryPlacementPrepared = false",
+        "var menuGeometryPlacementPending = false",
+        "var menuGeometryPlacementObserver: android.view.ViewTreeObserver? = null",
+        "var menuGeometryPlacementListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null",
+        "fun removeMenuGeometryPlacementListener()",
+        "observer.removeOnGlobalLayoutListener(listener)",
+        "menuGeometryPlacementObserver = null",
+        "menuGeometryPlacementListener = null",
+    )
+    if any(token not in method for token in state_tokens):
+        return "window_layout_pre_animation_placement"
+
+    prepare_start = method.find("fun prepareMenuWindowPlacement()")
+    prepare_end = method.find("\n        val initialObserver", prepare_start)
+    if prepare_start < 0 or prepare_end <= prepare_start:
+        return "window_layout_pre_animation_placement"
+    prepare = method[prepare_start:prepare_end]
+    required_prepare = (
+        "menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed",
+        "menuGeometryPlacementPrepared || menuGeometryPlacementPending",
+        "!decor.isLaidOut || !sheet.isLaidOut || !scroll.isLaidOut",
+        "!toolbarRoot.isLaidOut || layoutRequested",
+        "scroll.getLocationOnScreen(scrollLocation)",
+        "toolbarRoot.getLocationOnScreen(dockLocation)",
+        "decor.getLocationOnScreen(windowLocation)",
+        "MenuScrollLayoutPolicy.planDialogPlacementAboveDock(",
+        "minimumWindowHeightPx = sheet.paddingTop + sheet.paddingBottom",
+        "if (placement == null)",
+        "if (placement.shiftUpPx == 0)",
+        "menuGeometryPlacementPrepared = true",
+        "val placementObserver = decor.viewTreeObserver",
+        "if (!placementObserver.isAlive)",
+        "val placementListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
+        "placementObserver.addOnGlobalLayoutListener(placementListener)",
+        "windowAttributes.height = placement.heightPx",
+        "windowAttributes.y = placement.yOffsetPx",
+        "menuWindow.attributes = windowAttributes",
+        "MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(",
+        "afterWindowTopPx = afterWindowTopPx",
+        "afterDockTopPx = afterDockTopPx",
+        "startMenuGeometryEntranceAnimation?.invoke()",
+        "MENU_WINDOW_PLACEMENT_REQUESTED|",
+        "MENU_WINDOW_PLACEMENT_VERIFIED|",
+    )
+    if any(token not in prepare for token in required_prepare):
+        return "window_layout_pre_animation_placement"
+    if (
+        prepare.count("MenuScrollLayoutPolicy.planDialogPlacementAboveDock(") != 1
+        or prepare.count("MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(") != 1
+        or "beginMenuGeometryObservation()" in prepare
+    ):
+        return "window_layout_pre_animation_placement"
+
+    register = prepare.find("placementObserver.addOnGlobalLayoutListener(placementListener)")
+    height_write = prepare.find("windowAttributes.height = placement.heightPx")
+    y_write = prepare.find("windowAttributes.y = placement.yOffsetPx")
+    attr_write = prepare.find("menuWindow.attributes = windowAttributes")
+    verify = prepare.find("MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(")
+    prepared_after_verify = prepare.find("menuGeometryPlacementPrepared = true", verify)
+    animate_after_verify = prepare.find("startMenuGeometryEntranceAnimation?.invoke()", prepared_after_verify)
+    if (
+        min(register, height_write, y_write, attr_write, verify, prepared_after_verify, animate_after_verify) < 0
+        or not (register < height_write < y_write < attr_write)
+        or not (verify < prepared_after_verify < animate_after_verify)
+    ):
+        return "window_layout_pre_animation_placement"
+
+    listener_start = method.find("val initialLayoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener")
+    listener_end = method.find("menuGeometryPlacementObserver = initialObserver", listener_start)
+    initial_listener = method[listener_start:listener_end] if listener_start >= 0 and listener_end > listener_start else ""
+    if (
+        "if (!menuDialogDecor.isLaidOut" not in initial_listener
+        or "removeMenuGeometryPlacementListener()" not in initial_listener
+        or "prepareMenuWindowPlacement()" not in initial_listener
+        or 'scheduleMenuGeometryMeasurement("dialog-global-layout")' not in initial_listener
+    ):
+        return "window_layout_pre_animation_placement"
+
+    start_assignment = method.find("startMenuGeometryEntranceAnimation = entranceStart@{")
+    start_end = method.find("\n        }\n", start_assignment)
+    start_lambda = method[start_assignment:start_end] if start_assignment >= 0 and start_end > start_assignment else ""
+    open_trigger = method.find('scheduleMenuGeometryMeasurement("dialog-open")')
+    if (
+        start_assignment < open_trigger
+        or "if (!menuGeometryPlacementPrepared" not in start_lambda
+        or "val animationStartPosted = uiHandler.post {" not in start_lambda
+        or "menuGeometryAnimationStarted = true" not in start_lambda
+        or 'scheduleMenuGeometryMeasurement("animation-start")' not in start_lambda
+    ):
+        return "window_layout_pre_animation_placement"
+
+    policy_tokens = (
+        "data class DialogPlacement(",
+        "fun planDialogPlacementAboveDock(",
+        "nextHeight < minimumWindowHeightPx.toLong()",
+        "nextYOffset > Int.MAX_VALUE.toLong()",
+        "fun acceptsAppliedDialogPlacement(",
+        "afterWindowTopPx == beforeWindowTopPx",
+        "afterWindowBottomPx.toLong() == beforeWindowBottomPx.toLong() - shiftUpPx.toLong()",
+        "afterScrollBottomPx.toLong() == beforeScrollBottomPx.toLong() - shiftUpPx.toLong()",
+        "afterDockTopPx == beforeDockTopPx",
+        "afterScrollBottomPx.toLong() <= afterDockTopPx.toLong() - requiredClearancePx.toLong()",
+    )
+    test_tokens = (
+        "dialogPreplacementMovesOnlyTheBottomEdgeAndVerifiesFreshMeasuredBounds",
+        "dialogPreplacementPreservesExistingFitAndRejectsInsufficientOrInvalidWindowSpace",
+        "assertEquals(59, planned.shiftUpPx)",
+        "assertEquals(125, planned.yOffsetPx)",
+        "assertEquals(2_041, planned.heightPx)",
+    )
+    if any(token not in policy_source for token in policy_tokens) or any(token not in test_source for token in test_tokens):
+        return "window_layout_pre_animation_placement"
+    return None
+
+
 def _test_video_master_off_then_open_menu(main_source: str) -> None:
     """Reproduce master-OFF reload when the entrance animation is cancelled."""
     method = _extract_menu_method(main_source)
@@ -351,6 +475,11 @@ def classify(
     initial_observation_reason = _classify_initial_menu_observation(method)
     if initial_observation_reason is not None:
         return initial_observation_reason
+    pre_animation_placement_reason = _classify_pre_animation_dialog_placement(
+        method, policy_source, test_source
+    )
+    if pre_animation_placement_reason is not None:
+        return pre_animation_placement_reason
     deadline_diagnostic_reason = _classify_deadline_diagnostic(method)
     if deadline_diagnostic_reason is not None:
         return deadline_diagnostic_reason
@@ -594,6 +723,9 @@ def classify(
         "menuGeometryAnimatorHandle?.setListener(null)",
         "menuGeometryAnimatorHandle?.cancel()",
         "menuGeometryAnimatorHandle = null",
+        "removeMenuGeometryPlacementListener()",
+        "menuGeometryPlacementObserver = null",
+        "menuGeometryPlacementListener = null",
     )
     if (
         any(token not in method for token in bounded_tokens)
@@ -615,6 +747,8 @@ def classify(
         "instance=$menuGeometryInstanceId",
         '"|instance=" + System.identityHashCode(scroll)',
         "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
+        "MENU_WINDOW_PLACEMENT_REQUESTED|",
+        "MENU_WINDOW_PLACEMENT_VERIFIED|",
         "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
         '"|scrollBottomPx=" + scrollBottomPx',
         '"|dockTopPx=" + dockTopPx',
@@ -625,6 +759,8 @@ def classify(
         return "scroll_inset_layout_sync"
 
     test_tokens = (
+        "dialogPreplacementMovesOnlyTheBottomEdgeAndVerifiesFreshMeasuredBounds",
+        "dialogPreplacementPreservesExistingFitAndRejectsInsufficientOrInvalidWindowSpace",
         "menuScrollBottomInsetMustBeAppliedBeforeFreshGeometryIsAccepted",
         "menuScrollBottomInsetCorrectionHasFiniteAttemptAndDeadlineBounds",
         "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
@@ -930,6 +1066,30 @@ def run_fixtures() -> None:
                 name + " mutation rejected for wrong reason: expected=" + repr(expected)
                 + "; actual=" + repr(actual)
             )
+    placement_mutations = (
+        ("remove-pre-animation-placement-trigger", main_source,
+         "                prepareMenuWindowPlacement()\n", "                Unit\n"),
+        ("weaken-pre-animation-window-top-proof", policy_source,
+         "afterWindowTopPx == beforeWindowTopPx",
+         "afterWindowTopPx >= beforeWindowTopPx"),
+        ("remove-placement-listener-before-window-update", main_source,
+         "placementObserver.addOnGlobalLayoutListener(placementListener)\n",
+         ""),
+        ("drop-minimum-menu-window-height", policy_source,
+         "nextHeight < minimumWindowHeightPx.toLong()",
+         "nextHeight < 0L"),
+    )
+    for name, source, before, after in placement_mutations:
+        changed = _replace_once(source, before, after, name)
+        changed_main = changed if source is main_source else main_source
+        changed_policy = changed if source is policy_source else policy_source
+        actual = classify(changed_main, changed_policy, test_source, python_policy_source)
+        if actual != "window_layout_pre_animation_placement":
+            raise AssertionError(
+                name + " mutation rejected for wrong reason: expected='window_layout_pre_animation_placement'; "
+                + "actual=" + repr(actual)
+            )
+
     print(
         "PASS: one live checked ViewTreeObserver, same-observer registration and pre-layout ordering; measured ScrollView inset and post-layout proof; "
         "4 attempts/1,500ms; animation-end settle priority without deadline reset; closed deadline diagnostic; "
