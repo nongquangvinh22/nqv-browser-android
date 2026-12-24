@@ -8459,15 +8459,21 @@ def _test_ui_observation_budget_1071():
             violations.append("global-tail-must-not-precede-tag-filter")
         if "LAYOUT_[A-Z_]+" not in candidate:
             violations.append("app-layout-error-marker-filter")
+
+        retry_start = candidate.find("def _read_menu_scroll_diagnostic_logcat_until(")
+        retry_end = candidate.find("\ndef wait_for_menu_scroll_diagnostics(", retry_start)
+        retry_helper = candidate[retry_start:retry_end] if retry_start >= 0 and retry_end > retry_start else ""
         if (
-            "_read_menu_scroll_diagnostic_logcat_until(" not in candidate
-            or "attempt_timeout = min(0.45, remaining)" not in candidate
-            or "deadline - time.monotonic()" not in candidate
-            or "time.sleep(min(0.05, remaining))" not in candidate
+            not retry_helper
+            or "attempt_timeout = min(0.45, remaining)" not in retry_helper
+            or "deadline - time.monotonic()" not in retry_helper
+            or "time.sleep(min(0.05, remaining))" not in retry_helper
         ):
             violations.append("same-monotonic-deadline-retry")
-        if "except BoundedAdbCommandTimeout as error:" not in candidate:
+        if "except BoundedAdbCommandTimeout as error:" not in retry_helper:
             violations.append("transient-adb-timeout-recovery")
+        if "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):" not in candidate:
+            violations.append("public-reader-signature")
         if "initial_log=log_text" not in candidate:
             violations.append("initial-marker-snapshot-handoff")
         if "observe_menu_scroll_marker_publication(" not in candidate:
@@ -8550,6 +8556,13 @@ def _test_ui_observation_budget_1071():
     if "app-layout-error-marker-filter" not in menu_log_reader_violations(no_failure_filter_mutation):
         raise AssertionError("Dropping layout failure diagnostics escaped its mutation")
 
+    changed_public_signature = reader_member.replace(
+        "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):",
+        "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):",
+        1,
+    )
+    if "public-reader-signature" not in menu_log_reader_violations(changed_public_signature):
+        raise AssertionError("Changing the public menu reader signature escaped its exact mutation")
     transient_timeout_class_mutation = reader_member.replace(
         "except BoundedAdbCommandTimeout as error:",
         "except TimeoutError as error:", 1,
@@ -19746,7 +19759,15 @@ def _read_menu_scroll_diagnostic_logcat_until(deadline):
         return log_text, last_error, attempts
 
 
-def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):
+def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
+    """Keep the public acceptance reader signature stable."""
+    return _wait_for_menu_scroll_diagnostics(
+        expected_instance_id=expected_instance_id,
+        timeout=timeout,
+    )
+
+
+def _wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):
     """Observe this Dialog's complete marker set; transient reads never extend its deadline."""
     timeout = float(timeout)
     if not math.isfinite(timeout) or timeout <= 0.0:
@@ -19839,7 +19860,7 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
         raise UiObservationUnavailableError(
             "TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired before snapshot"
         )
-    diagnostics = wait_for_menu_scroll_diagnostics(
+    diagnostics = _wait_for_menu_scroll_diagnostics(
         expected_instance_id=pending_instance,
         timeout=min(2.0, remaining),
         initial_log=log_text,
