@@ -8459,8 +8459,17 @@ def _test_ui_observation_budget_1071():
             violations.append("global-tail-must-not-precede-tag-filter")
         if "LAYOUT_[A-Z_]+" not in candidate:
             violations.append("app-layout-error-marker-filter")
-        if "bounded_adb_command(" not in candidate or "timeout=min(0.45, remaining)" not in candidate:
-            violations.append("bounded-same-deadline-read")
+        if (
+            "_read_menu_scroll_diagnostic_logcat_until(" not in candidate
+            or "attempt_timeout = min(0.45, remaining)" not in candidate
+            or "deadline - time.monotonic()" not in candidate
+            or "time.sleep(min(0.05, remaining))" not in candidate
+        ):
+            violations.append("same-monotonic-deadline-retry")
+        if "except BoundedAdbCommandTimeout as error:" not in candidate:
+            violations.append("transient-adb-timeout-recovery")
+        if "initial_log=log_text" not in candidate:
+            violations.append("initial-marker-snapshot-handoff")
         if "observe_menu_scroll_marker_publication(" not in candidate:
             violations.append("publication-state-classifier")
         if '"app-failed"' not in candidate or '"pending"' not in candidate or '"ready"' not in candidate:
@@ -8540,6 +8549,130 @@ def _test_ui_observation_budget_1071():
     )
     if "app-layout-error-marker-filter" not in menu_log_reader_violations(no_failure_filter_mutation):
         raise AssertionError("Dropping layout failure diagnostics escaped its mutation")
+
+    transient_timeout_class_mutation = reader_member.replace(
+        "except BoundedAdbCommandTimeout as error:",
+        "except TimeoutError as error:", 1,
+    )
+    if "transient-adb-timeout-recovery" not in menu_log_reader_violations(transient_timeout_class_mutation):
+        raise AssertionError("Catching the wrong timeout class escaped the menu reader mutation")
+    uncapped_read_mutation = reader_member.replace(
+        "attempt_timeout = min(0.45, remaining)",
+        "attempt_timeout = remaining", 1,
+    )
+    if "same-monotonic-deadline-retry" not in menu_log_reader_violations(uncapped_read_mutation):
+        raise AssertionError("Removing the 450ms read cap escaped the menu reader mutation")
+    unbounded_backoff_mutation = reader_member.replace(
+        "time.sleep(min(0.05, remaining))", "time.sleep(0.05)", 1
+    )
+    if "same-monotonic-deadline-retry" not in menu_log_reader_violations(unbounded_backoff_mutation):
+        raise AssertionError("Removing the remaining-deadline backoff clamp escaped its mutation")
+    duplicate_initial_read_mutation = reader_member.replace(
+        "initial_log=log_text", "initial_log=None", 1
+    )
+    if "initial-marker-snapshot-handoff" not in menu_log_reader_violations(duplicate_initial_read_mutation):
+        raise AssertionError("Dropping the first marker snapshot handoff escaped its mutation")
+
+    # Execute the exact live retry helper against a deterministic clock. A transient
+    # timeout must recover; persistent timeouts must terminate at the original deadline.
+    reader_tree = ast.parse(reader_member)
+    reader_helpers = [
+        node for node in reader_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_read_menu_scroll_diagnostic_logcat_until"
+    ]
+    if len(reader_helpers) != 1:
+        raise AssertionError("Menu diagnostic retry helper must have exactly one live definition")
+
+    class MenuDiagnosticFixtureTimeout(Exception):
+        pass
+
+    class MenuDiagnosticFixtureClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    def execute_menu_diagnostic_reader(clock, adb_reader):
+        namespace = {
+            "time": clock,
+            "bounded_adb_command": adb_reader,
+            "BoundedAdbCommandTimeout": MenuDiagnosticFixtureTimeout,
+            "_menu_scroll_diagnostic_logcat_args": lambda: ["fixture-menu-marker-read"],
+            "print": lambda *args, **kwargs: None,
+        }
+        module = ast.Module(body=reader_helpers, type_ignores=[])
+        exec(compile(module, "<menu-diagnostic-retry-fixture>", "exec"), namespace)
+        return namespace["_read_menu_scroll_diagnostic_logcat_until"]
+
+    transient_clock = MenuDiagnosticFixtureClock()
+    transient_attempts = 0
+
+    def timeout_once_then_read(_args, timeout):
+        nonlocal transient_attempts
+        transient_attempts += 1
+        transient_clock.now += timeout
+        if transient_attempts == 1:
+            raise MenuDiagnosticFixtureTimeout("synthetic first read timeout")
+        return "MENU_SCROLL_STATE|instance=41|state=ready"
+
+    transient_reader = execute_menu_diagnostic_reader(transient_clock, timeout_once_then_read)
+    recovered_log, recovered_error, recovered_attempts = transient_reader(2.0)
+    if (
+        "MENU_SCROLL_STATE|instance=41|state=ready" not in str(recovered_log)
+        or not recovered_error
+        or recovered_attempts != 2
+        or transient_attempts != 2
+        or transient_clock.now > 2.0
+    ):
+        raise AssertionError(
+            "Transient menu marker read did not recover within the original deadline: "
+            + repr({
+                "attempts": transient_attempts,
+                "reportedAttempts": recovered_attempts,
+                "clock": transient_clock.now,
+                "error": recovered_error,
+            })
+        )
+
+    persistent_clock = MenuDiagnosticFixtureClock()
+    persistent_attempts = 0
+
+    def always_timeout_menu_read(_args, timeout):
+        nonlocal persistent_attempts
+        persistent_attempts += 1
+        persistent_clock.now += timeout
+        raise MenuDiagnosticFixtureTimeout("synthetic persistent read timeout")
+
+    persistent_reader = execute_menu_diagnostic_reader(persistent_clock, always_timeout_menu_read)
+    missing_log, persistent_error, persistent_reported_attempts = persistent_reader(2.0)
+    if (
+        missing_log is not None
+        or not persistent_error
+        or persistent_reported_attempts != persistent_attempts
+        or persistent_clock.now > 2.0
+        or persistent_attempts < 1
+    ):
+        raise AssertionError(
+            "Persistent menu marker read did not fail closed at its original deadline: "
+            + repr({
+                "attempts": persistent_attempts,
+                "reportedAttempts": persistent_reported_attempts,
+                "clock": persistent_clock.now,
+                "log": missing_log,
+            })
+        )
+    print(
+        "[preflight][menu-diagnostic-transient-timeout] PASS "
+        + f"transientAttempts={transient_attempts} "
+        + f"persistentAttempts={persistent_attempts} "
+        + "deadlineSeconds=2.0; hardReadCapSeconds=0.45",
+        flush=True,
+    )
 
     menu_activity_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
@@ -19575,14 +19708,55 @@ def _menu_scroll_diagnostic_logcat_args():
     ]
 
 
-def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
-    """Observe this Dialog's complete marker set under one existing bounded deadline."""
+def _read_menu_scroll_diagnostic_logcat_until(deadline):
+    """Retry only read-only menu marker reads inside the caller's existing monotonic deadline."""
+    attempts = 0
+    last_error = ""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return None, last_error, attempts
+        attempts += 1
+        attempt_timeout = min(0.45, remaining)
+        try:
+            log_text = bounded_adb_command(
+                _menu_scroll_diagnostic_logcat_args(),
+                timeout=attempt_timeout,
+            )
+        except BoundedAdbCommandTimeout as error:
+            last_error = str(error)
+            remaining = deadline - time.monotonic()
+            print(
+                "[acceptance][menu-logcat-retry] "
+                + f"attempt={attempts} outcome=timeout "
+                + f"budget={attempt_timeout:.3f}s remaining={max(0.0, remaining):.3f}s "
+                + f"error={last_error}",
+                flush=True,
+            )
+            if remaining > 0.0:
+                time.sleep(min(0.05, remaining))
+            continue
+        if attempts > 1 or last_error:
+            print(
+                "[acceptance][menu-logcat-retry] "
+                + f"attempts={attempts} outcome=recovered "
+                + f"lastTimeout={last_error}",
+                flush=True,
+            )
+        return log_text, last_error, attempts
+
+
+def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):
+    """Observe this Dialog's complete marker set; transient reads never extend its deadline."""
     timeout = float(timeout)
     if not math.isfinite(timeout) or timeout <= 0.0:
         raise ValueError("menu diagnostic publication timeout must be finite and positive")
     deadline = time.monotonic() + timeout
     last_log = ""
     last_state = "pending"
+    last_read_error = ""
+    total_read_attempts = 0
+    pending_initial_log = initial_log
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -19590,12 +19764,24 @@ def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
                 "menu-scroll-diagnostic-layout-not-published-within-deadline: "
                 + f"timeoutSeconds={timeout:.3f}; lastState={last_state}; "
                 + "expectedInstance=" + str(expected_instance_id)
+                + "; readAttempts=" + str(total_read_attempts)
+                + "; lastReadError=" + last_read_error
                 + "; lastLog=" + last_log[-5000:]
             )
-        last_log = bounded_adb_command(
-            _menu_scroll_diagnostic_logcat_args(),
-            timeout=min(0.45, remaining),
-        )
+        if pending_initial_log is not None:
+            last_log = pending_initial_log
+            pending_initial_log = None
+        else:
+            last_log, last_read_error, attempts = _read_menu_scroll_diagnostic_logcat_until(deadline)
+            total_read_attempts += attempts
+            if last_log is None:
+                raise RuntimeError(
+                    "menu-scroll-diagnostic-layout-not-published-within-deadline: "
+                    + f"timeoutSeconds={timeout:.3f}; lastState={last_state}; "
+                    + "expectedInstance=" + str(expected_instance_id)
+                    + "; readAttempts=" + str(total_read_attempts)
+                    + "; lastReadError=" + last_read_error
+                )
         try:
             publication = observe_menu_scroll_marker_publication(
                 last_log, expected_instance_id=expected_instance_id
@@ -19619,9 +19805,8 @@ def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
             time.sleep(min(0.05, remaining))
 
 
-
 def wait_for_menu_layout_before_snapshot(observation_deadline):
-    """Wait on filtered logcat markers before any snapshot can contend with layout frames."""
+    """Wait on filtered markers before any snapshot can contend with layout frames."""
     if not math.isfinite(float(observation_deadline)):
         raise ValueError("menu layout publication deadline must be finite")
     # The acceptance check returns a duration, while observation_deadline is
@@ -19639,10 +19824,12 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
         raise UiObservationUnavailableError(
             "TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication"
         )
-    log_text = bounded_adb_command(
-        _menu_scroll_diagnostic_logcat_args(),
-        timeout=min(0.45, remaining),
-    )
+    log_text, last_read_error, read_attempts = _read_menu_scroll_diagnostic_logcat_until(deadline)
+    if log_text is None:
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: menu marker read expired before opening marker was observed; "
+            + f"readAttempts={read_attempts}; lastReadError={last_read_error}"
+        )
     pending_instance = pending_menu_layout_opening_instance(log_text)
     if pending_instance is None:
         return None
@@ -19655,6 +19842,7 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
     diagnostics = wait_for_menu_scroll_diagnostics(
         expected_instance_id=pending_instance,
         timeout=min(2.0, remaining),
+        initial_log=log_text,
     )
     active = diagnostics.get("active")
     if active is None or active.get("instance") != pending_instance:
@@ -19669,7 +19857,6 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
         flush=True,
     )
     return diagnostics
-
 
 def _menu_scroll_live_state(root, scroll_view):
     """Classify all Dialog markers first, then reconcile the direct app-owned View snapshot."""
