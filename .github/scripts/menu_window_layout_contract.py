@@ -320,17 +320,72 @@ def _classify_pre_animation_dialog_placement(
     ):
         return "window_layout_pre_animation_placement"
 
+    # The listener body is lexically declared before it is registered and before
+    # Window attributes are updated. Its callback executes only on the subsequent
+    # decor layout, so compare verification order inside the callback separately
+    # from the registration/update order in the enclosing prepare function.
+    pending = prepare.find("menuGeometryPlacementPending = true")
+    listener_start = prepare.find(
+        "val placementListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+    )
+    listener_callback_start = prepare.find("override fun onGlobalLayout()", listener_start)
+    listener_end = prepare.find(
+        "\n            menuGeometryPlacementObserver = placementObserver", listener_start
+    )
+    placement_listener = (
+        prepare[listener_start:listener_end]
+        if listener_start >= 0 and listener_end > listener_start else ""
+    )
+    callback = (
+        placement_listener[listener_callback_start - listener_start:]
+        if listener_callback_start >= listener_start >= 0 else ""
+    )
+    observer_binding = prepare.find("menuGeometryPlacementObserver = placementObserver", listener_end)
+    listener_binding = prepare.find("menuGeometryPlacementListener = placementListener", observer_binding)
     register = prepare.find("placementObserver.addOnGlobalLayoutListener(placementListener)")
     height_write = prepare.find("windowAttributes.height = placement.heightPx")
     y_write = prepare.find("windowAttributes.y = placement.yOffsetPx")
     attr_write = prepare.find("menuWindow.attributes = windowAttributes")
-    verify = prepare.find("MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(")
-    prepared_after_verify = prepare.find("menuGeometryPlacementPrepared = true", verify)
-    animate_after_verify = prepare.find("startMenuGeometryEntranceAnimation?.invoke()", prepared_after_verify)
+
+    callback_positions = (
+        callback.find("removeMenuGeometryPlacementListener()"),
+        callback.find("menuGeometryPlacementPending = false"),
+        callback.find("scroll.getLocationOnScreen(afterScrollLocation)"),
+        callback.find("toolbarRoot.getLocationOnScreen(afterDockLocation)"),
+        callback.find("decor.getLocationOnScreen(afterWindowLocation)"),
+        callback.find("val placementPassed = MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement("),
+        callback.find("if (!placementPassed)"),
+        callback.find('failMenuGeometryObservation(\n                            "window-placement-post-layout-mismatch"'),
+        callback.find("return", callback.find('failMenuGeometryObservation(\n                            "window-placement-post-layout-mismatch"')),
+        callback.find("menuGeometryPlacementPrepared = true"),
+        callback.find("startMenuGeometryEntranceAnimation?.invoke()"),
+    )
+    callback_proof_tokens = (
+        "beforeWindowTopPx = beforeWindowTopPx",
+        "afterWindowTopPx = afterWindowTopPx",
+        "beforeWindowBottomPx = beforeWindowBottomPx",
+        "afterWindowBottomPx = afterWindowBottomPx",
+        "beforeScrollBottomPx = beforeScrollBottomPx",
+        "afterScrollBottomPx = afterScrollBottomPx",
+        "beforeDockTopPx = beforeDockTopPx",
+        "afterDockTopPx = afterDockTopPx",
+        "shiftUpPx = placement.shiftUpPx",
+        "requiredClearancePx = requiredClearancePx",
+    )
     if (
-        min(register, height_write, y_write, attr_write, verify, prepared_after_verify, animate_after_verify) < 0
-        or not (register < height_write < y_write < attr_write)
-        or not (verify < prepared_after_verify < animate_after_verify)
+        pending < 0
+        or listener_start < 0
+        or listener_callback_start < listener_start
+        or listener_end <= listener_callback_start
+        or observer_binding < listener_end
+        or listener_binding < observer_binding
+        or register < listener_binding
+        or height_write < 0 or y_write < 0 or attr_write < 0
+        or not (pending < listener_start < listener_callback_start < listener_end < observer_binding
+                < listener_binding < register < height_write < y_write < attr_write)
+        or min(callback_positions) < 0
+        or not all(left < right for left, right in zip(callback_positions, callback_positions[1:]))
+        or any(token not in callback for token in callback_proof_tokens)
     ):
         return "window_layout_pre_animation_placement"
 
@@ -1080,6 +1135,18 @@ def run_fixtures() -> None:
         ("remove-placement-listener-before-window-update", main_source,
          "placementObserver.addOnGlobalLayoutListener(placementListener)\n",
          ""),
+        ("register-placement-listener-after-window-update", main_source,
+         "            placementObserver.addOnGlobalLayoutListener(placementListener)\n"
+         "            windowAttributes.height = placement.heightPx",
+         "            windowAttributes.height = placement.heightPx\n"
+         "            placementObserver.addOnGlobalLayoutListener(placementListener)"),
+        ("remove-post-layout-placement-verification", main_source,
+         "val placementPassed = MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(",
+         "val placementPassed = false"),
+        ("start-animation-before-post-layout-placement-proof", main_source,
+         "                    val placementPassed = MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(",
+         "                    startMenuGeometryEntranceAnimation?.invoke()\n"
+         "                    val placementPassed = MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement("),
         ("drop-minimum-menu-window-height", policy_source,
          "nextHeight < minimumWindowHeightPx.toLong()",
          "nextHeight < 0L"),
