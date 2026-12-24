@@ -1335,9 +1335,19 @@ jobs:
               "observe_menu_scroll_marker_publication(",
               "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024",
               r'MENU_SCROLL_LOGCAT_REGEX = r"MENU_(SCROLL_[A-Z_]+|WINDOW_[A-Z_]+|LAYOUT_[A-Z_]+)\|"',
-              '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES)',
-              '"-e", MENU_SCROLL_LOGCAT_REGEX',
               '"-s", "NQV-Menu:V"',
+              "MENU_SCROLL_LOGCAT_PATTERN = re.compile(MENU_SCROLL_LOGCAT_REGEX)",
+              "collections.deque(maxlen=MENU_SCROLL_LOGCAT_MAX_MATCHES)",
+              "subprocess.Popen(",
+              "threading.Thread(",
+              'name="NQV-Menu-Logcat"',
+              "atexit.register(_stop_menu_scroll_diagnostic_stream)",
+              "_start_menu_scroll_diagnostic_stream()",
+              "def _menu_scroll_diagnostic_logcat_snapshot():",
+              "def _read_menu_scroll_diagnostic_logcat_until(deadline, after_log=None):",
+              "def _wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):",
+              "def _wait_for_new_menu_opening_marker(previous_log, deadline):",
+              "MENU_SCROLL_LOGCAT_PATTERN.search(line)",
               'if last_state == "ready":',
               'if last_state == "app-failed":',
               "menu-scroll-diagnostic-layout-not-published-within-deadline",
@@ -1729,6 +1739,44 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
+          def top_level_source_member(source_text, start_definition, end_definition):
+              source_lines = source_text.splitlines(keepends=True)
+              starts = [
+                  index for index, line in enumerate(source_lines)
+                  if line.startswith(start_definition)
+              ]
+              if len(starts) != 1:
+                  return ""
+              ends = [
+                  index for index, line in enumerate(source_lines)
+                  if index > starts[0] and line.startswith(end_definition)
+              ]
+              if len(ends) != 1:
+                  return ""
+              return "".join(source_lines[starts[0]:ends[0]])
+
+          menu_reader_source = top_level_source_member(
+              harness,
+              "def _read_menu_scroll_diagnostic_logcat_until(",
+              "def _wait_for_menu_scroll_diagnostics(",
+          )
+          if not menu_reader_source or any(
+              token in menu_reader_source
+              for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")
+          ):
+              raise SystemExit("Menu marker waiter must poll only the in-memory stream and never invoke ADB")
+          menu_snapshot_gate = top_level_source_member(
+              harness,
+              "def wait_for_menu_layout_before_snapshot(",
+              "def _menu_scroll_live_state(",
+          )
+          if (
+              not menu_snapshot_gate
+              or "_menu_scroll_diagnostic_logcat_snapshot()" not in menu_snapshot_gate
+              or any(token in menu_snapshot_gate for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen("))
+          ):
+              raise SystemExit("UI snapshot menu gate must inspect the in-memory marker buffer without blocking ADB")
+
           startup_foreground_policy = Path(".github/scripts/startup_foreground_policy.py").read_text(encoding="utf-8")
           startup_foreground_preflight = Path(".github/scripts/startup_foreground_preflight.py").read_text(encoding="utf-8")
           startup_policy_contract = (

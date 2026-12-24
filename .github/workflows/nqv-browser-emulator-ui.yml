@@ -2088,16 +2088,45 @@ jobs:
               raise SystemExit("Future-global regex mutation escaped the workflow guard")
           if 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' in harness:
               raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
-          reader_start = harness.find("def _read_menu_scroll_diagnostic_logcat_until(")
-          reader_end = harness.find("\ndef _wait_for_menu_scroll_diagnostics(", reader_start)
-          menu_reader_source = harness[reader_start:reader_end] if reader_start >= 0 and reader_end > reader_start else ""
-          if not menu_reader_source or any(token in menu_reader_source for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")):
-              raise SystemExit("Menu marker waiter must poll its in-memory stream and must not start or wait for ADB")
-          gate_start = harness.find("def wait_for_menu_layout_before_snapshot(")
-          gate_end = harness.find("\ndef _menu_scroll_live_state(", gate_start)
-          menu_snapshot_gate = harness[gate_start:gate_end] if gate_start >= 0 and gate_end > gate_start else ""
-          if not menu_snapshot_gate or "_menu_scroll_diagnostic_logcat_snapshot()" not in menu_snapshot_gate or "bounded_adb_command(" in menu_snapshot_gate:
-              raise SystemExit("UI snapshot menu gate must inspect the running marker buffer without an ADB dump")
+          def top_level_source_member(source_text, start_definition, end_definition):
+              source_lines = source_text.splitlines(keepends=True)
+              starts = [
+                  index for index, line in enumerate(source_lines)
+                  if line.startswith(start_definition)
+              ]
+              if len(starts) != 1:
+                  return ""
+              ends = [
+                  index for index, line in enumerate(source_lines)
+                  if index > starts[0] and line.startswith(end_definition)
+              ]
+              if len(ends) != 1:
+                  return ""
+              return "".join(source_lines[starts[0]:ends[0]])
+
+          menu_reader_source = top_level_source_member(
+              harness,
+              "def _read_menu_scroll_diagnostic_logcat_until(",
+              "def _wait_for_menu_scroll_diagnostics(",
+ 
+          )
+          if not menu_reader_source or any(
+              token in menu_reader_source
+              for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")
+          ):
+              raise SystemExit("Menu marker waiter must poll only the in-memory stream and never invoke ADB")
+          menu_snapshot_gate = top_level_source_member(
+              harness,
+              "def wait_for_menu_layout_before_snapshot(",
+              "def _menu_scroll_live_state(",
+ 
+          )
+          if (
+              not menu_snapshot_gate
+              or "_menu_scroll_diagnostic_logcat_snapshot()" not in menu_snapshot_gate
+              or any(token in menu_snapshot_gate for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen("))
+          ):
+              raise SystemExit("UI snapshot menu gate must inspect the in-memory marker buffer without blocking ADB")
           menu_press = harness.rfind('capture_pointer_press("Menu NQV Browser"')
           settings_origin = harness.rfind("settings_origin_snapshot = request_app_navigation_snapshot(")
           logcat_clear = harness.rfind('adb("logcat", "-c")', 0, settings_origin)
