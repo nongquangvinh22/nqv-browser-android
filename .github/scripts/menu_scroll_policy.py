@@ -955,7 +955,17 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
 
     reject("", "layout marker is missing", "missing layout marker")
     reject(layout, "geometry marker is missing", "missing geometry marker")
-    reject("\n".join((layout, layout)), "duplicates layout", "duplicate layout marker")
+    layout_marker_lines = [
+        line for line in layout.splitlines()
+        if "MENU_SCROLL_STATE|event=layout|" in line
+    ]
+    if len(layout_marker_lines) != 1:
+        raise AssertionError("duplicate-layout fixture requires one valid base layout marker")
+    reject(
+        "\n".join((layout, layout_marker_lines[0])) ,
+        "duplicates layout",
+        "duplicate layout marker",
+    )
     reject(
         "\n".join((layout, geometry, offset.replace("instance=41", "instance=42"))),
         "unknown Dialog instance 42", "wrong offset instance",
