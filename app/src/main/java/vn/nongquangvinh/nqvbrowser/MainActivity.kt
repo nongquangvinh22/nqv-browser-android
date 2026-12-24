@@ -12237,12 +12237,20 @@ open class MainActivity : android.app.Activity() {
                     !menuGeometryPlacementPrepared || menuGeometryAnimationStarted
                 ) return@post
                 menuGeometryAnimationStarted = true
+                scheduleMenuGeometryMeasurement("animation-start")
+                if (!supportsNativeBackdropBlur()) {
+                    android.util.Log.i(
+                        "NQV-Menu",
+                        "MENU_LAYOUT_ANIMATION_SKIPPED|reason=renderer-capability-unavailable|instance=$menuGeometryInstanceId"
+                    )
+                    completeMenuGeometryAnimation("renderer-capability-final-state")
+                    return@post
+                }
                 android.util.Log.d(
                     "NQV-Menu",
                     "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler|" +
                         "driver=value-animator|durationMs=400"
                 )
-                scheduleMenuGeometryMeasurement("animation-start")
                 sheet.alpha = 0f
                 val entranceOffsetPx = dp(12).toFloat()
                 sheet.translationY = entranceOffsetPx

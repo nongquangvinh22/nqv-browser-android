@@ -94,6 +94,14 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         or "if (!animationStartPosted)" not in method
     ):
         return "window_layout_initial_observation"
+    software_guard = method.find("if (!supportsNativeBackdropBlur())", animation_start_trigger)
+    software_marker = method.find("MENU_LAYOUT_ANIMATION_SKIPPED|reason=renderer-capability-unavailable", software_guard)
+    software_finish = method.find('completeMenuGeometryAnimation("renderer-capability-final-state")', software_marker)
+    software_return = method.find("return@post", software_finish)
+    if not (
+        animation_start_trigger < software_guard < software_marker < software_finish < software_return < animator_listener
+    ):
+        return "window_layout_initial_observation"
     if (
         method.count("var menuGeometryAnimationFinished = false") != 1
         or method.count("menuGeometryAnimationFinished = true") != 1
@@ -535,6 +543,11 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     assert "menuDialogDecor.post {" not in method
     assert "val animationStartPosted = uiHandler.post {" in method
     assert "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler" in method
+    software_guard = method.find("if (!supportsNativeBackdropBlur())")
+    software_return = method.find("return@post", software_guard)
+    software_path = method[software_guard:software_return] if software_guard >= 0 and software_return > software_guard else ""
+    assert "MENU_LAYOUT_ANIMATION_SKIPPED|reason=renderer-capability-unavailable" in software_path
+    assert 'completeMenuGeometryAnimation("renderer-capability-final-state")' in software_path
     assert "if (!animationStartPosted)" in method
     events = (
         "master-off-persisted", "page-reloaded", "menu-dialog-shown", "decor-layout",
@@ -1049,6 +1062,16 @@ def run_fixtures() -> None:
         ("remove-animation-start-trigger", main_source,
          'scheduleMenuGeometryMeasurement("animation-start")',
          "Unit", "window_layout_initial_observation"),
+        ("remove-renderer-capability-static-final-state", main_source,
+         "                if (!supportsNativeBackdropBlur()) {\n"
+         "                    android.util.Log.i(\n"
+         "                        \"NQV-Menu\",\n"
+         "                        \"MENU_LAYOUT_ANIMATION_SKIPPED|reason=renderer-capability-unavailable|instance=$menuGeometryInstanceId\"\n"
+         "                    )\n"
+         "                    completeMenuGeometryAnimation(\"renderer-capability-final-state\")\n"
+         "                    return@post\n"
+         "                }",
+         "", "window_layout_initial_observation"),
         ("remove-animation-start-gate", main_source,
          "if (!MenuScrollLayoutPolicy.shouldBeginInitialGeometryObservation(menuGeometryAnimationStarted)) return",
          "Unit", "window_layout_initial_observation"),
@@ -1282,7 +1305,7 @@ def run_fixtures() -> None:
     print(
         "PASS: one live checked ViewTreeObserver, same-observer registration and pre-layout ordering; measured ScrollView inset and post-layout proof; "
         "4 attempts/1,500ms; animation-end settle priority without deadline reset; closed deadline diagnostic; "
-        "exact layout/animation-start/animation-end gate bindings; standalone ValueAnimator driver/cancel/end callbacks; "
+        "exact layout/animation-start/animation-end gate bindings; hardware ValueAnimator and software-renderer static-final-state paths; "
         "400ms path/transform and requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
         + str(len(mutations)) + " exact-reason mutations",
         flush=True,
