@@ -9964,10 +9964,7 @@ def _test_ui_observation_budget_1071():
                 "app-view owner probe must expose distinct warm and cold foreground-owner routes"
             )
 
-        attempt_reason = (
-            "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff "
-            "inside the existing cumulative deadline"
-        )
+        attempt_reason = "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline"
         deadline_reason = (
             "app-view owner probe must preserve a hard cumulative deadline on both warm and cold routes"
         )
@@ -12719,6 +12716,7 @@ def _test_ui_observation_budget_1071():
             "Harness mutation matrix must reject all 85 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
+    print("[acceptance][harness-mutation-matrix] PASS mutations=85", flush=True)
 
     if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
         raise AssertionError("8.75s must select a complete UIAutomator observation cycle")
