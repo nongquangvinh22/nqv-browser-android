@@ -12115,7 +12115,8 @@ open class MainActivity : android.app.Activity() {
                 menuGeometryPlacementPrepared = true
                 android.util.Log.i(
                     "NQV-Menu",
-                    "MENU_WINDOW_PLACEMENT_VERIFIED|shiftUpPx=0|scrollBottomPx=$beforeScrollBottomPx|" +
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER +
+                        "|instance=$menuGeometryInstanceId|shiftUpPx=0|scrollBottomPx=$beforeScrollBottomPx|" +
                         "dockTopPx=$beforeDockTopPx|windowTopPx=$beforeWindowTopPx|windowBottomPx=$beforeWindowBottomPx"
                 )
                 startMenuGeometryEntranceAnimation?.invoke()
@@ -12172,7 +12173,8 @@ open class MainActivity : android.app.Activity() {
                     menuGeometryPlacementPrepared = true
                     android.util.Log.i(
                         "NQV-Menu",
-                        "MENU_WINDOW_PLACEMENT_VERIFIED|shiftUpPx=${placement.shiftUpPx}|" +
+                        MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER +
+                            "|instance=$menuGeometryInstanceId|shiftUpPx=${placement.shiftUpPx}|" +
                             "scrollBottomPx=$afterScrollBottomPx|dockTopPx=$afterDockTopPx|" +
                             "windowTopPx=$afterWindowTopPx|windowBottomPx=$afterWindowBottomPx"
                     )
@@ -12187,7 +12189,8 @@ open class MainActivity : android.app.Activity() {
             menuWindow.attributes = windowAttributes
             android.util.Log.i(
                 "NQV-Menu",
-                "MENU_WINDOW_PLACEMENT_REQUESTED|shiftUpPx=${placement.shiftUpPx}|" +
+                MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER +
+                    "|instance=$menuGeometryInstanceId|shiftUpPx=${placement.shiftUpPx}|" +
                     "beforeScrollBottomPx=$beforeScrollBottomPx|dockTopPx=$beforeDockTopPx|" +
                     "beforeWindowTopPx=$beforeWindowTopPx|beforeWindowBottomPx=$beforeWindowBottomPx|" +
                     "nextHeightPx=${placement.heightPx}|nextYOffsetPx=${placement.yOffsetPx}"

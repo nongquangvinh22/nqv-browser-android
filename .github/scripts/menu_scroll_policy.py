@@ -40,6 +40,8 @@ MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
     "MENU_SCROLL_OFFSET|",
     "MENU_SCROLL_GEOMETRY|",
     "MENU_SCROLL_GEOMETRY_INVALID|",
+    "MENU_WINDOW_PLACEMENT_REQUESTED|",
+    "MENU_WINDOW_PLACEMENT_VERIFIED|",
     "MENU_WINDOW_DISMISSED_BEFORE_ACTION|",
 )
 MENU_SCROLL_STATE_EVENTS = frozenset({"layout", "dismissed"})
@@ -187,6 +189,7 @@ def validate_marker_classification(
             raise ValueError("expected Dialog instance cannot be zero")
 
     sessions: dict[int, dict] = {}
+    window_placements: dict[int, dict] = {}
     opening_instances: set[int] = set()
     dismissed_before_layout: set[int] = set()
     classified: list[str] = []
@@ -277,6 +280,11 @@ def validate_marker_classification(
             if instance == 0:
                 raise ValueError(f"menu diagnostic line {line_number} has zero Dialog instance")
             if event == "layout":
+                placement = window_placements.get(instance)
+                if placement is None or placement["state"] != "verified":
+                    raise ValueError(
+                        f"menu diagnostic line {line_number} layout precedes verified Dialog window placement for instance {instance}"
+                    )
                 if instance in dismissed_before_layout:
                     raise ValueError(f"menu diagnostic line {line_number} lays out dismissed Dialog instance {instance}")
                 if instance in sessions:
@@ -325,6 +333,9 @@ def validate_marker_classification(
                             f"menu diagnostic line {line_number} duplicates pre-layout dismissal for Dialog instance {instance}"
                         )
                     dismissed_before_layout.add(instance)
+                    pending_placement = window_placements.get(instance)
+                    if pending_placement is not None and pending_placement["state"] == "requested":
+                        pending_placement["state"] = "aborted"
                     continue
                 session = require_session(instance, line_number, marker)
                 if session["dismissed"]:
@@ -468,6 +479,101 @@ def validate_marker_classification(
             session["geometryInvalid"] = invalid
             continue
 
+
+        if marker == "MENU_WINDOW_PLACEMENT_REQUESTED":
+            fields = parse_fields(
+                parts[1:],
+                {
+                    "instance", "shiftUpPx", "beforeScrollBottomPx", "dockTopPx",
+                    "beforeWindowTopPx", "beforeWindowBottomPx", "nextHeightPx", "nextYOffsetPx",
+                },
+                line_number, marker,
+            )
+            request = {
+                key: as_int(fields, key, line_number, marker)
+                for key in (
+                    "instance", "shiftUpPx", "beforeScrollBottomPx", "dockTopPx",
+                    "beforeWindowTopPx", "beforeWindowBottomPx", "nextHeightPx", "nextYOffsetPx",
+                )
+            }
+            instance = request["instance"]
+            shift = request["shiftUpPx"]
+            required_clearance = shift - request["beforeScrollBottomPx"] + request["dockTopPx"]
+            current_height = request["beforeWindowBottomPx"] - request["beforeWindowTopPx"]
+            if (
+                instance <= 0 or instance in dismissed_before_layout or instance in sessions
+                or instance in window_placements
+                or shift <= 0
+                or request["beforeScrollBottomPx"] <= 0 or request["dockTopPx"] <= 0
+                or request["beforeWindowTopPx"] < 0
+                or request["beforeWindowBottomPx"] <= request["beforeWindowTopPx"]
+                or required_clearance <= 0
+                or request["nextHeightPx"] <= 0
+                or request["nextHeightPx"] != current_height - shift
+                or request["nextYOffsetPx"] < shift
+            ):
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has invalid or duplicate Dialog window placement request for instance {instance}"
+                )
+            window_placements[instance] = {"state": "requested", "request": request}
+            continue
+
+        if marker == "MENU_WINDOW_PLACEMENT_VERIFIED":
+            fields = parse_fields(
+                parts[1:],
+                {"instance", "shiftUpPx", "scrollBottomPx", "dockTopPx", "windowTopPx", "windowBottomPx"},
+                line_number, marker,
+            )
+            verified = {
+                key: as_int(fields, key, line_number, marker)
+                for key in ("instance", "shiftUpPx", "scrollBottomPx", "dockTopPx", "windowTopPx", "windowBottomPx")
+            }
+            instance = verified["instance"]
+            shift = verified["shiftUpPx"]
+            previous = window_placements.get(instance)
+            if (
+                instance <= 0 or instance in dismissed_before_layout or instance in sessions
+                or verified["scrollBottomPx"] <= 0 or verified["dockTopPx"] <= 0
+                or verified["windowTopPx"] < 0
+                or verified["windowBottomPx"] <= verified["windowTopPx"]
+                or verified["scrollBottomPx"] > verified["dockTopPx"]
+            ):
+                raise ValueError(
+                    f"menu diagnostic line {line_number} has invalid or out-of-order Dialog window placement verification for instance {instance}"
+                )
+            if shift == 0:
+                if previous is not None:
+                    raise ValueError(
+                        f"menu diagnostic line {line_number} zero-shift window placement duplicates or follows a request for instance {instance}"
+                    )
+            elif shift > 0:
+                if previous is None or previous["state"] != "requested":
+                    raise ValueError(
+                        f"menu diagnostic line {line_number} verified window placement has no preceding request for instance {instance}"
+                    )
+                request = previous["request"]
+                required_clearance = (
+                    shift - request["beforeScrollBottomPx"] + request["dockTopPx"]
+                )
+                if (
+                    request["shiftUpPx"] != shift
+                    or verified["windowTopPx"] != request["beforeWindowTopPx"]
+                    or verified["windowBottomPx"] != request["beforeWindowBottomPx"] - shift
+                    or verified["scrollBottomPx"] != request["beforeScrollBottomPx"] - shift
+                    or verified["dockTopPx"] != request["dockTopPx"]
+                    or request["nextHeightPx"] != verified["windowBottomPx"] - verified["windowTopPx"]
+                    or request["nextYOffsetPx"] < shift
+                    or required_clearance <= 0
+                    or verified["scrollBottomPx"] > verified["dockTopPx"] - required_clearance
+                ):
+                    raise ValueError(
+                        f"menu diagnostic line {line_number} verified window placement does not match the requested Dialog geometry for instance {instance}"
+                    )
+            else:
+                raise ValueError(f"menu diagnostic line {line_number} has negative window placement shift")
+            window_placements[instance] = {"state": "verified", "verified": verified}
+            continue
+
         if marker == "MENU_WINDOW_DISMISSED_BEFORE_ACTION":
             fields = parse_fields(parts[1:], {"instance"}, line_number, marker)
             instance = as_int(fields, "instance", line_number, marker)
@@ -519,6 +625,7 @@ def validate_marker_classification(
     return {
         "active": active_result, "classifiedCount": len(classified),
         "classifiedMarkers": tuple(classified), "sessions": sessions,
+        "windowPlacements": window_placements,
     }
 
 
@@ -675,6 +782,7 @@ def pending_menu_layout_opening_instance(log_text: str) -> int | None:
 def _run_menu_scroll_diagnostic_fixtures() -> None:
     """Positive and negative fixtures for all app-emitted menu marker events/instances."""
     layout = (
+        "I/NQV-Menu: MENU_WINDOW_PLACEMENT_VERIFIED|instance=41|shiftUpPx=0|scrollBottomPx=2050|dockTopPx=2200|windowTopPx=100|windowBottomPx=1200\n"
         "I/NQV-Menu: MENU_SCROLL_STATE|event=layout|instance=41|scrollY=0|maxScrollY=500"
         "|viewportHeight=400|contentHeight=900|paddingLeft=40|dockTopPx=2200"
         "|scrollBottomPx=2050|dockClearancePx=150|dockClearanceRequiredPx=44|navigationInsetBottomPx=66"
@@ -689,8 +797,8 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     )
     offset = "I/NQV-Menu: MENU_SCROLL_OFFSET|instance=41|from=0|to=120|maxScrollY=500"
     active = validate_marker_classification("\n".join((layout, geometry, offset)), expected_instance_id=41)
-    assert active["classifiedCount"] == 3
-    assert active["classifiedMarkers"] == ("MENU_SCROLL_STATE", "MENU_SCROLL_GEOMETRY", "MENU_SCROLL_OFFSET")
+    assert active["classifiedCount"] == 4
+    assert active["classifiedMarkers"] == ("MENU_WINDOW_PLACEMENT_VERIFIED", "MENU_SCROLL_STATE", "MENU_SCROLL_GEOMETRY", "MENU_SCROLL_OFFSET")
     assert active["active"] == {
         "instance": 41, "scrollY": 120, "maxScrollY": 500, "dockTopPx": 2200,
         "scrollBottomPx": 2050, "dockClearancePx": 150,
@@ -701,7 +809,7 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     dismissed = "I/NQV-Menu: MENU_SCROLL_STATE|event=dismissed|instance=41"
     dispatch = "I/NQV-Menu: MENU_WINDOW_DISMISSED_BEFORE_ACTION|instance=41"
     closed = validate_marker_classification("\n".join((layout, geometry, offset, dismissed, dispatch)))
-    assert closed["active"] is None and closed["classifiedCount"] == 5
+    assert closed["active"] is None and closed["classifiedCount"] == 6
 
     failed_geometry = (
         geometry.replace("|finalActionBottom=880", "|finalActionBottom=901")
@@ -793,6 +901,54 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "\n".join((layout, geometry.replace("navigationInsetBottomPx=66", "navigationInsetBottomPx=96"))),
         "geometry does not match Dialog instance 41 layout",
         "navigation inset changed without matching dock screen coordinates",
+    )
+
+    opening_42 = "I/NQV-Menu: MENU_SCROLL_OPENING|instance=42"
+    requested_42 = (
+        "I/NQV-Menu: MENU_WINDOW_PLACEMENT_REQUESTED|instance=42|shiftUpPx=59"
+        "|beforeScrollBottomPx=2129|dockTopPx=2114|beforeWindowTopPx=100"
+        "|beforeWindowBottomPx=1200|nextHeightPx=1041|nextYOffsetPx=59"
+    )
+    verified_42 = (
+        "I/NQV-Menu: MENU_WINDOW_PLACEMENT_VERIFIED|instance=42|shiftUpPx=59"
+        "|scrollBottomPx=2070|dockTopPx=2114|windowTopPx=100|windowBottomPx=1141"
+    )
+    applied_placement = validate_marker_classification(
+        "\n".join((opening_42, requested_42, verified_42))
+    )
+    assert applied_placement["windowPlacements"][42]["state"] == "verified"
+    assert applied_placement["windowPlacements"][42]["verified"]["scrollBottomPx"] == 2070
+    pending_placement = validate_marker_classification(
+        "\n".join((opening_42, requested_42))
+    )
+    assert pending_placement["windowPlacements"][42]["state"] == "requested"
+    aborted_placement = validate_marker_classification(
+        "\n".join((
+            opening_42, requested_42,
+            "I/NQV-Menu: MENU_SCROLL_STATE|event=dismissed|instance=42",
+        ))
+    )
+    assert aborted_placement["windowPlacements"][42]["state"] == "aborted"
+
+    reject(
+        "\n".join((opening_42, verified_42)),
+        "has no preceding request",
+        "positive-shift placement without request",
+    )
+    reject(
+        "\n".join((opening_42, requested_42, verified_42.replace("windowBottomPx=1141", "windowBottomPx=1142"))),
+        "does not match the requested Dialog geometry",
+        "verified placement does not match requested window bounds",
+    )
+    reject(
+        "\n".join((opening_42, requested_42, requested_42)),
+        "invalid or duplicate Dialog window placement request",
+        "duplicate window placement request",
+    )
+    reject(
+        "\n".join((opening_42, requested_42, verified_42.replace("shiftUpPx=59", "shiftUpPx=0"))),
+        "zero-shift window placement duplicates or follows a request",
+        "zero-shift verification after requested shift",
     )
 
     reject("", "layout marker is missing", "missing layout marker")
@@ -910,8 +1066,8 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     else:
         raise AssertionError("publication reader accepted a different active Dialog instance")
 
-    if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 6:
-        raise AssertionError("menu diagnostics must register exactly six app-emitted prefixes")
+    if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 8:
+        raise AssertionError("menu diagnostics must register exactly eight app-emitted prefixes")
 
 
 def menu_scroll_gutter_x(

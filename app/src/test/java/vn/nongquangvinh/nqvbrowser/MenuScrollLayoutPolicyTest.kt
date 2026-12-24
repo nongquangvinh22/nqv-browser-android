@@ -14,6 +14,8 @@ class MenuScrollLayoutPolicyTest {
         assertEquals("MENU_SCROLL_OFFSET", MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER)
         assertEquals("MENU_SCROLL_GEOMETRY", MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER)
         assertEquals("MENU_SCROLL_GEOMETRY_INVALID", MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER)
+        assertEquals("MENU_WINDOW_PLACEMENT_REQUESTED", MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER)
+        assertEquals("MENU_WINDOW_PLACEMENT_VERIFIED", MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER)
         assertEquals("MENU_WINDOW_DISMISSED_BEFORE_ACTION", MenuScrollLayoutPolicy.DIAGNOSTIC_DISPATCH_MARKER)
         assertEquals("layout", MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_LAYOUT)
         assertEquals("dismissed", MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_DISMISSED)
