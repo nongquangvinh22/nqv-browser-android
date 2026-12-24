@@ -392,21 +392,94 @@ def _classify_pre_animation_dialog_placement(
     listener_start = method.find("val initialLayoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener")
     listener_end = method.find("menuGeometryPlacementObserver = initialObserver", listener_start)
     initial_listener = method[listener_start:listener_end] if listener_start >= 0 and listener_end > listener_start else ""
+    # Kotlin permits multiline conditions; match the parsed guard tokens after
+    # whitespace normalization instead of requiring a one-line "if (...)" spelling.
+    initial_listener_flat = " ".join(initial_listener.split())
+    initial_guard_start = initial_listener_flat.find("if (")
+    initial_guard_end = initial_listener_flat.find(") return", initial_guard_start)
+    initial_guard = (
+        initial_listener_flat[initial_guard_start:initial_guard_end]
+        if initial_guard_start >= 0 and initial_guard_end > initial_guard_start else ""
+    )
+    initial_guard_tokens = (
+        "!menuDialogDecor.isLaidOut",
+        "!sheet.isLaidOut",
+        "!scroll.isLaidOut",
+        "!toolbarRoot.isLaidOut",
+        "layoutRequested",
+        "scroll.width <= 0",
+        "scroll.height <= 0",
+        "toolbarRoot.height <= 0",
+    )
+    initial_after_guard = initial_guard_end + len(") return")
+    initial_remove = initial_listener_flat.find(
+        "removeMenuGeometryPlacementListener()", initial_after_guard
+    )
+    initial_prepare = initial_listener_flat.find(
+        "prepareMenuWindowPlacement()", initial_remove
+    )
+    initial_schedule = initial_listener_flat.find(
+        'scheduleMenuGeometryMeasurement("dialog-global-layout")', initial_prepare
+    )
     if (
-        "if (!menuDialogDecor.isLaidOut" not in initial_listener
-        or "removeMenuGeometryPlacementListener()" not in initial_listener
-        or "prepareMenuWindowPlacement()" not in initial_listener
-        or 'scheduleMenuGeometryMeasurement("dialog-global-layout")' not in initial_listener
+        initial_guard_start < 0
+        or initial_guard_end <= initial_guard_start
+        or any(token not in initial_guard for token in initial_guard_tokens)
+        or min(initial_remove, initial_prepare, initial_schedule) < 0
+        or not (initial_after_guard < initial_remove < initial_prepare < initial_schedule)
     ):
         return "window_layout_pre_animation_placement"
 
     start_assignment = method.find("startMenuGeometryEntranceAnimation = entranceStart@{")
     start_end = method.find("\n        }\n", start_assignment)
     start_lambda = method[start_assignment:start_end] if start_assignment >= 0 and start_end > start_assignment else ""
+    start_lambda_flat = " ".join(start_lambda.split())
     open_trigger = method.find('scheduleMenuGeometryMeasurement("dialog-open")')
+    start_guard_start = start_lambda_flat.find("if (")
+    start_guard_end = start_lambda_flat.find(") return@entranceStart", start_guard_start)
+    start_guard = (
+        start_lambda_flat[start_guard_start:start_guard_end]
+        if start_guard_start >= 0 and start_guard_end > start_guard_start else ""
+    )
+    start_guard_tokens = (
+        "menuGeometryComplete",
+        "!dialog.isShowing",
+        "isFinishing",
+        "isDestroyed",
+        "!menuGeometryPlacementPrepared",
+        "menuGeometryAnimationStarted",
+        "menuGeometryAnimationStartQueued",
+    )
+    post_start = start_lambda_flat.find("val animationStartPosted = uiHandler.post {")
+    post_guard_start = start_lambda_flat.find("if (", post_start)
+    post_guard_end = start_lambda_flat.find(") return@post", post_guard_start)
+    post_guard = (
+        start_lambda_flat[post_guard_start:post_guard_end]
+        if post_guard_start >= 0 and post_guard_end > post_guard_start else ""
+    )
+    post_guard_tokens = (
+        "menuGeometryComplete",
+        "!dialog.isShowing",
+        "isFinishing",
+        "isDestroyed",
+        "!menuGeometryPlacementPrepared",
+        "menuGeometryAnimationStarted",
+    )
+    animation_started = start_lambda_flat.find("menuGeometryAnimationStarted = true", post_guard_end)
+    animation_measure = start_lambda_flat.find(
+        'scheduleMenuGeometryMeasurement("animation-start")', animation_started
+    )
     if (
         start_assignment < open_trigger
-        or "if (!menuGeometryPlacementPrepared" not in start_lambda
+        or start_guard_start < 0
+        or start_guard_end <= start_guard_start
+        or any(token not in start_guard for token in start_guard_tokens)
+        or post_start <= start_guard_end
+        or post_guard_start <= post_start
+        or post_guard_end <= post_guard_start
+        or any(token not in post_guard for token in post_guard_tokens)
+        or animation_started <= post_guard_end
+        or animation_measure <= animation_started
         or "val animationStartPosted = uiHandler.post {" not in start_lambda
         or "menuGeometryAnimationStarted = true" not in start_lambda
         or 'scheduleMenuGeometryMeasurement("animation-start")' not in start_lambda
@@ -1150,6 +1223,15 @@ def run_fixtures() -> None:
         ("drop-minimum-menu-window-height", policy_source,
          "nextHeight < minimumWindowHeightPx.toLong()",
          "nextHeight < 0L"),
+        ("remove-initial-dialog-layout-readiness-guard", main_source,
+         "!menuDialogDecor.isLaidOut || !sheet.isLaidOut || !scroll.isLaidOut ||",
+         "menuDialogDecor.isLaidOut || !sheet.isLaidOut || !scroll.isLaidOut ||"),
+        ("remove-pre-animation-placement-gate", main_source,
+         "!menuGeometryPlacementPrepared || menuGeometryAnimationStarted || menuGeometryAnimationStartQueued",
+         "menuGeometryPlacementPrepared || menuGeometryAnimationStarted || menuGeometryAnimationStartQueued"),
+        ("remove-posted-animation-placement-gate", main_source,
+         "!menuGeometryPlacementPrepared || menuGeometryAnimationStarted\n                ) return@post",
+         "menuGeometryPlacementPrepared || menuGeometryAnimationStarted\n                ) return@post"),
     )
     for name, source, before, after in placement_mutations:
         changed = _replace_once(source, before, after, name)
