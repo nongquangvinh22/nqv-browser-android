@@ -9947,159 +9947,232 @@ def _test_ui_observation_budget_1071():
 
     def require_app_view_owner_probe_contract(actual):
         parse_live_member(actual, "app-view foreground-owner probe")
-        start_marker = "owner_probe_started = time.monotonic()"
-        end_marker = "    if owner_kind is None:"
-        start = actual.find(start_marker)
-        if start >= 0:
-            start = actual.rfind(chr(10), 0, start) + 1
-        end = actual.find(end_marker, start + len(start_marker))
-        if start < 0 or end < 0:
-            raise AssertionError(
-                "app-view owner probe must expose its bounded phase before marker validation"
-            )
-        owner_block = actual[start:end]
-        owner_tree = ast.parse("def _owner_probe_fixture():\n" + owner_block)
-        owner_nodes = list(ast.walk(owner_tree))
-        deadline_assignments = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "owner_probe_deadline"
+        tree = ast.parse(actual, filename="<app-view-foreground-owner-probe>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "application_ui_tree_snapshot"
         ]
-        expected_deadline = ast.parse(
-            "app_view_owner_probe_deadline(owner_probe_started, deadline)",
-            mode="eval",
-        ).body
-        if (
-            len(deadline_assignments) != 1
-            or ast.dump(deadline_assignments[0].value, include_attributes=False)
-                != ast.dump(expected_deadline, include_attributes=False)
-        ):
-            raise AssertionError("app-view owner probe must have one hard cumulative deadline")
-        attempt_contract_reason = "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline"
-        expected_loop = ast.parse(
-            "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
-            "and time.monotonic() < owner_probe_deadline",
-            mode="eval",
-        ).body
-        owner_loops = [
-            node for node in owner_nodes
-            if isinstance(node, ast.While)
-            and ast.dump(node.test, include_attributes=False)
-                == ast.dump(expected_loop, include_attributes=False)
-        ]
-        if len(owner_loops) != 1:
-            raise AssertionError(attempt_contract_reason)
-        initializers = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "owner_probe_attempts"
-            and isinstance(node.value, ast.Constant)
-            and node.value.value == 0
-        ]
-        increments = [
-            node for node in owner_nodes
-            if isinstance(node, ast.AugAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "owner_probe_attempts"
-            and isinstance(node.op, ast.Add)
-            and isinstance(node.value, ast.Constant)
-            and node.value.value == 1
-        ]
-        if len(initializers) != 1 or len(increments) != 1:
-            raise AssertionError(attempt_contract_reason)
-        attempt_timeout_assignments = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "owner_timeout"
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "app_view_owner_probe_attempt_timeout"
-        ]
-        expected_attempt_timeout = ast.parse(
-            "app_view_owner_probe_attempt_timeout("
-            "owner_remaining, APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts"
-            ")",
-            mode="eval",
-        ).body
-        bounded_reads = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "bounded_adb_command"
-        ]
-        hidden_retry_reads = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "adb"
-        ]
-        if hidden_retry_reads:
-            raise AssertionError(
-                "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
-            )
-        if (
-            len(attempt_timeout_assignments) != 1
-            or ast.dump(attempt_timeout_assignments[0].value, include_attributes=False)
-                != ast.dump(expected_attempt_timeout, include_attributes=False)
-            or len(bounded_reads) != 1
-            or increments[0].lineno >= bounded_reads[0].lineno
-        ):
-            raise AssertionError(attempt_contract_reason)
-        retry_sleep = ast.parse(
-            "time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))",
-            mode="eval",
-        ).body
-        retry_guard_test = ast.parse(
-            "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
-            "and owner_sleep_budget > 0",
-            mode="eval",
-        ).body
-        retry_guards = [
-            node for node in owner_nodes
+        warm_guards = [
+            node for node in functions[0].body
             if isinstance(node, ast.If)
-            and ast.dump(node.test, include_attributes=False)
-                == ast.dump(retry_guard_test, include_attributes=False)
-            and any(
-                isinstance(child, ast.Call)
-                and ast.dump(child, include_attributes=False)
-                    == ast.dump(retry_sleep, include_attributes=False)
-                for statement in node.body for child in ast.walk(statement)
-            )
-        ]
-        if len(retry_guards) != 1:
-            raise AssertionError(attempt_contract_reason)
-        one_shot_reads = [
-            node for node in owner_nodes
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "bounded_adb_command"
-        ]
-        if len(one_shot_reads) != 1:
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "warm_candidate"
+        ] if len(functions) == 1 else []
+        if len(warm_guards) != 1 or not warm_guards[0].body or not warm_guards[0].orelse:
             raise AssertionError(
-                "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
+                "app-view owner probe must expose distinct warm and cold foreground-owner routes"
             )
-        required_tokens = (
-            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
-            "owner_probe_deadline - time.monotonic()",
-            "timeout=owner_timeout",
-            "owner_sleep_budget = owner_probe_deadline - time.monotonic()",
-            "owner_probe_attempts = 0",
-            "owner_probe_attempts += 1",
-            "owner_result.stdout",
+
+        attempt_reason = (
+            "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff "
+            "inside the existing cumulative deadline"
         )
-        missing = [token for token in required_tokens if token not in owner_block]
-        if missing:
-            raise AssertionError(
-                "owner probe must preserve the marker window through its full operation budget: "
-                + repr(missing)
+        deadline_reason = (
+            "app-view owner probe must preserve a hard cumulative deadline on both warm and cold routes"
+        )
+        warm_reserve_reason = (
+            "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget"
+        )
+
+        def validate_route(route_name, expected_deadline, expected_remaining):
+            route_source = app_view_owner_probe_branch_source(actual, route_name)
+            route_tree = ast.parse("def _owner_probe_fixture():\n" + route_source)
+            nodes = list(ast.walk(route_tree))
+
+            starts = [
+                node for node in nodes
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "owner_probe_started"
+            ]
+            expected_start = ast.parse("time.monotonic()", mode="eval").body
+            deadlines = [
+                node for node in nodes
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "owner_probe_deadline"
+            ]
+            expected_deadline_ast = ast.parse(expected_deadline, mode="eval").body
+            if (
+                len(starts) != 1
+                or ast.dump(starts[0].value, include_attributes=False)
+                    != ast.dump(expected_start, include_attributes=False)
+                or len(deadlines) != 1
+                or ast.dump(deadlines[0].value, include_attributes=False)
+                    != ast.dump(expected_deadline_ast, include_attributes=False)
+            ):
+                raise AssertionError(deadline_reason)
+
+            remaining_assignments = [
+                node for node in nodes
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "owner_remaining"
+            ]
+            expected_remaining_ast = ast.parse(expected_remaining, mode="eval").body
+            if (
+                len(remaining_assignments) != 1
+                or ast.dump(remaining_assignments[0].value, include_attributes=False)
+                    != ast.dump(expected_remaining_ast, include_attributes=False)
+            ):
+                raise AssertionError(warm_reserve_reason if route_name == "warm" else attempt_reason)
+
+            expected_loop = ast.parse(
+                "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
+                "and time.monotonic() < owner_probe_deadline",
+                mode="eval",
+            ).body
+            loops = [
+                node for node in nodes if isinstance(node, ast.While)
+                and ast.dump(node.test, include_attributes=False)
+                    == ast.dump(expected_loop, include_attributes=False)
+            ]
+            initializers = [
+                node for node in nodes
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "owner_probe_attempts"
+                and isinstance(node.value, ast.Constant) and node.value.value == 0
+            ]
+            increments = [
+                node for node in nodes
+                if isinstance(node, ast.AugAssign)
+                and isinstance(node.target, ast.Name) and node.target.id == "owner_probe_attempts"
+                and isinstance(node.op, ast.Add)
+                and isinstance(node.value, ast.Constant) and node.value.value == 1
+            ]
+            if len(loops) != 1 or len(initializers) != 1 or len(increments) != 1:
+                raise AssertionError(attempt_reason)
+
+            timeout_assignments = [
+                node for node in nodes
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "owner_timeout"
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "app_view_owner_probe_attempt_timeout"
+            ]
+            expected_timeout = ast.parse(
+                "app_view_owner_probe_attempt_timeout("
+                "owner_remaining, APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts)",
+                mode="eval",
+            ).body
+            bounded_reads = [
+                node for node in nodes
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "bounded_adb_command"
+            ]
+            hidden_reads = [
+                node for node in nodes
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "adb"
+            ]
+            if hidden_reads:
+                raise AssertionError(
+                    "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
+                )
+            if (
+                len(timeout_assignments) != 1
+                or ast.dump(timeout_assignments[0].value, include_attributes=False)
+                    != ast.dump(expected_timeout, include_attributes=False)
+                or len(bounded_reads) != 1
+                or increments[0].lineno >= bounded_reads[0].lineno
+            ):
+                raise AssertionError(attempt_reason)
+
+            expected_read = ast.parse(
+                "owner_result = bounded_adb_command("
+                "['shell', 'dumpsys', 'activity', 'activities'], "
+                "timeout=owner_timeout, check=False, return_result=True)",
+                mode="exec",
+            ).body[0]
+            actual_reads = [
+                node for node in nodes
+                if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "owner_result"
+                        for target in node.targets)
+            ]
+            if (
+                len(actual_reads) != 1
+                or ast.dump(actual_reads[0], include_attributes=False)
+                    != ast.dump(expected_read, include_attributes=False)
+            ):
+                raise AssertionError(attempt_reason)
+
+            sleep_call = ast.parse(
+                "time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))",
+                mode="eval",
+            ).body
+            sleep_guard = ast.parse(
+                "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
+                "and owner_sleep_budget > 0",
+                mode="eval",
+            ).body
+            sleep_guards = [
+                node for node in nodes
+                if isinstance(node, ast.If)
+                and ast.dump(node.test, include_attributes=False)
+                    == ast.dump(sleep_guard, include_attributes=False)
+                and any(
+                    isinstance(child, ast.Call)
+                    and ast.dump(child, include_attributes=False)
+                        == ast.dump(sleep_call, include_attributes=False)
+                    for statement in node.body for child in ast.walk(statement)
+                )
+            ]
+            sleep_budgets = [
+                node for node in nodes
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "owner_sleep_budget"
+            ]
+            expected_sleep_budget = ast.parse(
+                "owner_probe_deadline - time.monotonic()", mode="eval"
+            ).body
+            if (
+                len(sleep_guards) != 1 or len(sleep_budgets) != 1
+                or ast.dump(sleep_budgets[0].value, include_attributes=False)
+                    != ast.dump(expected_sleep_budget, include_attributes=False)
+            ):
+                raise AssertionError(attempt_reason)
+
+            normalized = " ".join(route_source.split())
+            required = (
+                "owner_probe_deadline - time.monotonic()",
+                "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+                "timeout=owner_timeout",
+                "owner_sleep_budget = owner_probe_deadline - time.monotonic()",
+                "owner_probe_attempts = 0",
+                "owner_probe_attempts += 1",
+                "owner_result.stdout",
             )
-        return owner_block
+            missing = [token for token in required if token not in normalized]
+            if missing:
+                raise AssertionError(
+                    "owner probe must preserve the marker window through its full operation budget: "
+                    + repr(missing)
+                )
+            return route_source
+
+        warm_source = app_view_owner_probe_branch_source(actual, "warm")
+        cold_source = app_view_owner_probe_branch_source(actual, "cold")
+        validate_route(
+            "warm",
+            "app_view_owner_probe_deadline("
+            "owner_probe_started, deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "min(owner_probe_deadline - time.monotonic(), "
+            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS "
+            "- APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+        )
+        validate_route(
+            "cold",
+            "app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            "min(owner_probe_deadline - time.monotonic(), "
+            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS)",
+        )
+        return warm_source + cold_source
 
     def require_app_view_owner_probe_deadline_policy(actual):
         tree = ast.parse(actual, filename="<app-view-owner-probe-deadline-policy>")
@@ -10889,6 +10962,60 @@ def _test_ui_observation_budget_1071():
                 + str(len(matches))
             )
         return replace_ast_source_node(actual, matches[0].test, replacement)
+
+    def app_view_owner_probe_branch_span(actual, route):
+        tree = ast.parse(actual, filename="<app-view-owner-probe-route>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "application_ui_tree_snapshot"
+        ]
+        guards = [
+            node for node in functions[0].body
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+            and node.test.id == "warm_candidate"
+        ] if len(functions) == 1 else []
+        if len(guards) != 1:
+            raise AssertionError("owner-probe route mutation must bind the unique warm_candidate branch")
+        if route == "warm":
+            statements = guards[0].body
+        elif route == "cold":
+            statements = guards[0].orelse
+        else:
+            raise AssertionError("owner-probe route mutation requires warm or cold")
+        if not statements:
+            raise AssertionError("owner-probe mutation route is empty: " + route)
+        lines = actual.splitlines(keepends=True)
+        first, last = statements[0].lineno, statements[-1].end_lineno
+        start = sum(len(line) for line in lines[:first - 1])
+        end = sum(len(line) for line in lines[:last])
+        return start, end, actual[start:end]
+
+    def app_view_owner_probe_branch_source(actual, route):
+        return app_view_owner_probe_branch_span(actual, route)[2]
+
+    def mutate_app_view_owner_probe_route(actual, route, transform, label):
+        start, end, original = app_view_owner_probe_branch_span(actual, route)
+        dedented_lines = []
+        for line in original.splitlines(keepends=True):
+            if line.strip():
+                if not line.startswith("        "):
+                    raise AssertionError(label + " mutation found unexpected owner-route indentation")
+                dedented_lines.append(line[8:])
+            else:
+                dedented_lines.append(line)
+        dedented = "".join(dedented_lines)
+        mutated = transform(dedented)
+        if mutated == dedented:
+            raise AssertionError(label + " mutation did not change the selected " + route + " owner route")
+        reindented = [
+            ("        " + line) if line.strip() else line
+            for line in mutated.splitlines(keepends=True)
+        ]
+        return actual[:start] + "".join(reindented) + actual[end:]
+
+    def reject_owner_probe_route_mutation(route, transform, label, expected_reason):
+        mutated = mutate_app_view_owner_probe_route(fallback_member, route, transform, label)
+        require_mutation_rejected_by(mutated, require_app_view_owner_probe_contract, label, expected_reason)
 
     def mutate_unique_call_argument(actual, function_name, expected_arguments,
                                     argument_index, replacement, label):
@@ -12127,87 +12254,147 @@ def _test_ui_observation_budget_1071():
         flush=True,
     )
 
-    mutated_owner_probe_deadline = mutate_exactly_once(
-        fallback_member,
-        "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
-        "owner_probe_deadline = deadline",
-        "Owner probe hard deadline",
+    owner_probe_deadline_reason = (
+        "app-view owner probe must preserve a hard cumulative deadline on both warm and cold routes"
     )
-    require_mutation_rejected_by(
-        mutated_owner_probe_deadline, require_app_view_owner_probe_contract,
-        "Owner probe hard deadline",
-        "app-view owner probe must have one hard cumulative deadline",
+    owner_probe_attempt_reason = (
+        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff "
+        "inside the existing cumulative deadline"
     )
-    mutated_owner_probe_retries = mutate_exactly_once(
-        fallback_member,
-        "owner_result = bounded_adb_command(",
-        "owner_result = adb(",
-        "Owner probe hidden ADB retries",
+    owner_probe_hidden_retry_reason = (
+        "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
     )
-    require_mutation_rejected_by(
-        mutated_owner_probe_retries, require_app_view_owner_probe_contract,
-        "Owner probe hidden ADB retries",
-        "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
-    )
-    mutated_owner_probe_hidden_retry_side_call = mutate_exactly_once(
-        fallback_member,
-        "owner_result = bounded_adb_command(",
-        "adb([\"shell\", \"dumpsys\", \"activity\", \"activities\"], timeout=owner_timeout)\n                owner_result = bounded_adb_command (",
-        "Owner probe hidden ADB side retry",
-    )
-    require_mutation_rejected_by(
-        mutated_owner_probe_hidden_retry_side_call, require_app_view_owner_probe_contract,
-        "Owner probe hidden ADB side retry",
-        "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
+    owner_probe_warm_reserve_reason = (
+        "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget"
     )
 
-    mutated_owner_probe_attempt_count = mutate_unique_while_test(
-        fallback_member,
-        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and time.monotonic() < owner_probe_deadline",
-        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS + 1 and time.monotonic() < owner_probe_deadline",
-        "Owner probe attempt count exceeded",
+    reject_owner_probe_route_mutation(
+        "warm",
+        lambda route: mutate_exactly_once(
+            route,
+            "owner_probe_deadline = app_view_owner_probe_deadline(\n"
+            "    owner_probe_started,\n"
+            "    deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,\n"
+            ")",
+            "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            "Owner probe warm hard deadline",
+        ),
+        "Owner probe warm hard deadline",
+        owner_probe_deadline_reason,
     )
-    require_mutation_rejected_by(
-        mutated_owner_probe_attempt_count, require_app_view_owner_probe_contract,
-        "Owner probe attempt count exceeded",
-        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
+    reject_owner_probe_route_mutation(
+        "cold",
+        lambda route: mutate_exactly_once(
+            route,
+            "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            "owner_probe_deadline = deadline",
+            "Owner probe cold hard deadline",
+        ),
+        "Owner probe cold hard deadline",
+        owner_probe_deadline_reason,
+    )
+    reject_owner_probe_route_mutation(
+        "warm",
+        lambda route: mutate_exactly_once(
+            route,
+            "owner_remaining = min(\n"
+            "    owner_probe_deadline - time.monotonic(),\n"
+            "    deadline - time.monotonic()\n"
+            "    - APP_VIEW_MARKER_READ_MINIMUM_SECONDS\n"
+            "    - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,\n"
+            ")",
+            "owner_remaining = min(owner_probe_deadline - time.monotonic(), "
+            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS)",
+            "Owner probe warm marker/snapshot reserve",
+        ),
+        "Owner probe warm marker/snapshot reserve",
+        owner_probe_warm_reserve_reason,
+    )
+    reject_owner_probe_route_mutation(
+        "cold",
+        lambda route: mutate_exactly_once(
+            route,
+            "owner_remaining = min(\n"
+            "    owner_probe_deadline - time.monotonic(),\n"
+            "    deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,\n"
+            ")",
+            "owner_remaining = min(owner_probe_deadline - time.monotonic(), deadline - time.monotonic())",
+            "Owner probe cold marker reserve",
+        ),
+        "Owner probe cold marker reserve",
+        owner_probe_attempt_reason,
     )
 
-    mutated_owner_probe_retry_attempt_cap = mutate_exactly_once(
-        fallback_member,
-        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0",
-        "owner_probe_attempts <= APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0",
-        "Owner probe retry backoff guard exceeds attempt cap",
-    )
-    require_mutation_rejected_by(
-        mutated_owner_probe_retry_attempt_cap, require_app_view_owner_probe_contract,
-        "Owner probe retry backoff guard exceeds attempt cap",
-        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
-    )
-
-    mutated_owner_probe_attempt_budget = mutate_exactly_once(
-        fallback_member,
-        "owner_timeout = app_view_owner_probe_attempt_timeout(",
-        "owner_timeout = app_view_owner_probe_timeout(",
-        "Owner probe attempt budget bypassed",
-    )
-    require_mutation_rejected_by(
-        mutated_owner_probe_attempt_budget, require_app_view_owner_probe_contract,
-        "Owner probe attempt budget bypassed",
-        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
-    )
-
-    mutated_owner_probe_retry_backoff = mutate_exactly_once(
-        fallback_member,
-        "time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))",
-        "time.sleep(owner_sleep_budget)",
-        "Owner probe retry backoff unbounded",
-    )
-    require_mutation_rejected_by(
-        mutated_owner_probe_retry_backoff, require_app_view_owner_probe_contract,
-        "Owner probe retry backoff unbounded",
-        "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
-    )
+    for route_name in ("warm", "cold"):
+        reject_owner_probe_route_mutation(
+            route_name,
+            lambda route: mutate_exactly_once(
+                route,
+                "owner_result = bounded_adb_command(",
+                "owner_result = adb(",
+                "Owner probe one-shot ADB route",
+            ),
+            "Owner probe " + route_name + " hidden ADB retries",
+            owner_probe_hidden_retry_reason,
+        )
+        reject_owner_probe_route_mutation(
+            route_name,
+            lambda route: mutate_exactly_once(
+                route,
+                "owner_result = bounded_adb_command(",
+                "adb(['shell', 'dumpsys', 'activity', 'activities'], timeout=owner_timeout)\n"
+                "        owner_result = bounded_adb_command (",
+                "Owner probe hidden ADB side retry",
+            ),
+            "Owner probe " + route_name + " hidden ADB side retry",
+            owner_probe_hidden_retry_reason,
+        )
+        reject_owner_probe_route_mutation(
+            route_name,
+            lambda route: mutate_unique_while_test(
+                route,
+                "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
+                "and time.monotonic() < owner_probe_deadline",
+                "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS + 1 "
+                "and time.monotonic() < owner_probe_deadline",
+                "Owner probe attempt count exceeded",
+            ),
+            "Owner probe " + route_name + " attempt count exceeded",
+            owner_probe_attempt_reason,
+        )
+        reject_owner_probe_route_mutation(
+            route_name,
+            lambda route: mutate_exactly_once(
+                route,
+                "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0",
+                "owner_probe_attempts <= APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0",
+                "Owner probe retry backoff guard exceeds attempt cap",
+            ),
+            "Owner probe " + route_name + " retry backoff guard exceeds attempt cap",
+            owner_probe_attempt_reason,
+        )
+        reject_owner_probe_route_mutation(
+            route_name,
+            lambda route: mutate_exactly_once(
+                route,
+                "owner_timeout = app_view_owner_probe_attempt_timeout(",
+                "owner_timeout = app_view_owner_probe_timeout(",
+                "Owner probe attempt budget bypassed",
+            ),
+            "Owner probe " + route_name + " attempt budget bypassed",
+            owner_probe_attempt_reason,
+        )
+        reject_owner_probe_route_mutation(
+            route_name,
+            lambda route: mutate_exactly_once(
+                route,
+                "time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))",
+                "time.sleep(owner_sleep_budget)",
+                "Owner probe retry backoff unbounded",
+            ),
+            "Owner probe " + route_name + " retry backoff unbounded",
+            owner_probe_attempt_reason,
+        )
 
     mutated_snapshot_progress_deadline = mutate_exactly_once(
         fallback_member,
@@ -12439,6 +12626,22 @@ def _test_ui_observation_budget_1071():
     )
 
     expected_harness_mutations = {
+        "Owner probe warm hard deadline",
+        "Owner probe cold hard deadline",
+        "Owner probe warm marker/snapshot reserve",
+        "Owner probe cold marker reserve",
+        "Owner probe warm hidden ADB retries",
+        "Owner probe cold hidden ADB retries",
+        "Owner probe warm hidden ADB side retry",
+        "Owner probe cold hidden ADB side retry",
+        "Owner probe warm attempt count exceeded",
+        "Owner probe cold attempt count exceeded",
+        "Owner probe warm retry backoff guard exceeds attempt cap",
+        "Owner probe cold retry backoff guard exceeds attempt cap",
+        "Owner probe warm attempt budget bypassed",
+        "Owner probe cold attempt budget bypassed",
+        "Owner probe warm retry backoff unbounded",
+        "Owner probe cold retry backoff unbounded",
         "Menu scroll trusts stale row signature",
         "Menu scroll viewport overlaps fixed dock",
         "Fallback exception alias scope",
@@ -12478,13 +12681,6 @@ def _test_ui_observation_budget_1071():
         "Modal focus owner",
         "WebView focus",
         "Empty hierarchy",
-        "Owner probe hard deadline",
-        "Owner probe hidden ADB retries",
-        "Owner probe hidden ADB side retry",
-        "Owner probe attempt count exceeded",
-        "Owner probe retry backoff guard exceeds attempt cap",
-        "Owner probe attempt budget bypassed",
-        "Owner probe retry backoff unbounded",
         "Primary dispatch readiness cross-check removed",
         "Retry dispatch readiness cross-check removed",
         "Retry dispatch readiness identity changed",
@@ -12518,9 +12714,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 76 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 85 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 76 unique live-source mutations: "
+            "Harness mutation matrix must reject all 85 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
