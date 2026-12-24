@@ -2,6 +2,7 @@
 """Measured viewport, diagnostic classification, and bounded native-menu recovery policy."""
 from __future__ import annotations
 
+import math
 import re
 
 # Stable diagnostics shared by the live-harness AST mutations and policy fixtures.
@@ -46,6 +47,23 @@ MENU_SCROLL_REQUIRED_BOTTOM_CLEARANCE_DP = 32
 MENU_SCROLL_REQUIRED_DOCK_CLEARANCE_DP = 16
 MENU_SCROLL_INSET_MAX_ATTEMPTS = 4
 MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500
+
+
+def monotonic_deadline_from_remaining_budget(
+    requested_deadline: float,
+    remaining_seconds: float,
+    now: float,
+) -> float:
+    """Clamp an absolute monotonic deadline by a duration without mixing units."""
+    requested = float(requested_deadline)
+    remaining = float(remaining_seconds)
+    monotonic_now = float(now)
+    values = (requested, remaining, monotonic_now)
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("monotonic deadline inputs must be finite")
+    if requested < 0.0 or remaining < 0.0 or monotonic_now < 0.0:
+        raise ValueError("monotonic deadline inputs must be non-negative")
+    return min(requested, monotonic_now + remaining)
 
 
 def menu_initial_geometry_settle_should_restart(
@@ -1180,6 +1198,27 @@ def menu_scroll_next_direction(
 def run_fixtures() -> None:
     """Positive and fail-closed geometry fixtures shared by Android CI and Emulator UI."""
     validate_menu_scroll_contract_reasons()
+
+    # Both inputs are intentionally different scales: absolute monotonic epoch
+    # versus remaining seconds. The result must remain an absolute timestamp.
+    monotonic_now = 1_000_000.0
+    assert monotonic_deadline_from_remaining_budget(
+        monotonic_now + 18.0, 240.0, monotonic_now
+    ) == monotonic_now + 18.0
+    assert monotonic_deadline_from_remaining_budget(
+        monotonic_now + 300.0, 240.0, monotonic_now
+    ) == monotonic_now + 240.0
+    assert monotonic_deadline_from_remaining_budget(
+        monotonic_now + 300.0, 0.0, monotonic_now
+    ) == monotonic_now
+    try:
+        monotonic_deadline_from_remaining_budget(
+            monotonic_now + 30.0, -0.01, monotonic_now
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("negative remaining time must be rejected")
     bounds = [38, 466, 1042, 2129]
     screen = (1080, 2400)
     safe = 72  # 24dp at the 480dpi emulator fixture scale

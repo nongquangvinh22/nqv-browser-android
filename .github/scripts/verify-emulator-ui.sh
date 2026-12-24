@@ -409,6 +409,7 @@ from menu_scroll_policy import (
     validate_marker_classification,
     observe_menu_scroll_marker_publication,
     pending_menu_layout_opening_instance,
+    monotonic_deadline_from_remaining_budget,
     run_fixtures as run_menu_scroll_policy_fixtures,
     validate_menu_scroll_contract_reasons,
 )
@@ -19623,9 +19624,15 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
     """Wait on filtered logcat markers before any snapshot can contend with layout frames."""
     if not math.isfinite(float(observation_deadline)):
         raise ValueError("menu layout publication deadline must be finite")
-    deadline = min(
+    # The acceptance check returns a duration, while observation_deadline is
+    # already an absolute monotonic timestamp. Convert the duration back onto
+    # the monotonic clock before taking the stricter of the two deadlines.
+    now = time.monotonic()
+    remaining_budget_seconds = check_acceptance_deadline("menu-layout-publication-deadline")
+    deadline = monotonic_deadline_from_remaining_budget(
         float(observation_deadline),
-        check_acceptance_deadline("menu-layout-publication-deadline"),
+        remaining_budget_seconds,
+        now,
     )
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
