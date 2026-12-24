@@ -8553,12 +8553,18 @@ def _test_ui_observation_budget_1071():
     menu_scroll_inset_retry_policy_member = member(
         menu_scroll_inset_policy_source,
         "    fun shouldRetryAppliedScrollBottomInsetObservation(",
-        "\n\n    const val DIAGNOSTIC_STATE_MARKER =",
+        "\n\n    const val DIAGNOSTIC_OPENING_MARKER =",
     )
-    if menu_scroll_inset_policy_source.count(menu_scroll_inset_retry_policy_member) != 1:
-        raise AssertionError("menu ScrollView inset retry policy extraction must bind exactly one live function")
+    if (
+        menu_scroll_inset_policy_source.count(menu_scroll_inset_retry_policy_member) != 1
+        or "DIAGNOSTIC_" in menu_scroll_inset_retry_policy_member
+        or "deadlineUptimeMs > nowUptimeMs" not in menu_scroll_inset_retry_policy_member
+    ):
+        raise AssertionError("menu ScrollView inset retry policy extraction must bind exactly one complete live function before marker constants")
     if "menuScrollBottomInsetReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline" not in menu_scroll_inset_test_source:
         raise AssertionError("menu ScrollView inset retry policy must retain its same-dock/deadline unit fixture")
+    if 'assertEquals("MENU_SCROLL_OPENING", MenuScrollLayoutPolicy.DIAGNOSTIC_OPENING_MARKER)' not in menu_scroll_inset_test_source:
+        raise AssertionError("menu opening Dialog marker must retain its Kotlin registry fixture")
     initial_settle_priority_tokens = (
         "fun shouldPrioritizeInitialGeometrySettle(",
         "animationFinished && settleRunnablePending",

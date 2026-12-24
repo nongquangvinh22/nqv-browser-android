@@ -9,6 +9,7 @@ class MenuScrollLayoutPolicyTest {
 
     @Test
     fun menuDiagnosticMarkerRegistryMatchesTheLiveHarnessClassifier() {
+        assertEquals("MENU_SCROLL_OPENING", MenuScrollLayoutPolicy.DIAGNOSTIC_OPENING_MARKER)
         assertEquals("MENU_SCROLL_STATE", MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER)
         assertEquals("MENU_SCROLL_OFFSET", MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER)
         assertEquals("MENU_SCROLL_GEOMETRY", MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER)

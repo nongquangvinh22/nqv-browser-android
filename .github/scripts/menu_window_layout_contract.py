@@ -277,6 +277,18 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
         "scheduleMenuGeometryMeasurement(source)",
     ):
         assert token in completion
+    opening_identity = method.find("menuGeometryInstanceId = System.identityHashCode(scroll)")
+    dialog_shown = method.find("dialog.show()")
+    opening_marker = method.find(
+        'MenuScrollLayoutPolicy.DIAGNOSTIC_OPENING_MARKER + "|instance="'
+    )
+    measurement_definition = method.find("fun measureMenuGeometry()")
+    assert (
+        opening_identity >= 0
+        and dialog_shown > opening_identity
+        and opening_marker > dialog_shown
+        and measurement_definition > opening_marker
+    ), "menu opening marker must bind the exact ScrollView instance before the first geometry measurement"
     assert "MenuScrollLayoutPolicy.canMeasureInitialGeometry(" in method
     assert "layoutReady = layoutReady" in method
     assert "animationStarted = menuGeometryAnimationStarted" in method
@@ -510,12 +522,18 @@ def classify(
         "    fun shouldRetryAppliedScrollBottomInsetObservation("
     )
     pending_policy_end = policy_source.find(
-        "\n\n    const val DIAGNOSTIC_STATE_MARKER =", pending_policy_start
+        "\n\n    const val DIAGNOSTIC_OPENING_MARKER =", pending_policy_start
     )
     pending_policy_member_source = (
         policy_source[pending_policy_start:pending_policy_end]
         if pending_policy_start >= 0 and pending_policy_end > pending_policy_start else ""
     )
+    if (
+        pending_policy_start < 0 or pending_policy_end <= pending_policy_start
+        or "DIAGNOSTIC_" in pending_policy_member_source
+        or "deadlineUptimeMs > nowUptimeMs" not in pending_policy_member_source
+    ):
+        return "scroll_inset_layout_bounded_retry"
     pending_policy_tokens = (
         "beforeScrollBottomPx > 0",
         "afterScrollBottomPx == beforeScrollBottomPx",
@@ -575,6 +593,7 @@ def classify(
         return "scroll_inset_layout_bounded_retry"
 
     marker_tokens = (
+        "MenuScrollLayoutPolicy.DIAGNOSTIC_OPENING_MARKER",
         "MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER",
         "MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER",
         "MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER",
@@ -697,11 +716,13 @@ def run_fixtures() -> None:
 
     pending_policy_start = policy_source.find("    fun shouldRetryAppliedScrollBottomInsetObservation(")
     pending_policy_end = policy_source.find(
-        "    const val DIAGNOSTIC_STATE_MARKER =", pending_policy_start
+        "    const val DIAGNOSTIC_OPENING_MARKER =", pending_policy_start
     )
     if pending_policy_start < 0 or pending_policy_end <= pending_policy_start:
         raise AssertionError("menu pending-layout policy function cannot be isolated")
     pending_policy_member = policy_source[pending_policy_start:pending_policy_end]
+    if "DIAGNOSTIC_" in pending_policy_member:
+        raise AssertionError("menu pending-layout policy extraction must stop before marker constants")
 
     _test_video_master_off_then_open_menu(main_source)
     assert menu_initial_geometry_settle_should_restart(False, True) is False
