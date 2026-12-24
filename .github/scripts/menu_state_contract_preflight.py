@@ -481,48 +481,113 @@ def contract(source: str) -> tuple[str, ...]:
             for statement in node.body
         )
     ]
-    expected_warm_flag = ast.parse("previous_identity is not None", mode="eval").body
+    expected_initial_warm_flag = ast.parse("False", mode="eval").body
+    expected_verified_warm_flag = ast.parse(
+        "_app_view_snapshot_identity_matches_readiness(previous_identity, owner_kind, readiness)",
+        mode="eval",
+    ).body
     warm_flag_assignments = [
         node for node in ast.walk(snapshot_fn)
         if isinstance(node, ast.Assign)
         and any(named(target, "warm_snapshot") for target in node.targets)
     ]
     warm_flag_valid = (
-        len(warm_flag_assignments) == 1
-        and ast.dump(warm_flag_assignments[0].value, include_attributes=False)
-            == ast.dump(expected_warm_flag, include_attributes=False)
+        len(warm_flag_assignments) == 2
+        and sum(
+            ast.dump(node.value, include_attributes=False)
+            == ast.dump(expected_initial_warm_flag, include_attributes=False)
+            for node in warm_flag_assignments
+        ) == 1
+        and sum(
+            ast.dump(node.value, include_attributes=False)
+            == ast.dump(expected_verified_warm_flag, include_attributes=False)
+            for node in warm_flag_assignments
+        ) == 1
     )
-    expected_owner_fields = {
-        "pid": "pid",
-        "processInstanceId": "processInstanceId",
-        "receiverThread": "receiverThread",
-        "receiverInstanceId": "receiverInstanceId",
-        "activityInstanceId": "activityInstanceId",
-        "applicationOnCreateElapsedRealtimeMs": "applicationOnCreateElapsedRealtimeMs",
-        "receiverReadyElapsedRealtimeMs": "receiverReadyElapsedRealtimeMs",
-        "activityLifecycleElapsedRealtimeMs": "activityLifecycleElapsedRealtimeMs",
-    }
-    def is_verified_owner_readiness_mapping(assignment):
-        mapping = assignment.value
-        if not isinstance(mapping, ast.Dict) or len(mapping.keys) != len(expected_owner_fields):
-            return False
-        observed = {}
-        for key, value in zip(mapping.keys, mapping.values):
-            if (
-                not isinstance(key, ast.Constant)
-                or not isinstance(key.value, str)
-                or not isinstance(value, ast.Subscript)
-                or not named(value.value, "previous_identity")
-                or not isinstance(value.slice, ast.Constant)
-            ):
-                return False
-            observed[key.value] = value.slice.value
-        return observed == expected_owner_fields
-    owner_readiness_assignments = [
+    warm_candidate_assignments = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "warm_candidate") for target in node.targets)
+    ]
+    expected_warm_candidate = ast.parse(
+        "previous_identity is not None", mode="eval"
+    ).body
+    warm_candidate_valid = (
+        len(warm_candidate_assignments) == 1
+        and ast.dump(warm_candidate_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_warm_candidate, include_attributes=False)
+    )
+    expected_warm_owner_guard = ast.parse(
+        'owner_kind == previous_identity["ownerKind"]', mode="eval"
+    ).body
+    warm_owner_guards = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected_warm_owner_guard, include_attributes=False)
+    ]
+    expected_live_warm_readiness = ast.parse(
+        "wait_for_acceptance_channel_ready("
+        "owner_kind, "
+        "'PrivateActivity' if owner_kind == 'private' else 'MainActivity', "
+        "package + (':private' if owner_kind == 'private' else ''), "
+        "timeout=min(8.0, marker_remaining), "
+        "label='uiautomator-app-snapshot-owner-revalidation', "
+        "external_deadline=readiness_deadline)",
+        mode="eval",
+    ).body
+    warm_readiness_assignments = [
+        node for node in ast.walk(warm_owner_guards[0]) 
+        if isinstance(node, ast.Assign)
+        and any(named(target, "readiness") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "wait_for_acceptance_channel_ready")
+    ] if len(warm_owner_guards) == 1 and warm_owner_guards[0].body else []
+    warm_readiness_valid = (
+        len(warm_readiness_assignments) == 1
+        and ast.dump(warm_readiness_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_live_warm_readiness, include_attributes=False)
+    )
+    warm_match_assignments = [
+        node for node in ast.walk(warm_owner_guards[0])
+        if isinstance(node, ast.Assign)
+        and any(named(target, "warm_snapshot") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "_app_view_snapshot_identity_matches_readiness")
+    ] if len(warm_owner_guards) == 1 and warm_owner_guards[0].body else []
+    warm_match_valid = (
+        len(warm_match_assignments) == 1
+        and ast.dump(warm_match_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_verified_warm_flag, include_attributes=False)
+    )
+    readiness_assignments = [
         node for node in ast.walk(snapshot_fn)
         if isinstance(node, ast.Assign)
         and any(named(target, "readiness") for target in node.targets)
-        and is_verified_owner_readiness_mapping(node)
+    ]
+    live_readiness_assignments = [
+        node for node in readiness_assignments
+        if isinstance(node.value, ast.Call)
+        and named(node.value.func, "wait_for_acceptance_channel_ready")
+    ]
+    owner_resolution_calls = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Call)
+        and named(node.func, "_app_view_foreground_owner")
+    ]
+    expected_owner_probe_argv = ast.parse(
+        '["shell", "dumpsys", "activity", "activities"]', mode="eval"
+    ).body
+    owner_probe_calls = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Call)
+        and named(node.func, "bounded_adb_command")
+        and node.args
+        and ast.dump(node.args[0], include_attributes=False)
+            == ast.dump(expected_owner_probe_argv, include_attributes=False)
+        and any(keyword.arg == "return_result"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is True for keyword in node.keywords)
     ]
     readiness_bound_checks = [
         node for node in snapshot_readiness_checks
@@ -533,7 +598,22 @@ def contract(source: str) -> tuple[str, ...]:
         or not previous_identity_valid
         or len(owner_rejection_guards) != 1
         or not warm_flag_valid
-        or len(owner_readiness_assignments) != 1
+        or not warm_candidate_valid
+        or len(warm_owner_guards) != 1
+        or not warm_readiness_valid
+        or not warm_match_valid
+        or len(readiness_assignments) != 3
+        or len(live_readiness_assignments) != 2
+        or sum(isinstance(node.value, ast.Constant) and node.value.value is None
+               for node in readiness_assignments) != 1
+        or len(owner_resolution_calls) != 2
+        or any(
+            len(call.args) != 2
+            or not named(call.args[0], "owner_dump")
+            or not named(call.args[1], "package")
+            for call in owner_resolution_calls
+        )
+        or len(owner_probe_calls) != 2
         or len(snapshot_readiness_checks) != 2
         or len(readiness_bound_checks) != 2
         or not any(
@@ -542,6 +622,60 @@ def contract(source: str) -> tuple[str, ...]:
         )
     ):
         return ("menu-warm-snapshot-owner-not-forwarded",)
+
+    readiness_identity_helper = defs.get("_app_view_snapshot_identity_matches_readiness")
+    expected_identity_fields = ast.parse(
+        'identity_fields = ('
+        '("pid", "pid"), '
+        '("processInstanceId", "processInstanceId"), '
+        '("activityInstanceId", "activityInstanceId"), '
+        '("receiverInstanceId", "receiverInstanceId"), '
+        '("receiverThread", "receiverThread"), '
+        '("applicationOnCreateElapsedRealtimeMs", "applicationOnCreateElapsedRealtimeMs"), '
+        '("receiverReadyElapsedRealtimeMs", "receiverReadyElapsedRealtimeMs"), '
+        '("activityLifecycleElapsedRealtimeMs", "activityLifecycleElapsedRealtimeMs"))'
+    ).body[0].value
+    readiness_identity_assignments = [
+        node for node in ast.walk(readiness_identity_helper)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "identity_fields") for target in node.targets)
+    ] if readiness_identity_helper is not None else []
+    expected_identity_return = ast.parse(
+        "all(previous_identity.get(left) == readiness.get(right) "
+        "for left, right in identity_fields)",
+        mode="eval",
+    ).body
+    readiness_identity_returns = [
+        node.value for node in ast.walk(readiness_identity_helper)
+        if isinstance(node, ast.Return) and node.value is not None
+        and ast.dump(node.value, include_attributes=False)
+            == ast.dump(expected_identity_return, include_attributes=False)
+    ] if readiness_identity_helper is not None else []
+    accepted_readiness_guards = [
+        node for node in ast.walk(readiness_identity_helper)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ast.parse(
+                'readiness.get("accepted") is not True', mode="eval"
+            ).body, include_attributes=False)
+        and any(
+            isinstance(statement, ast.Return)
+            and isinstance(statement.value, ast.Constant)
+            and statement.value.value is False
+            for statement in node.body
+        )
+    ] if readiness_identity_helper is not None else []
+    if (
+        readiness_identity_helper is None
+        or len(readiness_identity_assignments) != 1
+        or ast.dump(readiness_identity_assignments[0].value, include_attributes=False)
+            != ast.dump(expected_identity_fields, include_attributes=False)
+        or len(readiness_identity_returns) != 1
+        or ast.dump(readiness_identity_returns[0], include_attributes=False)
+            != ast.dump(expected_identity_return, include_attributes=False)
+        or len(accepted_readiness_guards) != 1
+    ):
+        return ("menu-warm-snapshot-owner-identity-incomplete",)
     route_assignments = [
         node for node in ui_tree.body if isinstance(node, ast.Assign)
         and any(named(target, "observation_route") for target in node.targets)
@@ -1397,35 +1531,53 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         calls = [
             node for node in ast.walk(function)
             if isinstance(node, ast.Call)
-            and named(node.func, "_validate_dispatch_against_readiness")
-            and len(node.args) == 2 and named(node.args[1], "readiness")
+            and named(node.func, "wait_for_acceptance_channel_ready")
         ]
-        if len(calls) != 2:
-            raise AssertionError("warm readiness forwarding mutation expected both receipt checks")
-        calls[0].args[1] = ast.Constant(value=None)
+        warm_calls = [
+            call for call in calls
+            if any(
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Compare)
+                and named(node.test.left, "owner_kind")
+                and any(
+                    isinstance(item, ast.Subscript)
+                    and named(item.value, "previous_identity")
+                    for item in ast.walk(node.test)
+                )
+                and call in ast.walk(node)
+                for node in ast.walk(function)
+            )
+        ]
+        if len(calls) != 2 or len(warm_calls) != 1:
+            raise AssertionError(
+                "warm readiness forwarding mutation expected one guarded live readiness read"
+            )
+        warm_calls[0].func.id = "wait_for_acceptance_channel_ready_removed"
 
     elif kind == "warm-readiness-identity-fields":
+        identity_helper = _function(tree, "_app_view_snapshot_identity_matches_readiness")
         assignments = [
-            node for node in ast.walk(function)
+            node for node in ast.walk(identity_helper)
             if isinstance(node, ast.Assign)
-            and any(named(target, "readiness") for target in node.targets)
-            and isinstance(node.value, ast.Dict)
+            and any(named(target, "identity_fields") for target in node.targets)
+            and isinstance(node.value, ast.Tuple)
         ]
         if len(assignments) != 1:
-            raise AssertionError("warm readiness identity mutation expected one prior-owner map")
-        entries = [
-            (key, value) for key, value in zip(assignments[0].value.keys, assignments[0].value.values)
-            if isinstance(key, ast.Constant) and key.value == "pid"
+            raise AssertionError("warm readiness identity mutation expected one live identity-field tuple")
+        pid_entries = [
+            entry for entry in assignments[0].value.elts
+            if isinstance(entry, ast.Tuple)
+            and len(entry.elts) == 2
+            and isinstance(entry.elts[0], ast.Constant)
+            and entry.elts[0].value == "pid"
         ]
         if (
-            len(entries) != 1
-            or not isinstance(entries[0][1], ast.Subscript)
-            or not named(entries[0][1].value, "previous_identity")
-            or not isinstance(entries[0][1].slice, ast.Constant)
-            or entries[0][1].slice.value != "pid"
+            len(pid_entries) != 1
+            or not isinstance(pid_entries[0].elts[1], ast.Constant)
+            or pid_entries[0].elts[1].value != "pid"
         ):
-            raise AssertionError("warm readiness identity mutation expected the exact prior PID binding")
-        entries[0][1].slice.value = "receiverInstanceId"
+            raise AssertionError("warm readiness identity mutation expected the exact PID-to-PID binding")
+        pid_entries[0].elts[1].value = "receiverInstanceId"
 
     elif kind == "fallback-deadline":
         assignments = [
@@ -1965,7 +2117,7 @@ def run_embedded_mutation_fixtures(source: str) -> int:
         ("application_ui_tree_snapshot", "warm-readiness-forwarding",
          "menu-warm-snapshot-owner-not-forwarded"),
         ("application_ui_tree_snapshot", "warm-readiness-identity-fields",
-         "menu-warm-snapshot-owner-not-forwarded"),
+         "menu-warm-snapshot-owner-identity-incomplete"),
         ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
         ("scroll_menu_until_visible", "duplicate-target",
