@@ -5818,6 +5818,47 @@ def _verified_app_owned_snapshot_identity(root):
     }
 
 
+def _app_view_foreground_owner(activity_dump, package):
+    """Resolve only the actually resumed browser Activity from a fresh dumpsys sample."""
+    lines = str(activity_dump or "").splitlines()
+    resumed = next((line for line in lines if "topResumedActivity" in line), "")
+    if not resumed:
+        resumed = next((line for line in lines if "mResumedActivity" in line), "")
+    if ".PrivateActivity" in resumed or package + ".PrivateActivity" in resumed:
+        return "private", resumed
+    if ".MainActivity" in resumed or package + ".MainActivity" in resumed:
+        return "normal", resumed
+    return None, resumed or "no-resumed-Activity"
+
+
+def _app_view_snapshot_identity_matches_readiness(previous_identity, owner_kind, readiness):
+    """Permit a warm nonce only when a fresh readiness read proves the exact same owner generation."""
+    if not isinstance(previous_identity, dict) or not isinstance(readiness, dict):
+        return False
+    if readiness.get("accepted") is not True:
+        return False
+    expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
+    expected_process = "vn.nongquangvinh.nqvbrowser" + (":private" if owner_kind == "private" else "")
+    if (
+        owner_kind not in ("private", "normal")
+        or previous_identity.get("ownerKind") != owner_kind
+        or previous_identity.get("activity") != expected_activity
+        or previous_identity.get("processName") != expected_process
+    ):
+        return False
+    identity_fields = (
+        ("pid", "pid"),
+        ("processInstanceId", "processInstanceId"),
+        ("activityInstanceId", "activityInstanceId"),
+        ("receiverInstanceId", "receiverInstanceId"),
+        ("receiverThread", "receiverThread"),
+        ("applicationOnCreateElapsedRealtimeMs", "applicationOnCreateElapsedRealtimeMs"),
+        ("receiverReadyElapsedRealtimeMs", "receiverReadyElapsedRealtimeMs"),
+        ("activityLifecycleElapsedRealtimeMs", "activityLifecycleElapsedRealtimeMs"),
+    )
+    return all(previous_identity.get(left) == readiness.get(right) for left, right in identity_fields)
+
+
 def application_ui_tree_snapshot(
     reason="uiautomator-null-root",
     timeout=12.0,
@@ -5833,21 +5874,22 @@ def application_ui_tree_snapshot(
         raise RuntimeError(
             "app-view warm snapshot rejected an incomplete prior owner/receiver receipt"
         )
-    warm_snapshot = previous_identity is not None
+    warm_candidate = previous_identity is not None
+    warm_snapshot = False
     effective_timeout = min(float(timeout), check_acceptance_deadline("app-view-fallback-budget:" + str(reason)))
     budget_ready = (
         app_view_warm_snapshot_budget_ready(effective_timeout)
-        if warm_snapshot else app_view_fallback_budget_ready(effective_timeout)
+        if warm_candidate else app_view_fallback_budget_ready(effective_timeout)
     )
     if not budget_ready:
         required = (
             APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-            if warm_snapshot else APP_VIEW_FALLBACK_MINIMUM_SECONDS
+            if warm_candidate else APP_VIEW_FALLBACK_MINIMUM_SECONDS
         )
         raise UiObservationUnavailableError(
             "app-view fallback withheld: independent owner/marker budget is unavailable; "
             f"remaining={effective_timeout:.3f}s required={required:.3f}s "
-            f"warmSameOwner={warm_snapshot}"
+            f"warmCandidate={warm_candidate}"
         )
     deadline = time.monotonic() + effective_timeout
     package = "vn.nongquangvinh.nqvbrowser"
@@ -5855,16 +5897,96 @@ def application_ui_tree_snapshot(
     owner_line = ""
     owner_kind = None
     owner_observations = []
-    if warm_snapshot:
-        # The previous tree is a fresh, independently accepted owner baseline.
-        # The new broadcast receipt and metadata below must re-prove this exact
-        # PID/process generation, receiver instance and Activity instance.
-        owner_kind = previous_identity["ownerKind"]
-        owner_line = (
-            "prior-verified-app-owned-snapshot:"
-            + previous_identity["requestId"]
-            + ";sameProcessInstance=true;sameActivityInstance=true"
+    readiness = None
+
+    if warm_candidate:
+        # A prior tree is only a candidate. Resolve the foreground Activity again
+        # before reusing its process-local receiver: PrivateActivity may have called
+        # finish() and handed the foreground back to MainActivity since that tree.
+        owner_probe_started = time.monotonic()
+        owner_probe_deadline = app_view_owner_probe_deadline(
+            owner_probe_started,
+            deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
         )
+        owner_probe_attempts = 0
+        while (
+            owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
+            and time.monotonic() < owner_probe_deadline
+        ):
+            owner_remaining = min(
+                owner_probe_deadline - time.monotonic(),
+                deadline - time.monotonic()
+                - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+            )
+            owner_timeout = app_view_owner_probe_attempt_timeout(
+                owner_remaining,
+                APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts,
+            )
+            if owner_timeout is None or owner_timeout <= 0.05:
+                break
+            owner_probe_attempts += 1
+            try:
+                owner_result = bounded_adb_command(
+                    ["shell", "dumpsys", "activity", "activities"],
+                    timeout=owner_timeout,
+                    check=False,
+                    return_result=True,
+                )
+                owner_dump = owner_result.stdout if isinstance(owner_result.stdout, str) else ""
+            except Exception as error:
+                owner_dump = ""
+                owner_observations.append("owner-probe-error:" + repr(error))
+            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package)
+            if owner_kind is not None:
+                break
+            owner_observations.append(owner_line)
+            owner_sleep_budget = owner_probe_deadline - time.monotonic()
+            if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
+                time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
+        if owner_kind is None:
+            raise UiObservationUnavailableError(
+                "app-view warm owner revalidation could not resolve the current resumed browser Activity; "
+                f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
+                f"activityDump={owner_dump[-1800:]}"
+            )
+
+        if owner_kind == previous_identity["ownerKind"]:
+            # Even the same Activity class is not sufficient: prove the current
+            # PID, process generation, receiver and Activity instance before warm reuse.
+            readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            marker_remaining = readiness_deadline - time.monotonic()
+            if not app_view_marker_budget_ready(marker_remaining):
+                raise UiObservationUnavailableError(
+                    "app-view warm owner revalidation lost its independent marker-read reserve; "
+                    f"remaining={max(0.0, marker_remaining):.3f}s"
+                )
+            readiness = wait_for_acceptance_channel_ready(
+                owner_kind,
+                "PrivateActivity" if owner_kind == "private" else "MainActivity",
+                package + (":private" if owner_kind == "private" else ""),
+                timeout=min(8.0, marker_remaining),
+                label="uiautomator-app-snapshot-owner-revalidation",
+                external_deadline=readiness_deadline,
+            )
+            warm_snapshot = _app_view_snapshot_identity_matches_readiness(
+                previous_identity, owner_kind, readiness
+            )
+            if not warm_snapshot:
+                owner_observations.append(
+                    "previous-owner-baseline-rejected:current-readiness-identity-changed"
+                )
+
+        if not warm_snapshot:
+            cold_remaining = deadline - time.monotonic()
+            if not app_view_fallback_budget_ready(cold_remaining):
+                raise UiObservationUnavailableError(
+                    "app-view foreground owner changed; current-owner cold snapshot route no longer "
+                    "has its complete original-budget reserve; "
+                    f"remaining={cold_remaining:.3f}s; owner={owner_kind}; "
+                    f"previousOwner={previous_identity.get('ownerKind')!r}; "
+                    f"ownerLine={owner_line!r}"
+                )
     else:
         owner_probe_started = time.monotonic()
         owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
@@ -5891,21 +6013,14 @@ def application_ui_tree_snapshot(
                     check=False,
                     return_result=True,
                 )
-                owner_dump = owner_result.stdout
+                owner_dump = owner_result.stdout if isinstance(owner_result.stdout, str) else ""
             except Exception as error:
                 owner_dump = ""
                 owner_observations.append("owner-probe-error:" + repr(error))
-            activity_lines = owner_dump.splitlines()
-            owner_line = next((line for line in activity_lines if "topResumedActivity" in line), "")
-            if not owner_line:
-                owner_line = next((line for line in activity_lines if "mResumedActivity" in line), "")
-            if ".PrivateActivity" in owner_line or package + ".PrivateActivity" in owner_line:
-                owner_kind = "private"
+            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package)
+            if owner_kind is not None:
                 break
-            if ".MainActivity" in owner_line or package + ".MainActivity" in owner_line:
-                owner_kind = "normal"
-                break
-            owner_observations.append(owner_line or "no-resumed-Activity")
+            owner_observations.append(owner_line)
             owner_sleep_budget = owner_probe_deadline - time.monotonic()
             if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
                 time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
@@ -5923,18 +6038,7 @@ def application_ui_tree_snapshot(
         if owner_kind == "private" else
         package + ".action.DEBUG_UI_TREE_SNAPSHOT"
     )
-    if warm_snapshot:
-        readiness = {
-            "pid": previous_identity["pid"],
-            "processInstanceId": previous_identity["processInstanceId"],
-            "receiverThread": previous_identity["receiverThread"],
-            "receiverInstanceId": previous_identity["receiverInstanceId"],
-            "activityInstanceId": previous_identity["activityInstanceId"],
-            "applicationOnCreateElapsedRealtimeMs": previous_identity["applicationOnCreateElapsedRealtimeMs"],
-            "receiverReadyElapsedRealtimeMs": previous_identity["receiverReadyElapsedRealtimeMs"],
-            "activityLifecycleElapsedRealtimeMs": previous_identity["activityLifecycleElapsedRealtimeMs"],
-        }
-    else:
+    if readiness is None:
         marker_remaining = deadline - time.monotonic()
         if not app_view_marker_budget_ready(marker_remaining):
             raise UiObservationUnavailableError(
@@ -12446,6 +12550,79 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     request_id = "fixture-ui-tree-delayed"
     package = "vn.nongquangvinh.nqvbrowser"
 
+    # Foreground ownership is resolved from the latest ActivityManager dump,
+    # not inferred from a cached PrivateActivity tree after finish().
+    private_owner_dump = (
+        "topResumedActivity=ActivityRecord{0x101 u0 "
+        "vn.nongquangvinh.nqvbrowser/.PrivateActivity t16}"
+    )
+    normal_owner_dump = (
+        "mResumedActivity: ActivityRecord{0x202 u0 "
+        "vn.nongquangvinh.nqvbrowser/.MainActivity t15}"
+    )
+    if _app_view_foreground_owner(private_owner_dump, package)[0] != "private":
+        raise AssertionError("Foreground owner parser lost the isolated PrivateActivity process")
+    if _app_view_foreground_owner(normal_owner_dump, package)[0] != "normal":
+        raise AssertionError("Foreground owner parser failed to detect MainActivity after private finish")
+    if _app_view_foreground_owner(
+        "topResumedActivity=ActivityRecord{0x303 u0 com.android.launcher/.Launcher t1}",
+        package,
+    )[0] is not None:
+        raise AssertionError("Foreground owner parser must not guess NQV ownership for the launcher")
+
+    previous_private_identity = {
+        "ownerKind": "private",
+        "activity": "PrivateActivity",
+        "processName": package + ":private",
+        "pid": 5678,
+        "processInstanceId": "private-process-generation-1",
+        "activityInstanceId": 1234,
+        "receiverInstanceId": 4321,
+        "receiverThread": "NQV-Acceptance-private",
+        "applicationOnCreateElapsedRealtimeMs": 100,
+        "receiverReadyElapsedRealtimeMs": 110,
+        "activityLifecycleElapsedRealtimeMs": 120,
+    }
+    current_private_readiness = {
+        "accepted": True,
+        "pid": 5678,
+        "processInstanceId": "private-process-generation-1",
+        "activityInstanceId": 1234,
+        "receiverInstanceId": 4321,
+        "receiverThread": "NQV-Acceptance-private",
+        "applicationOnCreateElapsedRealtimeMs": 100,
+        "receiverReadyElapsedRealtimeMs": 110,
+        "activityLifecycleElapsedRealtimeMs": 120,
+    }
+    if not _app_view_snapshot_identity_matches_readiness(
+        previous_private_identity, "private", current_private_readiness
+    ):
+        raise AssertionError("Exact same-owner PID/process/receiver/Activity readiness should permit a warm snapshot")
+    if _app_view_snapshot_identity_matches_readiness(
+        previous_private_identity, "normal", current_private_readiness
+    ):
+        raise AssertionError("PrivateActivity receipt must not be reused after MainActivity becomes foreground")
+
+    stale_identity_mutations = (
+        ("pid", {"pid": 5679}),
+        ("process generation", {"processInstanceId": "private-process-generation-2"}),
+        ("Activity instance", {"activityInstanceId": 1235}),
+        ("receiver instance", {"receiverInstanceId": 4322}),
+        ("receiver thread", {"receiverThread": "NQV-Acceptance-main"}),
+        ("application generation", {"applicationOnCreateElapsedRealtimeMs": 99}),
+        ("receiver readiness generation", {"receiverReadyElapsedRealtimeMs": 109}),
+        ("Activity lifecycle generation", {"activityLifecycleElapsedRealtimeMs": 119}),
+        ("accepted state", {"accepted": False}),
+    )
+    for label, changes in stale_identity_mutations:
+        changed = dict(current_private_readiness)
+        changed.update(changes)
+        if _app_view_snapshot_identity_matches_readiness(
+            previous_private_identity, "private", changed
+        ):
+            raise AssertionError("Warm snapshot identity mutation escaped exact-owner gate: " + label)
+
+
     # The no-error path must return directly without touching either recovery source.
     success_order = []
     def primary_success():
@@ -12979,6 +13156,95 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         raise AssertionError("Normal and visual app-owned snapshot readers must both remain present")
     normal_snapshot_member = ast.get_source_segment(embedded_runtime, normal_snapshot_node) or ""
     visual_snapshot_member = ast.get_source_segment(embedded_runtime, visual_snapshot_node) or ""
+
+    def warm_owner_revalidation_violations(candidate):
+        try:
+            tree = ast.parse(candidate, filename="<app-view-warm-owner-contract>")
+        except SyntaxError as error:
+            return ("syntax:" + str(error),)
+        violations = []
+        owner_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_app_view_foreground_owner"
+        ]
+        if len(owner_calls) != 2:
+            violations.append("warm-and-cold-foreground-owner-resolution-paths")
+        elif any(
+            len(call.args) != 2
+            or not isinstance(call.args[0], ast.Name)
+            or call.args[0].id != "owner_dump"
+            or not isinstance(call.args[1], ast.Name)
+            or call.args[1].id != "package"
+            for call in owner_calls
+        ):
+            violations.append("foreground-owner-must-bind-fresh-activity-dump")
+        readiness_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "wait_for_acceptance_channel_ready"
+        ]
+        if len(readiness_calls) != 2:
+            violations.append("warm-and-cold-routes-must-read-current-owner-readiness")
+        identity_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_app_view_snapshot_identity_matches_readiness"
+        ]
+        if (
+            len(identity_calls) != 1
+            or len(identity_calls[0].args) != 3
+            or not isinstance(identity_calls[0].args[0], ast.Name)
+            or identity_calls[0].args[0].id != "previous_identity"
+            or not isinstance(identity_calls[0].args[1], ast.Name)
+            or identity_calls[0].args[1].id != "owner_kind"
+            or not isinstance(identity_calls[0].args[2], ast.Name)
+            or identity_calls[0].args[2].id != "readiness"
+        ):
+            violations.append("warm-route-must-compare-full-current-readiness-identity")
+        if "if warm_candidate:" not in candidate:
+            violations.append("explicit-warm-candidate-gate")
+        if "readiness = {\n            \"pid\": previous_identity[\"pid\"]" in candidate:
+            violations.append("never-synthesize-current-readiness-from-previous-tree")
+        if (
+            candidate.find("_app_view_foreground_owner(owner_dump, package)")
+            >= candidate.find("_app_view_snapshot_identity_matches_readiness(")
+            or candidate.find("_app_view_snapshot_identity_matches_readiness(")
+            >= candidate.find('request_id = "nqv-view-"')
+        ):
+            violations.append("owner-and-receipt-revalidation-before-new-snapshot-dispatch")
+        return tuple(violations)
+
+    warm_owner_violations = warm_owner_revalidation_violations(normal_snapshot_member)
+    if warm_owner_violations:
+        raise AssertionError(
+            "Warm app-view snapshot must re-resolve the foreground Activity and validate the exact "
+            "current receiver/Activity/process generation before reusing a prior owner: "
+            + repr(warm_owner_violations)
+        )
+    removed_foreground_owner_mutation = normal_snapshot_member.replace(
+        "_app_view_foreground_owner(owner_dump, package)",
+        "_app_view_foreground_owner('', package)",
+        1,
+    )
+    if "foreground-owner-must-bind-fresh-activity-dump" not in warm_owner_revalidation_violations(
+        removed_foreground_owner_mutation
+    ):
+        raise AssertionError("Dropping the fresh foreground Activity dump escaped its AST mutation")
+    removed_identity_gate_mutation = normal_snapshot_member.replace(
+        "warm_snapshot = _app_view_snapshot_identity_matches_readiness(\n"
+        "                previous_identity, owner_kind, readiness\n"
+        "            )",
+        "warm_snapshot = True",
+        1,
+    )
+    if "warm-route-must-compare-full-current-readiness-identity" not in warm_owner_revalidation_violations(
+        removed_identity_gate_mutation
+    ):
+        raise AssertionError("Removing exact current-owner identity validation escaped its mutation")
     if metadata_callsite_violations(normal_snapshot_member, "deadline"):
         raise AssertionError(
             "Normal snapshot metadata reader must preserve its nonce path and menu/section deadline: "
