@@ -864,7 +864,7 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     for overlap_px in (1, 15):
         scroll_bottom = 2200 + overlap_px
         overlap_layout = (
-            layout.replace("scrollBottomPx=2050", "scrollBottomPx=" + str(scroll_bottom))
+            layout.replace("|scrollBottomPx=2050|dockClearancePx=150", "|scrollBottomPx=" + str(scroll_bottom) + "|dockClearancePx=" + str(-overlap_px))
             .replace("dockClearancePx=150", "dockClearancePx=" + str(-overlap_px))
         )
         overlap_geometry = (
@@ -872,6 +872,8 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
             .replace("dockClearancePx=150", "dockClearancePx=" + str(-overlap_px))
             .replace("|passed=true", "|passed=false")
         )
+        if overlap_layout.count("MENU_WINDOW_PLACEMENT_VERIFIED|instance=41|shiftUpPx=0|scrollBottomPx=2050") != 1:
+            raise AssertionError("overlap fixture must preserve its valid pre-layout Dialog placement proof")
         overlap_invalid = (
             "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|shareExists=true|instance=41"
             "|windowHeight=1100|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
