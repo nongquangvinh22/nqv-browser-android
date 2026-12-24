@@ -61,7 +61,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     )
     register = method.find("initialObserver.addOnGlobalLayoutListener(initialLayoutListener)")
     open_trigger = method.find('scheduleMenuGeometryMeasurement("dialog-open")')
-    animation_post = method.find("menuDialogDecor.post {")
+    animation_post = method.find("uiHandler.post {", open_trigger)
     animation_start = method.find("menuGeometryAnimationStarted = true", animation_post)
     animation_start_trigger = method.find('scheduleMenuGeometryMeasurement("animation-start")', animation_start)
     animator_listener = method.find(
@@ -82,6 +82,13 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         listener_end, end_route, listener_finish,
     )
     if min(positions) < 0 or not all(left < right for left, right in zip(positions, positions[1:])):
+        return "window_layout_initial_observation"
+    if (
+        method.count("menuDialogDecor.post {") != 0
+        or method.count("val animationStartPosted = uiHandler.post {") != 1
+        or "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler" not in method
+        or "if (!animationStartPosted)" not in method
+    ):
         return "window_layout_initial_observation"
     if (
         method.count("var menuGeometryAnimationFinished = false") != 1
@@ -249,6 +256,11 @@ def _classify_initial_menu_observation(method: str) -> str | None:
 def _test_video_master_off_then_open_menu(main_source: str) -> None:
     """Reproduce master-OFF reload when the entrance animation is cancelled."""
     method = _extract_menu_method(main_source)
+    assert "private val uiHandler = Handler(Looper.getMainLooper())" in main_source
+    assert "menuDialogDecor.post {" not in method
+    assert "val animationStartPosted = uiHandler.post {" in method
+    assert "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler" in method
+    assert "if (!animationStartPosted)" in method
     events = (
         "master-off-persisted", "page-reloaded", "menu-dialog-shown", "decor-layout",
         "animation-start", "animation-end-cancelled", "animator-terminal-end", "sheet-settled",

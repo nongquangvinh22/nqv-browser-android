@@ -12060,9 +12060,17 @@ open class MainActivity : android.app.Activity() {
         // Dialog-open may be observed before the entrance animation terminates.
         // Animator.onAnimationEnd releases the same bounded gate after normal end or cancellation.
         scheduleMenuGeometryMeasurement("dialog-open")
-        menuDialogDecor.post {
+        // Use the Activity's main Handler rather than View.post on a Dialog decor.
+        // Decor View.post can remain queued behind a detached-view attach run queue after
+        // transient WindowManager reparenting; the menu OPENING marker is already visible
+        // at this point, so the animation-start callback must not depend on decor attachment.
+        val animationStartPosted = uiHandler.post {
             if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return@post
             menuGeometryAnimationStarted = true
+            android.util.Log.d(
+                "NQV-Menu",
+                "MENU_LAYOUT_ANIMATION_START|instance=$menuGeometryInstanceId|queue=main-handler"
+            )
             // Start the unchanged absolute layout deadline only when the entrance animation can run.
             scheduleMenuGeometryMeasurement("animation-start")
             sheet.alpha = 0f
@@ -12083,6 +12091,12 @@ open class MainActivity : android.app.Activity() {
                     }
                 })
                 .start()
+        }
+        if (!animationStartPosted) {
+            failMenuGeometryObservation(
+                "animation-start-main-handler-rejected",
+                "mainLooperHandlerAccepted=false;instance=$menuGeometryInstanceId"
+            )
         }
     }
 
