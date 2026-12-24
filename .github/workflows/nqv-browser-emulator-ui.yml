@@ -1450,6 +1450,7 @@ jobs:
               "app_view_owner_probe_branch_span(actual, route)",
               "app_view_owner_probe_branch_source(actual, route)",
               "mutate_app_view_owner_probe_route(actual, route, transform, label)",
+              "mutate_owner_probe_assignment(actual, target_name, replacement, label)",
               "reject_owner_probe_route_mutation(route, transform, label, expected_reason)",
               "Owner probe warm hidden ADB retries",
               "Owner probe cold hidden ADB retries",

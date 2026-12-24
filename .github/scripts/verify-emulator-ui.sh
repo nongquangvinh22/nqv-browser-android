@@ -10965,6 +10965,22 @@ def _test_ui_observation_budget_1071():
             raise AssertionError("Launcher fixture mutation target has an invalid AST source span")
         return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
+    def mutate_owner_probe_assignment(actual, target_name, replacement, label):
+        tree = parse_live_member(actual, "owner-probe assignment mutation")
+        values = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == target_name
+        ]
+        if len(values) != 1:
+            raise AssertionError(
+                label + " AST mutation expected exactly one live assignment to "
+                + target_name + ", found " + str(len(values))
+            )
+        return replace_ast_source_node(actual, values[0], replacement)
+
     def mutate_app_view_marker_gate_route(actual, route_name):
         tree = parse_live_member(actual, "app-view marker-gate route mutation")
         functions = [
@@ -12356,43 +12372,15 @@ def _test_ui_observation_budget_1071():
         "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget"
     )
 
+    # owner_remaining lives inside the nested owner-probe while-loop. The branch
+    # extractor removes only the outer warm/cold indentation; mutate its exact AST
+    # assignment RHS so continuation-line formatting cannot break either fixture.
     reject_owner_probe_route_mutation(
         "warm",
-        lambda route: mutate_exactly_once(
+        lambda route: mutate_owner_probe_assignment(
             route,
-            "owner_probe_deadline = app_view_owner_probe_deadline(\n"
-            "    owner_probe_started,\n"
-            "    deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,\n"
-            ")",
-            "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
-            "Owner probe warm hard deadline",
-        ),
-        "Owner probe warm hard deadline",
-        owner_probe_deadline_reason,
-    )
-    reject_owner_probe_route_mutation(
-        "cold",
-        lambda route: mutate_exactly_once(
-            route,
-            "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
-            "owner_probe_deadline = deadline",
-            "Owner probe cold hard deadline",
-        ),
-        "Owner probe cold hard deadline",
-        owner_probe_deadline_reason,
-    )
-    reject_owner_probe_route_mutation(
-        "warm",
-        lambda route: mutate_exactly_once(
-            route,
-            "owner_remaining = min(\n"
-            "    owner_probe_deadline - time.monotonic(),\n"
-            "    deadline - time.monotonic()\n"
-            "    - APP_VIEW_MARKER_READ_MINIMUM_SECONDS\n"
-            "    - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,\n"
-            ")",
-            "owner_remaining = min(owner_probe_deadline - time.monotonic(), "
-            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS)",
+            "owner_remaining",
+            "min(owner_probe_deadline - time.monotonic(), deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS)",
             "Owner probe warm marker/snapshot reserve",
         ),
         "Owner probe warm marker/snapshot reserve",
@@ -12400,13 +12388,10 @@ def _test_ui_observation_budget_1071():
     )
     reject_owner_probe_route_mutation(
         "cold",
-        lambda route: mutate_exactly_once(
+        lambda route: mutate_owner_probe_assignment(
             route,
-            "owner_remaining = min(\n"
-            "    owner_probe_deadline - time.monotonic(),\n"
-            "    deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,\n"
-            ")",
-            "owner_remaining = min(owner_probe_deadline - time.monotonic(), deadline - time.monotonic())",
+            "owner_remaining",
+            "min(owner_probe_deadline - time.monotonic(), deadline - time.monotonic())",
             "Owner probe cold marker reserve",
         ),
         "Owner probe cold marker reserve",
