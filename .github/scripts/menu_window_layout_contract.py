@@ -303,8 +303,8 @@ def _classify_pre_animation_dialog_placement(
         "afterWindowTopPx = afterWindowTopPx",
         "afterDockTopPx = afterDockTopPx",
         "startMenuGeometryEntranceAnimation?.invoke()",
-        "MENU_WINDOW_PLACEMENT_REQUESTED|",
-        "MENU_WINDOW_PLACEMENT_VERIFIED|",
+        "MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER +",
+        "MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER +",
         '"dialogDecor=${decor != null};window=${menuWindow != null}"',
         '"windowYOffsetPx=${windowAttributes.y};minimumWindowHeightPx=$minimumWindowHeightPx"',
         '"shiftUpPx=${placement.shiftUpPx};beforeWindowTopPx=$beforeWindowTopPx;"',
@@ -489,6 +489,8 @@ def _classify_pre_animation_dialog_placement(
     policy_tokens = (
         "data class DialogPlacement(",
         "fun planDialogPlacementAboveDock(",
+        'const val DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER = "MENU_WINDOW_PLACEMENT_REQUESTED"',
+        'const val DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER = "MENU_WINDOW_PLACEMENT_VERIFIED"',
         "nextHeight < minimumWindowHeightPx.toLong()",
         "nextYOffset > Int.MAX_VALUE.toLong()",
         "fun acceptsAppliedDialogPlacement(",
@@ -504,6 +506,8 @@ def _classify_pre_animation_dialog_placement(
         "assertEquals(59, planned.shiftUpPx)",
         "assertEquals(125, planned.yOffsetPx)",
         "assertEquals(2_041, planned.heightPx)",
+        'assertEquals("MENU_WINDOW_PLACEMENT_REQUESTED", MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER)',
+        'assertEquals("MENU_WINDOW_PLACEMENT_VERIFIED", MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER)',
     )
     if any(token not in policy_source for token in policy_tokens) or any(token not in test_source for token in test_tokens):
         return "window_layout_pre_animation_placement"
@@ -880,8 +884,8 @@ def classify(
         "instance=$menuGeometryInstanceId",
         '"|instance=" + System.identityHashCode(scroll)',
         "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
-        "MENU_WINDOW_PLACEMENT_REQUESTED|",
-        "MENU_WINDOW_PLACEMENT_VERIFIED|",
+        "MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER",
+        "MenuScrollLayoutPolicy.DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER",
         "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
         '"|scrollBottomPx=" + scrollBottomPx',
         '"|dockTopPx=" + dockTopPx',
