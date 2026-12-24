@@ -12372,6 +12372,31 @@ def _test_ui_observation_budget_1071():
         "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget"
     )
 
+    # Restore the two route-specific hard-deadline negative fixtures. The warm
+    # route must reserve its warm snapshot budget; the cold route must not
+    # inherit that warm-only reserve. Mutate only the live AST assignment RHS.
+    reject_owner_probe_route_mutation(
+        "warm",
+        lambda route: mutate_owner_probe_assignment(
+            route,
+            "owner_probe_deadline",
+            "app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            "Owner probe warm hard deadline",
+        ),
+        "Owner probe warm hard deadline",
+        owner_probe_deadline_reason,
+    )
+    reject_owner_probe_route_mutation(
+        "cold",
+        lambda route: mutate_owner_probe_assignment(
+            route,
+            "owner_probe_deadline",
+            "app_view_owner_probe_deadline(owner_probe_started, deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "Owner probe cold hard deadline",
+        ),
+        "Owner probe cold hard deadline",
+        owner_probe_deadline_reason,
+    )
     # owner_remaining lives inside the nested owner-probe while-loop. The branch
     # extractor removes only the outer warm/cold indentation; mutate its exact AST
     # assignment RHS so continuation-line formatting cannot break either fixture.

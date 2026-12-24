@@ -1290,6 +1290,8 @@ jobs:
               "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
               "Owner probe warm hard deadline",
               "Owner probe cold hard deadline",
+              "            \"owner_probe_deadline\",\n            \"app_view_owner_probe_deadline(owner_probe_started, deadline)\",\n            \"Owner probe warm hard deadline\",",
+              "            \"owner_probe_deadline\",\n            \"app_view_owner_probe_deadline(owner_probe_started, deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)\",\n            \"Owner probe cold hard deadline\",",
               "Owner probe warm marker/snapshot reserve",
               "Owner probe cold marker reserve",
               "Owner probe warm attempt count exceeded",
