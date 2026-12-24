@@ -69,7 +69,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     animation_start = method.find("menuGeometryAnimationStarted = true", animation_post)
     animation_start_trigger = method.find('scheduleMenuGeometryMeasurement("animation-start")', animation_start)
     animator_listener = method.find(
-        ".setListener(object : android.animation.AnimatorListenerAdapter() {", animation_post
+        "addListener(object : android.animation.AnimatorListenerAdapter() {", animation_post
     )
     listener_cancel = method.find(
         "override fun onAnimationCancel(animation: android.animation.Animator)", animator_listener
@@ -79,7 +79,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "override fun onAnimationEnd(animation: android.animation.Animator)", listener_cancel
     )
     end_route = method.find('completeMenuGeometryAnimation("animation-end")', listener_end)
-    listener_finish = method.find(".start()", animator_listener)
+    listener_finish = method.find("entranceAnimator.start()", animator_listener)
     positions = (
         show, decor, begin, measure, scheduler, completion, initial_listener, register, open_trigger,
         animation_post, animation_start, animation_start_trigger, animator_listener, listener_cancel, cancel_route,
@@ -97,6 +97,20 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     if (
         method.count("var menuGeometryAnimationFinished = false") != 1
         or method.count("menuGeometryAnimationFinished = true") != 1
+        or method.count("android.animation.ValueAnimator.ofFloat(0f, 1f)") != 1
+        or "var menuGeometryAnimatorHandle: android.animation.ValueAnimator? = null" not in method
+        or "duration = 400L" not in method
+        or "interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)" not in method
+        or "addUpdateListener { frame ->" not in method
+        or "val progress = frame.animatedValue as Float" not in method
+        or "sheet.alpha = progress" not in method
+        or "sheet.translationY = entranceOffsetPx * (1f - progress)" not in method
+        or "menuGeometryAnimatorHandle = entranceAnimator" not in method
+        or "entranceAnimator.start()" not in method
+        or "driver=value-animator|durationMs=400" not in method
+        or "sheet.animate()" in method
+        or "ViewPropertyAnimator" in method
+        or ".setListener(" in method
         or ".withEndAction {" in method
     ):
         return "window_layout_initial_observation"
@@ -533,8 +547,8 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     assert 'scheduleMenuGeometryMeasurement("dialog-open")' in method
     assert 'scheduleMenuGeometryMeasurement("dialog-global-layout")' in method
     assert 'scheduleMenuGeometryMeasurement("animation-start")' in method
-    listener_start = method.find(".setListener(object : android.animation.AnimatorListenerAdapter() {")
-    listener_end = method.find(".start()", listener_start)
+    listener_start = method.find("addListener(object : android.animation.AnimatorListenerAdapter() {")
+    listener_end = method.find("entranceAnimator.start()", listener_start)
     listener = method[listener_start:listener_end] if listener_end > listener_start else ""
     assert "override fun onAnimationCancel(animation: android.animation.Animator)" in listener
     assert 'completeMenuGeometryAnimation("animation-cancel")' in listener
@@ -570,7 +584,9 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     assert "val measurementReady = animationLayoutReady && layoutStable" in method
     assert "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(" in method
     assert "layoutStable=$layoutStable" in method
-    assert "menuGeometryAnimatorHandle?.setListener(null)" in method
+    assert "menuGeometryAnimatorHandle?.removeAllUpdateListeners()" in method
+    assert "menuGeometryAnimatorHandle?.removeAllListeners()" in method
+    assert "menuGeometryAnimatorHandle?.cancel()" in method
     assert 'completeMenuGeometryAnimation("animation-cancel")' in method
     assert "sheet.alpha >= 0.999f" not in method
     assert "kotlin.math.abs(sheet.translationY)" not in method
@@ -857,7 +873,9 @@ def classify(
         "fun removeMenuGeometryLayoutListener()",
         "menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }",
         "menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }",
-        "menuGeometryAnimatorHandle?.setListener(null)",
+        "var menuGeometryAnimatorHandle: android.animation.ValueAnimator? = null",
+        "menuGeometryAnimatorHandle?.removeAllUpdateListeners()",
+        "menuGeometryAnimatorHandle?.removeAllListeners()",
         "menuGeometryAnimatorHandle?.cancel()",
         "menuGeometryAnimatorHandle = null",
         "removeMenuGeometryPlacementListener()",
@@ -1065,9 +1083,16 @@ def run_fixtures() -> None:
          "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)",
          "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
          "window_layout_initial_observation"),
-        ("replace-terminal-listener-with-legacy-end-action", main_source,
-         ".setListener(object : android.animation.AnimatorListenerAdapter() {",
-         ".withEndAction {", "window_layout_initial_observation"),
+        ("replace-value-animator-with-view-property-animator", main_source,
+         "val entranceAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {",
+         "val entranceAnimator = sheet.animate().apply {", "window_layout_initial_observation"),
+        ("remove-value-animator-update-listener", main_source,
+         "addUpdateListener { frame ->", "updateListenerMissing { frame ->", "window_layout_initial_observation"),
+        ("change-value-animator-duration", main_source,
+         "duration = 400L", "duration = 401L", "window_layout_initial_observation"),
+        ("change-value-animator-interpolator", main_source,
+         "interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)",
+         "interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1.01f)", "window_layout_initial_observation"),
         ("drop-layout-ready-gate", main_source,
          "layoutReady = layoutReady",
          "layoutReady = true", "window_layout_initial_observation"),
@@ -1086,8 +1111,14 @@ def run_fixtures() -> None:
         ("bypass-stable-layout-measurement-gate", main_source,
          "val measurementReady = animationLayoutReady && layoutStable",
          "val measurementReady = animationLayoutReady", "window_layout_initial_observation"),
-        ("remove-animator-listener-cleanup", main_source,
-         "menuGeometryAnimatorHandle?.setListener(null)",
+        ("remove-animator-update-listener-cleanup", main_source,
+         "menuGeometryAnimatorHandle?.removeAllUpdateListeners()",
+         "Unit", "scroll_inset_layout_bounded_retry"),
+        ("remove-animator-terminal-listener-cleanup", main_source,
+         "menuGeometryAnimatorHandle?.removeAllListeners()",
+         "Unit", "scroll_inset_layout_bounded_retry"),
+        ("remove-animator-cancel-cleanup", main_source,
+         "menuGeometryAnimatorHandle?.cancel()",
          "Unit", "scroll_inset_layout_bounded_retry"),
         ("remove-settle-runnable-cleanup", main_source,
          "menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }",
@@ -1251,7 +1282,8 @@ def run_fixtures() -> None:
     print(
         "PASS: one live checked ViewTreeObserver, same-observer registration and pre-layout ordering; measured ScrollView inset and post-layout proof; "
         "4 attempts/1,500ms; animation-end settle priority without deadline reset; closed deadline diagnostic; "
-        "exact layout/animation-start/animation-end gate bindings; requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
+        "exact layout/animation-start/animation-end gate bindings; standalone ValueAnimator driver/cancel/end callbacks; "
+        "400ms path/transform and requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
         + str(len(mutations)) + " exact-reason mutations",
         flush=True,
     )
