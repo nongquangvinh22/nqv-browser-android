@@ -1480,9 +1480,19 @@ jobs:
               "observe_menu_scroll_marker_publication(",
               "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024",
               r'MENU_SCROLL_LOGCAT_REGEX = r"MENU_(SCROLL_[A-Z_]+|WINDOW_[A-Z_]+|LAYOUT_[A-Z_]+)\|"',
-              '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES)',
-              '"-e", MENU_SCROLL_LOGCAT_REGEX',
               '"-s", "NQV-Menu:V"',
+              "MENU_SCROLL_LOGCAT_PATTERN = re.compile(MENU_SCROLL_LOGCAT_REGEX)",
+              "collections.deque(maxlen=MENU_SCROLL_LOGCAT_MAX_MATCHES)",
+              "subprocess.Popen(",
+              "threading.Thread(",
+              'name="NQV-Menu-Logcat"',
+              "atexit.register(_stop_menu_scroll_diagnostic_stream)",
+              "_start_menu_scroll_diagnostic_stream()",
+              "def _menu_scroll_diagnostic_logcat_snapshot():",
+              "def _read_menu_scroll_diagnostic_logcat_until(deadline, after_log=None):",
+              "def _wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):",
+              "def _wait_for_new_menu_opening_marker(previous_log, deadline):",
+              "MENU_SCROLL_LOGCAT_PATTERN.search(line)",
               'if last_state == "ready":',
               'if last_state == "app-failed":',
               "menu-scroll-diagnostic-layout-not-published-within-deadline",
@@ -2078,6 +2088,24 @@ jobs:
               raise SystemExit("Future-global regex mutation escaped the workflow guard")
           if 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' in harness:
               raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
+          reader_start = harness.find("def _read_menu_scroll_diagnostic_logcat_until(")
+          reader_end = harness.find("\ndef _wait_for_menu_scroll_diagnostics(", reader_start)
+          menu_reader_source = harness[reader_start:reader_end] if reader_start >= 0 and reader_end > reader_start else ""
+          if not menu_reader_source or any(token in menu_reader_source for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")):
+              raise SystemExit("Menu marker waiter must poll its in-memory stream and must not start or wait for ADB")
+          gate_start = harness.find("def wait_for_menu_layout_before_snapshot(")
+          gate_end = harness.find("\ndef _menu_scroll_live_state(", gate_start)
+          menu_snapshot_gate = harness[gate_start:gate_end] if gate_start >= 0 and gate_end > gate_start else ""
+          if not menu_snapshot_gate or "_menu_scroll_diagnostic_logcat_snapshot()" not in menu_snapshot_gate or "bounded_adb_command(" in menu_snapshot_gate:
+              raise SystemExit("UI snapshot menu gate must inspect the running marker buffer without an ADB dump")
+          menu_press = harness.rfind('capture_pointer_press("Menu NQV Browser"')
+          settings_origin = harness.rfind("settings_origin_snapshot = request_app_navigation_snapshot(")
+          logcat_clear = harness.rfind('adb("logcat", "-c")', 0, settings_origin)
+          stream_start = harness.rfind("_start_menu_scroll_diagnostic_stream()", 0, menu_press)
+          if menu_press < 0 or settings_origin < 0 or logcat_clear < 0 or stream_start <= logcat_clear or menu_press <= stream_start:
+              raise SystemExit("Persistent menu stream must start after logcat clear and before the first menu press")
+          if "atexit.register(_stop_menu_scroll_diagnostic_stream)" not in harness:
+              raise SystemExit("Persistent menu logcat client has no process cleanup registration")
           if harness.count("wait_for_acceptance_channel_ready(") < 5:
               raise SystemExit("Every navigation, input, and app-owned UI-tree broadcast must wait for the live receiver/Activity readiness handshake")
           if "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver" in harness or "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver" in harness:

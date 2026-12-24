@@ -287,7 +287,9 @@ adb logcat -d -b main -t 1000 -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-
 adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 PYTHONUNBUFFERED=1 python3 -u - <<'PY'
+import atexit
 import ast
+import collections
 import hashlib
 import json
 import base64
@@ -8276,6 +8278,15 @@ def _test_ui_observation_budget_1071():
     """Bind #1071 timing and negative mutations to exact executable source functions."""
     source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
     policy_source = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
+    menu_press = source.rfind('capture_pointer_press("Menu NQV Browser"')
+    settings_origin = source.rfind("settings_origin_snapshot = request_app_navigation_snapshot(")
+    logcat_clear = source.rfind('adb("logcat", "-c")', 0, settings_origin)
+    stream_start = source.rfind("_start_menu_scroll_diagnostic_stream()", 0, menu_press)
+    if (
+        menu_press < 0 or settings_origin < 0 or logcat_clear < 0
+        or stream_start <= logcat_clear or menu_press <= stream_start
+    ):
+        raise AssertionError("Persistent NQV-Menu stream must start after the isolated logcat clear and before the first menu press")
 
     def member(text, start_marker, end_marker):
         # Only top-level definition boundaries are valid. This prevents a test's
@@ -8449,33 +8460,47 @@ def _test_ui_observation_budget_1071():
             violations.append("fixed-matching-record-cap")
         if 'MENU_SCROLL_LOGCAT_REGEX = r"MENU_' not in candidate:
             violations.append("marker-regex-declaration")
-        if '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES)' not in candidate:
-            violations.append("bounded-matching-line-cap")
-        if '"-e", MENU_SCROLL_LOGCAT_REGEX' not in candidate:
-            violations.append("tag-marker-regex-filter")
-        if '"-s", "NQV-Menu:V"' not in candidate:
+        command_start = candidate.find("def _menu_scroll_diagnostic_logcat_args():")
+        command_end = candidate.find("\ndef _menu_scroll_diagnostic_logcat_snapshot(", command_start)
+        command_member = candidate[command_start:command_end] if command_start >= 0 and command_end > command_start else ""
+        if '"-s", "NQV-Menu:V"' not in command_member:
             violations.append("NQV-Menu-tag-filter")
-        if '"-t"' in candidate:
-            violations.append("global-tail-must-not-precede-tag-filter")
+        if any(option in command_member for option in ('"-d"', '"-t"', '"-m"', '"-e"')):
+            violations.append("persistent-stream-no-buffer-dump")
+        if "subprocess.Popen(" not in candidate:
+            violations.append("persistent-logcat-process")
+        if 'name="NQV-Menu-Logcat"' not in candidate or "threading.Thread(" not in candidate:
+            violations.append("background-logcat-consumer")
+        if "collections.deque(maxlen=MENU_SCROLL_LOGCAT_MAX_MATCHES)" not in candidate:
+            violations.append("bounded-marker-memory")
+        if "MENU_SCROLL_LOGCAT_PATTERN.search(line)" not in candidate:
+            violations.append("marker-regex-applied-in-stream")
+        if "with _MENU_SCROLL_LOGCAT_LOCK:" not in candidate:
+            violations.append("thread-safe-marker-snapshot")
+        if "atexit.register(_stop_menu_scroll_diagnostic_stream)" not in candidate:
+            violations.append("stream-process-cleanup")
         if "LAYOUT_[A-Z_]+" not in candidate:
             violations.append("app-layout-error-marker-filter")
-
         retry_start = candidate.find("def _read_menu_scroll_diagnostic_logcat_until(")
-        retry_end = candidate.find("\ndef wait_for_menu_scroll_diagnostics(", retry_start)
+        retry_end = candidate.find("\ndef _wait_for_menu_scroll_diagnostics(", retry_start)
         retry_helper = candidate[retry_start:retry_end] if retry_start >= 0 and retry_end > retry_start else ""
         if (
             not retry_helper
-            or "attempt_timeout = min(0.45, remaining)" not in retry_helper
+            or "_menu_scroll_diagnostic_logcat_snapshot()" not in retry_helper
             or "deadline - time.monotonic()" not in retry_helper
             or "time.sleep(min(0.05, remaining))" not in retry_helper
         ):
-            violations.append("same-monotonic-deadline-retry")
-        if "except BoundedAdbCommandTimeout as error:" not in retry_helper:
-            violations.append("transient-adb-timeout-recovery")
+            violations.append("same-monotonic-deadline-stream-poll")
+        if any(token in retry_helper for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")):
+            violations.append("no-adb-process-in-menu-reader")
         if "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):" not in candidate:
             violations.append("public-reader-signature")
+        if "def _wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):" not in candidate:
+            violations.append("internal-initial-log-helper")
         if "initial_log=log_text" not in candidate:
             violations.append("initial-marker-snapshot-handoff")
+        if "def _wait_for_new_menu_opening_marker(previous_log, deadline):" not in candidate:
+            violations.append("opening-marker-before-snapshot")
         if "observe_menu_scroll_marker_publication(" not in candidate:
             violations.append("publication-state-classifier")
         if '"app-failed"' not in candidate or '"pending"' not in candidate or '"ready"' not in candidate:
@@ -8532,30 +8557,50 @@ def _test_ui_observation_budget_1071():
         "MENU_SCROLL_LOGCAT_MAX_MATCHES = 2048", 1
     )
     if "fixed-matching-record-cap" not in menu_log_reader_violations(widened_match_cap_mutation):
-        raise AssertionError("Changing the marker match cap escaped its exact-value mutation")
-
+        raise AssertionError("Changing the 1,024 marker cap escaped its exact-value mutation")
     omitted_regex_declaration_mutation = reader_member.replace(
         'MENU_SCROLL_LOGCAT_REGEX = r"MENU_',
         'MENU_SCROLL_LOGCAT_REGEX = "MENU_', 1
     )
     if "marker-regex-declaration" not in menu_log_reader_violations(omitted_regex_declaration_mutation):
-        raise AssertionError("Removing the marker regex declaration escaped its mutation")
+        raise AssertionError("Removing the marker regex declaration escaped its exact mutation")
     no_regex_mutation = reader_member.replace(
-        '"-e", MENU_SCROLL_LOGCAT_REGEX,', '"-v", "brief",', 1
+        "if MENU_SCROLL_LOGCAT_PATTERN.search(line):", "if False:", 1
     )
-    if "tag-marker-regex-filter" not in menu_log_reader_violations(no_regex_mutation):
-        raise AssertionError("Removing menu marker filtering escaped its mutation")
+    if "marker-regex-applied-in-stream" not in menu_log_reader_violations(no_regex_mutation):
+        raise AssertionError("Removing the streamed marker matcher escaped its exact mutation")
     no_cap_mutation = reader_member.replace(
-        '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES),', '', 1
+        "collections.deque(maxlen=MENU_SCROLL_LOGCAT_MAX_MATCHES)", "collections.deque()", 1
     )
-    if "bounded-matching-line-cap" not in menu_log_reader_violations(no_cap_mutation):
-        raise AssertionError("Removing the filtered marker cap escaped its mutation")
-    no_failure_filter_mutation = reader_member.replace(
-        "LAYOUT_[A-Z_]+", "LAYOUT_FAILURE_OMITTED", 1
+    if "bounded-marker-memory" not in menu_log_reader_violations(no_cap_mutation):
+        raise AssertionError("Removing the marker buffer cap escaped its exact mutation")
+    no_tag_filter_mutation = reader_member.replace(
+        '"-s", "NQV-Menu:V"', '"-s", "NQV-Other:V"', 1
     )
-    if "app-layout-error-marker-filter" not in menu_log_reader_violations(no_failure_filter_mutation):
-        raise AssertionError("Dropping layout failure diagnostics escaped its mutation")
-
+    if "NQV-Menu-tag-filter" not in menu_log_reader_violations(no_tag_filter_mutation):
+        raise AssertionError("Changing the NQV-Menu tag filter escaped its exact mutation")
+    full_buffer_dump_mutation = reader_member.replace(
+        '"-s", "NQV-Menu:V",',
+        '"-d", "-m", "1024", "-e", MENU_SCROLL_LOGCAT_REGEX, "-s", "NQV-Menu:V",',
+        1,
+    )
+    if "persistent-stream-no-buffer-dump" not in menu_log_reader_violations(full_buffer_dump_mutation):
+        raise AssertionError("Reintroducing a filtered logcat dump escaped its exact mutation")
+    blocking_reader_process_mutation = reader_member.replace(
+        "subprocess.Popen(", "subprocess.run(", 1
+    )
+    if "persistent-logcat-process" not in menu_log_reader_violations(blocking_reader_process_mutation):
+        raise AssertionError("Replacing the persistent process with a blocking call escaped its exact mutation")
+    no_background_reader_mutation = reader_member.replace(
+        'name="NQV-Menu-Logcat",', 'name="NQV-Menu-Logcat-Removed",', 1
+    )
+    if "background-logcat-consumer" not in menu_log_reader_violations(no_background_reader_mutation):
+        raise AssertionError("Removing the dedicated background reader escaped its exact mutation")
+    no_cleanup_mutation = reader_member.replace(
+        "atexit.register(_stop_menu_scroll_diagnostic_stream)", "pass", 1
+    )
+    if "stream-process-cleanup" not in menu_log_reader_violations(no_cleanup_mutation):
+        raise AssertionError("Removing stream process cleanup escaped its exact mutation")
     changed_public_signature = reader_member.replace(
         "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):",
         "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):",
@@ -8563,31 +8608,25 @@ def _test_ui_observation_budget_1071():
     )
     if "public-reader-signature" not in menu_log_reader_violations(changed_public_signature):
         raise AssertionError("Changing the public menu reader signature escaped its exact mutation")
-    transient_timeout_class_mutation = reader_member.replace(
-        "except BoundedAdbCommandTimeout as error:",
-        "except TimeoutError as error:", 1,
-    )
-    if "transient-adb-timeout-recovery" not in menu_log_reader_violations(transient_timeout_class_mutation):
-        raise AssertionError("Catching the wrong timeout class escaped the menu reader mutation")
-    uncapped_read_mutation = reader_member.replace(
-        "attempt_timeout = min(0.45, remaining)",
-        "attempt_timeout = remaining", 1,
-    )
-    if "same-monotonic-deadline-retry" not in menu_log_reader_violations(uncapped_read_mutation):
-        raise AssertionError("Removing the 450ms read cap escaped the menu reader mutation")
     unbounded_backoff_mutation = reader_member.replace(
         "time.sleep(min(0.05, remaining))", "time.sleep(0.05)", 1
     )
-    if "same-monotonic-deadline-retry" not in menu_log_reader_violations(unbounded_backoff_mutation):
-        raise AssertionError("Removing the remaining-deadline backoff clamp escaped its mutation")
+    if "same-monotonic-deadline-stream-poll" not in menu_log_reader_violations(unbounded_backoff_mutation):
+        raise AssertionError("Removing the monotonic deadline clamp escaped its exact mutation")
     duplicate_initial_read_mutation = reader_member.replace(
         "initial_log=log_text", "initial_log=None", 1
     )
     if "initial-marker-snapshot-handoff" not in menu_log_reader_violations(duplicate_initial_read_mutation):
-        raise AssertionError("Dropping the first marker snapshot handoff escaped its mutation")
+        raise AssertionError("Dropping the first marker snapshot handoff escaped its exact mutation")
+    no_opening_gate_mutation = reader_member.replace(
+        "def _wait_for_new_menu_opening_marker(previous_log, deadline):",
+        "def _wait_for_new_menu_opening_marker_removed(previous_log, deadline):",
+        1,
+    )
+    if "opening-marker-before-snapshot" not in menu_log_reader_violations(no_opening_gate_mutation):
+        raise AssertionError("Dropping the pre-snapshot opening-marker gate escaped its exact mutation")
 
-    # Execute the exact live retry helper against a deterministic clock. A transient
-    # timeout must recover; persistent timeouts must terminate at the original deadline.
+    # Execute the exact live in-memory stream poller with a deterministic monotonic clock.
     reader_tree = ast.parse(reader_member)
     reader_helpers = [
         node for node in reader_tree.body
@@ -8595,10 +8634,7 @@ def _test_ui_observation_budget_1071():
         and node.name == "_read_menu_scroll_diagnostic_logcat_until"
     ]
     if len(reader_helpers) != 1:
-        raise AssertionError("Menu diagnostic retry helper must have exactly one live definition")
-
-    class MenuDiagnosticFixtureTimeout(Exception):
-        pass
+        raise AssertionError("Menu in-memory marker reader must have exactly one live definition")
 
     class MenuDiagnosticFixtureClock:
         def __init__(self):
@@ -8610,80 +8646,55 @@ def _test_ui_observation_budget_1071():
         def sleep(self, seconds):
             self.now += seconds
 
-    def execute_menu_diagnostic_reader(clock, adb_reader):
+    def execute_menu_diagnostic_reader(clock, snapshots, stream_error=""):
+        cursor = 0
+
+        def snapshot_provider():
+            nonlocal cursor
+            value = snapshots[min(cursor, len(snapshots) - 1)]
+            cursor += 1
+            return value, stream_error
+
         namespace = {
             "time": clock,
-            "bounded_adb_command": adb_reader,
-            "BoundedAdbCommandTimeout": MenuDiagnosticFixtureTimeout,
-            "_menu_scroll_diagnostic_logcat_args": lambda: ["fixture-menu-marker-read"],
-            "print": lambda *args, **kwargs: None,
+            "_menu_scroll_diagnostic_logcat_snapshot": snapshot_provider,
         }
         module = ast.Module(body=reader_helpers, type_ignores=[])
-        exec(compile(module, "<menu-diagnostic-retry-fixture>", "exec"), namespace)
+        exec(compile(module, "<menu-diagnostic-stream-fixture>", "exec"), namespace)
         return namespace["_read_menu_scroll_diagnostic_logcat_until"]
 
-    transient_clock = MenuDiagnosticFixtureClock()
-    transient_attempts = 0
-
-    def timeout_once_then_read(_args, timeout):
-        nonlocal transient_attempts
-        transient_attempts += 1
-        transient_clock.now += timeout
-        if transient_attempts == 1:
-            raise MenuDiagnosticFixtureTimeout("synthetic first read timeout")
-        return "MENU_SCROLL_STATE|instance=41|state=ready"
-
-    transient_reader = execute_menu_diagnostic_reader(transient_clock, timeout_once_then_read)
-    recovered_log, recovered_error, recovered_attempts = transient_reader(2.0)
-    if (
-        "MENU_SCROLL_STATE|instance=41|state=ready" not in str(recovered_log)
-        or not recovered_error
-        or recovered_attempts != 2
-        or transient_attempts != 2
-        or transient_clock.now > 2.0
-    ):
+    initial_marker = "I/NQV-Menu: MENU_SCROLL_OPENING|instance=41"
+    completed_markers = initial_marker + "\n" + "I/NQV-Menu: MENU_SCROLL_STATE|event=layout|instance=41"
+    delayed_clock = MenuDiagnosticFixtureClock()
+    delayed_reader = execute_menu_diagnostic_reader(delayed_clock, [initial_marker, completed_markers])
+    delayed_log, delayed_error, delayed_polls = delayed_reader(2.0, after_log=initial_marker)
+    if delayed_log != completed_markers or delayed_error or delayed_polls != 2 or delayed_clock.now != 0.05:
         raise AssertionError(
-            "Transient menu marker read did not recover within the original deadline: "
-            + repr({
-                "attempts": transient_attempts,
-                "reportedAttempts": recovered_attempts,
-                "clock": transient_clock.now,
-                "error": recovered_error,
-            })
+            "A delayed menu layout marker was not consumed from the background stream: "
+            + repr({"polls": delayed_polls, "clock": delayed_clock.now, "error": delayed_error, "log": delayed_log})
         )
 
-    persistent_clock = MenuDiagnosticFixtureClock()
-    persistent_attempts = 0
-
-    def always_timeout_menu_read(_args, timeout):
-        nonlocal persistent_attempts
-        persistent_attempts += 1
-        persistent_clock.now += timeout
-        raise MenuDiagnosticFixtureTimeout("synthetic persistent read timeout")
-
-    persistent_reader = execute_menu_diagnostic_reader(persistent_clock, always_timeout_menu_read)
-    missing_log, persistent_error, persistent_reported_attempts = persistent_reader(2.0)
-    if (
-        missing_log is not None
-        or not persistent_error
-        or persistent_reported_attempts != persistent_attempts
-        or persistent_clock.now > 2.0
-        or persistent_attempts < 1
-    ):
+    silent_clock = MenuDiagnosticFixtureClock()
+    silent_reader = execute_menu_diagnostic_reader(silent_clock, [initial_marker])
+    missing_log, silent_error, silent_polls = silent_reader(2.0, after_log=initial_marker)
+    if missing_log is not None or silent_error or silent_polls < 2 or silent_clock.now > 2.0 or silent_clock.now < 1.95:
         raise AssertionError(
-            "Persistent menu marker read did not fail closed at its original deadline: "
-            + repr({
-                "attempts": persistent_attempts,
-                "reportedAttempts": persistent_reported_attempts,
-                "clock": persistent_clock.now,
-                "log": missing_log,
-            })
+            "A silent menu marker stream did not fail closed at the original deadline: "
+            + repr({"polls": silent_polls, "clock": silent_clock.now, "error": silent_error, "log": missing_log})
+        )
+
+    failed_clock = MenuDiagnosticFixtureClock()
+    failed_reader = execute_menu_diagnostic_reader(failed_clock, [initial_marker], "synthetic logcat stream exited")
+    failed_log, failed_error, failed_polls = failed_reader(2.0, after_log=initial_marker)
+    if failed_log is not None or "synthetic logcat stream exited" not in failed_error or failed_polls != 1 or failed_clock.now != 0.0:
+        raise AssertionError(
+            "A dead logcat stream was not distinguished from pending marker publication: "
+            + repr({"polls": failed_polls, "clock": failed_clock.now, "error": failed_error, "log": failed_log})
         )
     print(
-        "[preflight][menu-diagnostic-transient-timeout] PASS "
-        + f"transientAttempts={transient_attempts} "
-        + f"persistentAttempts={persistent_attempts} "
-        + "deadlineSeconds=2.0; hardReadCapSeconds=0.45",
+        "[preflight][menu-diagnostic-stream] PASS "
+        + f"delayedMarkerPolls={delayed_polls} silentStreamPolls={silent_polls} "
+        + "streamFailure=FAIL_CLOSED; cap=1024; deadlineSeconds=2.0; adbInWaiter=none",
         flush=True,
     )
 
@@ -18918,8 +18929,13 @@ def ensure_menu_open():
     else:
         x, y = point
 
+    opening_baseline, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
+    if stream_error:
+        raise RuntimeError("Cannot verify menu opening because the marker stream failed: " + stream_error)
+    opening_deadline = time.monotonic() + (MENU_WINDOW_LAYOUT_DEADLINE_MS / 1000.0)
     print(f"[acceptance][menu] opening from fresh stable-closed bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y))
+    _wait_for_new_menu_opening_marker(opening_baseline, opening_deadline)
     return wait_for_menu_state(True, timeout=10.0)
 
 
@@ -19709,157 +19725,250 @@ def _menu_scroll_scoped_nodes(root, scroll_view):
 
 MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024
 MENU_SCROLL_LOGCAT_REGEX = r"MENU_(SCROLL_[A-Z_]+|WINDOW_[A-Z_]+|LAYOUT_[A-Z_]+)\|"
+MENU_SCROLL_LOGCAT_PATTERN = re.compile(MENU_SCROLL_LOGCAT_REGEX)
+
+_MENU_SCROLL_LOGCAT_LOCK = threading.Lock()
+_MENU_SCROLL_LOGCAT_LINES = collections.deque(maxlen=MENU_SCROLL_LOGCAT_MAX_MATCHES)
+_MENU_SCROLL_LOGCAT_STREAM_PROCESS = None
+_MENU_SCROLL_LOGCAT_STREAM_THREAD = None
+_MENU_SCROLL_LOGCAT_STREAM_STOP = threading.Event()
+_MENU_SCROLL_LOGCAT_STREAM_ERROR = ""
 
 
 def _menu_scroll_diagnostic_logcat_args():
-    """Filter menu markers before applying the finite matching-record cap."""
-    return [
-        "logcat", "-d", "-b", "main",
-        "-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES),
-        "-e", MENU_SCROLL_LOGCAT_REGEX,
-        "-v", "time", "-s", "NQV-Menu:V",
-    ]
+    """Open one persistent NQV-Menu stream; never dump the historical log buffer."""
+    return ["logcat", "-b", "main", "-v", "time", "-s", "NQV-Menu:V"]
 
 
-def _read_menu_scroll_diagnostic_logcat_until(deadline):
-    """Retry only read-only menu marker reads inside the caller's existing monotonic deadline."""
-    attempts = 0
-    last_error = ""
+def _menu_scroll_diagnostic_logcat_snapshot():
+    """Return the bounded marker buffer and stream-health state without an ADB call."""
+    process = _MENU_SCROLL_LOGCAT_STREAM_PROCESS
+    with _MENU_SCROLL_LOGCAT_LOCK:
+        log_text = "\n".join(_MENU_SCROLL_LOGCAT_LINES)
+        stream_error = _MENU_SCROLL_LOGCAT_STREAM_ERROR
+    if process is None:
+        return log_text, "menu-scroll-logcat-stream-not-started"
+    if process.poll() is not None and not _MENU_SCROLL_LOGCAT_STREAM_STOP.is_set():
+        return log_text, stream_error or (
+            "menu-scroll-logcat-stream-exited-unexpectedly: exitCode=" + repr(process.returncode)
+        )
+    return log_text, stream_error
+
+
+def _stop_menu_scroll_diagnostic_stream():
+    """Terminate and reap only the local logcat client."""
+    global _MENU_SCROLL_LOGCAT_STREAM_PROCESS
+    process = _MENU_SCROLL_LOGCAT_STREAM_PROCESS
+    _MENU_SCROLL_LOGCAT_STREAM_STOP.set()
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2.0)
+    stream_thread = _MENU_SCROLL_LOGCAT_STREAM_THREAD
+    if stream_thread is not None and stream_thread.is_alive():
+        stream_thread.join(timeout=2.0)
+    if process is not None and process.stdout is not None:
+        process.stdout.close()
+
+
+def _start_menu_scroll_diagnostic_stream():
+    """Start a single background logcat subscriber before the first native menu action."""
+    global _MENU_SCROLL_LOGCAT_STREAM_PROCESS
+    global _MENU_SCROLL_LOGCAT_STREAM_THREAD
+    global _MENU_SCROLL_LOGCAT_STREAM_ERROR
+    if _MENU_SCROLL_LOGCAT_STREAM_PROCESS is not None:
+        if _MENU_SCROLL_LOGCAT_STREAM_PROCESS.poll() is None:
+            return
+        raise RuntimeError(
+            "menu-scroll-logcat-stream-already-exited: " + str(_MENU_SCROLL_LOGCAT_STREAM_ERROR)
+        )
+    command = ["adb", "-s", ADB_DEVICE, *_menu_scroll_diagnostic_logcat_args()]
+    process = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+    if process.stdout is None:
+        process.terminate()
+        process.wait(timeout=2.0)
+        raise RuntimeError("menu-scroll-logcat-stream-has-no-readable-stdout")
+    _MENU_SCROLL_LOGCAT_STREAM_PROCESS = process
+    _MENU_SCROLL_LOGCAT_STREAM_STOP.clear()
+
+    def consume_menu_logcat_stream():
+        global _MENU_SCROLL_LOGCAT_STREAM_ERROR
+        try:
+            for line in process.stdout:
+                if MENU_SCROLL_LOGCAT_PATTERN.search(line):
+                    with _MENU_SCROLL_LOGCAT_LOCK:
+                        _MENU_SCROLL_LOGCAT_LINES.append(line.rstrip("\r\n"))
+        except Exception as error:
+            if not _MENU_SCROLL_LOGCAT_STREAM_STOP.is_set():
+                with _MENU_SCROLL_LOGCAT_LOCK:
+                    _MENU_SCROLL_LOGCAT_STREAM_ERROR = "menu-scroll-logcat-stream-reader-failed: " + repr(error)
+        finally:
+            if not _MENU_SCROLL_LOGCAT_STREAM_STOP.is_set():
+                with _MENU_SCROLL_LOGCAT_LOCK:
+                    _MENU_SCROLL_LOGCAT_STREAM_ERROR = (
+                        "menu-scroll-logcat-stream-exited-unexpectedly: exitCode=" + repr(process.poll())
+                    )
+
+    _MENU_SCROLL_LOGCAT_STREAM_THREAD = threading.Thread(
+        target=consume_menu_logcat_stream, name="NQV-Menu-Logcat", daemon=True
+    )
+    _MENU_SCROLL_LOGCAT_STREAM_THREAD.start()
+    atexit.register(_stop_menu_scroll_diagnostic_stream)
+    print(
+        "[acceptance][menu-logcat-stream] state=started mode=persistent-tag-filtered "
+        + f"pid={process.pid} cap={MENU_SCROLL_LOGCAT_MAX_MATCHES}",
+        flush=True,
+    )
+
+
+def _read_menu_scroll_diagnostic_logcat_until(deadline, after_log=None):
+    """Wait for a newer in-memory marker snapshot; never invokes ADB itself."""
+    polls = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            return None, last_error, attempts
-        attempts += 1
-        attempt_timeout = min(0.45, remaining)
-        try:
-            log_text = bounded_adb_command(
-                _menu_scroll_diagnostic_logcat_args(),
-                timeout=attempt_timeout,
+            _, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
+            return None, stream_error, polls
+        polls += 1
+        log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
+        if stream_error:
+            return None, stream_error, polls
+        if log_text and (after_log is None or log_text != after_log):
+            return log_text, "", polls
+        remaining = deadline - time.monotonic()
+        if remaining > 0.0:
+            time.sleep(min(0.05, remaining))
+
+
+def _wait_for_new_menu_opening_marker(previous_log, deadline):
+    """Confirm a new Dialog OPENING marker before requesting its first UI snapshot."""
+    opening_pattern = re.compile(r"MENU_SCROLL_OPENING\|instance=(-?\d+)")
+    previous_openings = {
+        line for line in str(previous_log).splitlines() if opening_pattern.search(line)
+    }
+    last_log = str(previous_log)
+    total_polls = 0
+    while True:
+        current_log, stream_error, polls = _read_menu_scroll_diagnostic_logcat_until(
+            deadline, after_log=last_log if last_log else None
+        )
+        total_polls += polls
+        if current_log is None:
+            raise UiObservationUnavailableError(
+                "TIMEOUT_UI_OBSERVATION: menu opening marker was not observed on the persistent stream; "
+                + f"polls={total_polls}; streamError={stream_error}"
             )
-        except BoundedAdbCommandTimeout as error:
-            last_error = str(error)
-            remaining = deadline - time.monotonic()
+        new_openings = [
+            (line, opening_pattern.search(line))
+            for line in current_log.splitlines()
+            if opening_pattern.search(line) and line not in previous_openings
+        ]
+        if len(new_openings) == 1:
+            instance = int(new_openings[0][1].group(1))
+            if instance <= 0:
+                raise RuntimeError("menu opening marker has a non-positive Dialog instance")
             print(
-                "[acceptance][menu-logcat-retry] "
-                + f"attempt={attempts} outcome=timeout "
-                + f"budget={attempt_timeout:.3f}s remaining={max(0.0, remaining):.3f}s "
-                + f"error={last_error}",
+                "[acceptance][menu-opening-marker] "
+                + f"instance={instance} polls={total_polls} stream=confirmed-before-snapshot",
                 flush=True,
             )
-            if remaining > 0.0:
-                time.sleep(min(0.05, remaining))
-            continue
-        if attempts > 1 or last_error:
-            print(
-                "[acceptance][menu-logcat-retry] "
-                + f"attempts={attempts} outcome=recovered "
-                + f"lastTimeout={last_error}",
-                flush=True,
-            )
-        return log_text, last_error, attempts
+            return instance
+        if len(new_openings) > 1:
+            raise RuntimeError("multiple new menu opening markers observed for one menu action: " + repr(new_openings))
+        publication = observe_menu_scroll_marker_publication(current_log)
+        if publication["state"] == "app-failed":
+            raise RuntimeError("menu-scroll-app-layout-observation-failed: " + publication["failure"])
+        last_log = current_log
 
 
 def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
     """Keep the public acceptance reader signature stable."""
-    return _wait_for_menu_scroll_diagnostics(
-        expected_instance_id=expected_instance_id,
-        timeout=timeout,
-    )
+    return _wait_for_menu_scroll_diagnostics(expected_instance_id=expected_instance_id, timeout=timeout)
 
 
 def _wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):
-    """Observe this Dialog's complete marker set; transient reads never extend its deadline."""
+    """Classify the exact Dialog marker set from the background logcat stream."""
     timeout = float(timeout)
     if not math.isfinite(timeout) or timeout <= 0.0:
         raise ValueError("menu diagnostic publication timeout must be finite and positive")
     deadline = time.monotonic() + timeout
     last_log = ""
     last_state = "pending"
-    last_read_error = ""
-    total_read_attempts = 0
-    pending_initial_log = initial_log
+    last_stream_error = ""
+    total_polls = 0
+    if initial_log is None:
+        last_log, last_stream_error = _menu_scroll_diagnostic_logcat_snapshot()
+        if last_stream_error:
+            raise RuntimeError("menu-scroll-diagnostic-stream-unavailable: " + last_stream_error)
+    else:
+        last_log = initial_log
     while True:
+        try:
+            publication = observe_menu_scroll_marker_publication(last_log, expected_instance_id=expected_instance_id)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                "menu-scroll-diagnostic-classification: " + str(error) + "; lastLog=" + last_log[-5000:]
+            ) from error
+        last_state = publication["state"]
+        if last_state == "ready":
+            return publication["diagnostics"]
+        if last_state == "app-failed":
+            raise RuntimeError("menu-scroll-app-layout-observation-failed: " + publication["failure"])
+        if last_state != "pending":
+            raise RuntimeError("menu-scroll-diagnostic-publication-state-invalid: " + repr(publication))
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             raise RuntimeError(
                 "menu-scroll-diagnostic-layout-not-published-within-deadline: "
                 + f"timeoutSeconds={timeout:.3f}; lastState={last_state}; "
                 + "expectedInstance=" + str(expected_instance_id)
-                + "; readAttempts=" + str(total_read_attempts)
-                + "; lastReadError=" + last_read_error
+                + "; streamPolls=" + str(total_polls)
+                + "; streamError=" + last_stream_error
                 + "; lastLog=" + last_log[-5000:]
             )
-        if pending_initial_log is not None:
-            last_log = pending_initial_log
-            pending_initial_log = None
-        else:
-            last_log, last_read_error, attempts = _read_menu_scroll_diagnostic_logcat_until(deadline)
-            total_read_attempts += attempts
-            if last_log is None:
+        next_log, last_stream_error, polls = _read_menu_scroll_diagnostic_logcat_until(
+            deadline, after_log=last_log if last_log else None
+        )
+        total_polls += polls
+        if next_log is None:
+            if last_stream_error:
                 raise RuntimeError(
-                    "menu-scroll-diagnostic-layout-not-published-within-deadline: "
-                    + f"timeoutSeconds={timeout:.3f}; lastState={last_state}; "
-                    + "expectedInstance=" + str(expected_instance_id)
-                    + "; readAttempts=" + str(total_read_attempts)
-                    + "; lastReadError=" + last_read_error
+                    "menu-scroll-diagnostic-stream-unavailable: " + last_stream_error
+                    + "; expectedInstance=" + str(expected_instance_id)
+                    + "; streamPolls=" + str(total_polls)
                 )
-        try:
-            publication = observe_menu_scroll_marker_publication(
-                last_log, expected_instance_id=expected_instance_id
-            )
-        except (TypeError, ValueError) as error:
-            raise RuntimeError(
-                "menu-scroll-diagnostic-classification: " + str(error)
-                + "; lastLog=" + last_log[-5000:]
-            ) from error
-        last_state = publication["state"]
-        if last_state == "ready":
-            return publication["diagnostics"]
-        if last_state == "app-failed":
-            raise RuntimeError(
-                "menu-scroll-app-layout-observation-failed: " + publication["failure"]
-            )
-        if last_state != "pending":
-            raise RuntimeError("menu-scroll-diagnostic-publication-state-invalid: " + repr(publication))
-        remaining = deadline - time.monotonic()
-        if remaining > 0.0:
-            time.sleep(min(0.05, remaining))
+            continue
+        last_log = next_log
 
 
 def wait_for_menu_layout_before_snapshot(observation_deadline):
-    """Wait on filtered markers before any snapshot can contend with layout frames."""
+    """Inspect the current marker buffer immediately; this UI gate never calls ADB."""
     if not math.isfinite(float(observation_deadline)):
         raise ValueError("menu layout publication deadline must be finite")
-    # The acceptance check returns a duration, while observation_deadline is
-    # already an absolute monotonic timestamp. Convert the duration back onto
-    # the monotonic clock before taking the stricter of the two deadlines.
+    if _MENU_SCROLL_LOGCAT_STREAM_PROCESS is None:
+        return None
     now = time.monotonic()
     remaining_budget_seconds = check_acceptance_deadline("menu-layout-publication-deadline")
-    deadline = monotonic_deadline_from_remaining_budget(
-        float(observation_deadline),
-        remaining_budget_seconds,
-        now,
-    )
-    remaining = deadline - time.monotonic()
-    if remaining <= 0.0:
+    deadline = monotonic_deadline_from_remaining_budget(float(observation_deadline), remaining_budget_seconds, now)
+    if deadline - time.monotonic() <= 0.0:
+        raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication")
+    log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
+    if stream_error:
         raise UiObservationUnavailableError(
-            "TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication"
-        )
-    log_text, last_read_error, read_attempts = _read_menu_scroll_diagnostic_logcat_until(deadline)
-    if log_text is None:
-        raise UiObservationUnavailableError(
-            "TIMEOUT_UI_OBSERVATION: menu marker read expired before opening marker was observed; "
-            + f"readAttempts={read_attempts}; lastReadError={last_read_error}"
+            "TIMEOUT_UI_OBSERVATION: persistent menu marker stream failed before snapshot; " + stream_error
         )
     pending_instance = pending_menu_layout_opening_instance(log_text)
     if pending_instance is None:
         return None
-
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
-        raise UiObservationUnavailableError(
-            "TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired before snapshot"
-        )
+        raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired")
     diagnostics = _wait_for_menu_scroll_diagnostics(
         expected_instance_id=pending_instance,
         timeout=min(2.0, remaining),
@@ -25058,6 +25167,10 @@ if "NQV_HOME_LIQUID_TOUCH_READY" not in home_touch_runtime or "NQV_HOME_LIQUID_T
 (out / "46-home-liquid-touch-events.txt").write_text(home_touch_runtime, encoding="utf-8")
 # Capture the native QWEA0 toolbar surface while held; releasing opens the menu.
 adb("logcat", "-c")
+_start_menu_scroll_diagnostic_stream()
+menu_opening_baseline, menu_stream_error = _menu_scroll_diagnostic_logcat_snapshot()
+if menu_stream_error:
+    raise RuntimeError("Cannot start menu marker stream before first menu press: " + menu_stream_error)
 # Capture the active home tab before opening the native menu; the return path must
 # restore this exact tab, not merely any page that resembles the start page.
 settings_origin_snapshot = request_app_navigation_snapshot(timeout=3.0)
@@ -25068,6 +25181,10 @@ if not settings_home_navigation_matches(settings_origin_snapshot, settings_origi
         + repr(settings_origin_snapshot)
     )
 capture_pointer_press("Menu NQV Browser", "47-native-toolbar-liquid-touch-pressed.png")
+_wait_for_new_menu_opening_marker(
+    menu_opening_baseline,
+    time.monotonic() + (MENU_WINDOW_LAYOUT_DEADLINE_MS / 1000.0),
+)
 native_touch_runtime = adb("logcat", "-d", "-s", "NQV-LiquidTouch:D", check=False)
 if "TOUCH_DOWN" not in native_touch_runtime or "TOUCH_RELEASE" not in native_touch_runtime:
     raise AssertionError("Native toolbar button press was not received by the liquid-glass/spring touch surface: " + native_touch_runtime[-2200:])
