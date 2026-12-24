@@ -12068,7 +12068,7 @@ open class MainActivity : android.app.Activity() {
             val menuWindow = dialog.window
             if (decor == null || menuWindow == null) {
                 failMenuGeometryObservation("window-placement-owner-unavailable",
-                    "dialogDecor=\${decor != null};window=\${menuWindow != null}")
+                    "dialogDecor=${decor != null};window=${menuWindow != null}")
                 return
             }
             val layoutRequested = decor.isLayoutRequested || sheet.isLayoutRequested ||
@@ -12107,7 +12107,7 @@ open class MainActivity : android.app.Activity() {
                     "window-placement-insufficient-space",
                     "scrollBottomPx=$beforeScrollBottomPx;dockTopPx=$beforeDockTopPx;" +
                         "windowTopPx=$beforeWindowTopPx;windowBottomPx=$beforeWindowBottomPx;" +
-                        "windowYOffsetPx=\${windowAttributes.y};minimumWindowHeightPx=$minimumWindowHeightPx"
+                        "windowYOffsetPx=${windowAttributes.y};minimumWindowHeightPx=$minimumWindowHeightPx"
                 )
                 return
             }
@@ -12161,7 +12161,7 @@ open class MainActivity : android.app.Activity() {
                     if (!placementPassed) {
                         failMenuGeometryObservation(
                             "window-placement-post-layout-mismatch",
-                            "shiftUpPx=\${placement.shiftUpPx};beforeWindowTopPx=$beforeWindowTopPx;" +
+                            "shiftUpPx=${placement.shiftUpPx};beforeWindowTopPx=$beforeWindowTopPx;" +
                                 "afterWindowTopPx=$afterWindowTopPx;beforeWindowBottomPx=$beforeWindowBottomPx;" +
                                 "afterWindowBottomPx=$afterWindowBottomPx;beforeScrollBottomPx=$beforeScrollBottomPx;" +
                                 "afterScrollBottomPx=$afterScrollBottomPx;beforeDockTopPx=$beforeDockTopPx;" +
@@ -12172,7 +12172,7 @@ open class MainActivity : android.app.Activity() {
                     menuGeometryPlacementPrepared = true
                     android.util.Log.i(
                         "NQV-Menu",
-                        "MENU_WINDOW_PLACEMENT_VERIFIED|shiftUpPx=\${placement.shiftUpPx}|" +
+                        "MENU_WINDOW_PLACEMENT_VERIFIED|shiftUpPx=${placement.shiftUpPx}|" +
                             "scrollBottomPx=$afterScrollBottomPx|dockTopPx=$afterDockTopPx|" +
                             "windowTopPx=$afterWindowTopPx|windowBottomPx=$afterWindowBottomPx"
                     )
@@ -12187,10 +12187,10 @@ open class MainActivity : android.app.Activity() {
             menuWindow.attributes = windowAttributes
             android.util.Log.i(
                 "NQV-Menu",
-                "MENU_WINDOW_PLACEMENT_REQUESTED|shiftUpPx=\${placement.shiftUpPx}|" +
+                "MENU_WINDOW_PLACEMENT_REQUESTED|shiftUpPx=${placement.shiftUpPx}|" +
                     "beforeScrollBottomPx=$beforeScrollBottomPx|dockTopPx=$beforeDockTopPx|" +
                     "beforeWindowTopPx=$beforeWindowTopPx|beforeWindowBottomPx=$beforeWindowBottomPx|" +
-                    "nextHeightPx=\${placement.heightPx}|nextYOffsetPx=\${placement.yOffsetPx}"
+                    "nextHeightPx=${placement.heightPx}|nextYOffsetPx=${placement.yOffsetPx}"
             )
         }
 

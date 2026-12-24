@@ -79,7 +79,7 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "override fun onAnimationEnd(animation: android.animation.Animator)", listener_cancel
     )
     end_route = method.find('completeMenuGeometryAnimation("animation-end")', listener_end)
-    listener_finish = method.find("\n                .start()", animator_listener)
+    listener_finish = method.find(".start()", animator_listener)
     positions = (
         show, decor, begin, measure, scheduler, completion, initial_listener, register, open_trigger,
         animation_post, animation_start, animation_start_trigger, animator_listener, listener_cancel, cancel_route,
@@ -305,6 +305,10 @@ def _classify_pre_animation_dialog_placement(
         "startMenuGeometryEntranceAnimation?.invoke()",
         "MENU_WINDOW_PLACEMENT_REQUESTED|",
         "MENU_WINDOW_PLACEMENT_VERIFIED|",
+        '"dialogDecor=${decor != null};window=${menuWindow != null}"',
+        '"windowYOffsetPx=${windowAttributes.y};minimumWindowHeightPx=$minimumWindowHeightPx"',
+        '"shiftUpPx=${placement.shiftUpPx};beforeWindowTopPx=$beforeWindowTopPx;"',
+        '"nextHeightPx=${placement.heightPx}|nextYOffsetPx=${placement.yOffsetPx}"',
     )
     if any(token not in prepare for token in required_prepare):
         return "window_layout_pre_animation_placement"
@@ -312,6 +316,7 @@ def _classify_pre_animation_dialog_placement(
         prepare.count("MenuScrollLayoutPolicy.planDialogPlacementAboveDock(") != 1
         or prepare.count("MenuScrollLayoutPolicy.acceptsAppliedDialogPlacement(") != 1
         or "beginMenuGeometryObservation()" in prepare
+        or r"\${" in prepare
     ):
         return "window_layout_pre_animation_placement"
 
@@ -397,7 +402,7 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     assert 'scheduleMenuGeometryMeasurement("dialog-global-layout")' in method
     assert 'scheduleMenuGeometryMeasurement("animation-start")' in method
     listener_start = method.find(".setListener(object : android.animation.AnimatorListenerAdapter() {")
-    listener_end = method.find("\n                .start()", listener_start)
+    listener_end = method.find(".start()", listener_start)
     listener = method[listener_start:listener_end] if listener_end > listener_start else ""
     assert "override fun onAnimationCancel(animation: android.animation.Animator)" in listener
     assert 'completeMenuGeometryAnimation("animation-cancel")' in listener

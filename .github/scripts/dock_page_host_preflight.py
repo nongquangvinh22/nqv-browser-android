@@ -396,7 +396,7 @@ def main() -> None:
     animation_end_route_index = menu_method.find(
         'completeMenuGeometryAnimation("animation-end")', animation_end_index
     )
-    animation_listener_finish = menu_method.find("\n                .start()", animation_listener_index)
+    animation_listener_finish = menu_method.find(".start()", animation_listener_index)
     animation_callback = (
         menu_method[animation_listener_index:animation_listener_finish]
         if animation_listener_index >= 0 and animation_listener_finish > animation_listener_index else ""
@@ -497,7 +497,7 @@ def main() -> None:
     legacy_listener_marker = ".setListener(object : android.animation.AnimatorListenerAdapter() {"
     legacy_end_action_mutant = menu_method.replace(legacy_listener_marker, ".withEndAction {", 1)
     legacy_mutant_listener_start = legacy_end_action_mutant.find(legacy_listener_marker, dialog_open_trigger_index)
-    legacy_mutant_listener_finish = legacy_end_action_mutant.find("\n                .start()", legacy_mutant_listener_start)
+    legacy_mutant_listener_finish = legacy_end_action_mutant.find(".start()", legacy_mutant_listener_start)
     legacy_mutant_listener_body = (
         legacy_end_action_mutant[legacy_mutant_listener_start:legacy_mutant_listener_finish]
         if legacy_mutant_listener_start >= 0 and legacy_mutant_listener_finish > legacy_mutant_listener_start else ""
