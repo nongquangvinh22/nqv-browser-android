@@ -1256,6 +1256,75 @@ def contract(source: str) -> tuple[str, ...]:
     ):
         return ("menu-destination-fixed-sleep-forbidden",)
 
+    # Dynamic Debug receivers are action-scoped and require DUMP from the shell sender.
+    # Intent.parseCommandArgs for am broadcast does not accept -p; --receiver-permission
+    # filters recipients rather than granting the shell sender permission.
+    broadcast_helper = defs.get("_debug_broadcast_args")
+    if broadcast_helper is None:
+        return ("menu-debug-broadcast-helper-missing",)
+    helper_arguments = [
+        argument.arg for argument in (
+            list(broadcast_helper.args.posonlyargs)
+            + list(broadcast_helper.args.args)
+            + list(broadcast_helper.args.kwonlyargs)
+        )
+    ]
+    helper_returns = [
+        node.value for node in ast.walk(broadcast_helper)
+        if isinstance(node, ast.Return) and node.value is not None
+    ]
+    expected_helper_return = ast.parse(
+        '("shell", "am", "broadcast", "-a", action, "--es", "requestId", request_id)',
+        mode="eval",
+    ).body
+    helper_constants = {
+        node.value for node in ast.walk(broadcast_helper)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    action_set_assignments = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "_DEBUG_ACCEPTANCE_BROADCAST_ACTIONS")
+    ]
+    action_set_constants = {
+        node.value for node in ast.walk(action_set_assignments[0].value)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    } if len(action_set_assignments) == 1 else set()
+    required_debug_actions = {
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT",
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT",
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+    }
+    invalid_broadcast_options = {"-p", "--receiver-permission"}
+    if (
+        helper_arguments != ["action", "request_id"]
+        or len(helper_returns) != 1
+        or ast.dump(helper_returns[0], include_attributes=False)
+            != ast.dump(expected_helper_return, include_attributes=False)
+        or len(action_set_assignments) != 1
+        or not required_debug_actions.issubset(action_set_constants)
+        or invalid_broadcast_options.intersection(helper_constants)
+    ):
+        return ("menu-debug-broadcast-invalid-options",)
+    broadcast_callers = {
+        "application_ui_tree_snapshot": 3,
+        "visual_application_ui_tree_snapshot": 1,
+        "request_app_navigation_snapshot": 1,
+        "set_focused_browser_input_exact": 1,
+    }
+    for caller_name, minimum_calls in broadcast_callers.items():
+        caller = defs.get(caller_name)
+        helper_calls = [
+            node for node in ast.walk(caller)
+            if isinstance(node, ast.Call) and named(node.func, "_debug_broadcast_args")
+        ] if caller is not None else []
+        if len(helper_calls) < minimum_calls:
+            return ("menu-debug-broadcast-callsite-missing:" + caller_name,)
+
     # A second menu snapshot must fit its full broadcast+receipt pair inside the
     # already budgeted 500ms window. Do not split it into two 250ms adb clients:
     # per-process startup overhead can consume one whole slice before broadcast.
@@ -1321,15 +1390,32 @@ def contract(source: str) -> tuple[str, ...]:
         node.id for node in ast.walk(warm_command_assignments[0].value)
         if isinstance(node, ast.Name)
     } if len(warm_command_assignments) == 1 else set()
+    warm_broadcast_assignments = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and named(node.targets[0], "warm_broadcast_command")
+    ]
+    expected_warm_broadcast = ast.parse(
+        '" ".join(_debug_broadcast_args(action, request_id)[1:])',
+        mode="eval",
+    ).body
+    warm_broadcast_valid = (
+        len(warm_broadcast_assignments) == 1
+        and ast.dump(warm_broadcast_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_warm_broadcast, include_attributes=False)
+    )
     required_warm_command_parts = {
-        "am broadcast -a ", " -p ", " --es requestId ",
         "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; ",
         "run-as ", " cat ",
     }
     warm_command_valid = (
         len(warm_command_assignments) == 1
         and required_warm_command_parts.issubset(warm_command_constants)
-        and {"action", "package", "request_id", "receipt_path"}.issubset(warm_command_names)
+        and {"warm_broadcast_command", "package", "receipt_path"}.issubset(warm_command_names)
+        and not any(
+            " -p " in value or "--receiver-permission" in value
+            for value in warm_command_constants
+        )
     )
     separator_assignments = [
         node for statement in warm_body for node in ast.walk(statement)
@@ -1375,7 +1461,8 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if not (
         warm_call_valid and warm_timeout_valid and warm_flags_valid
-        and warm_command_valid and split_valid and not warm_hidden_adb_calls
+        and warm_broadcast_valid and warm_command_valid
+        and split_valid and not warm_hidden_adb_calls
     ):
         return ("menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",)
     return ()
@@ -2527,6 +2614,60 @@ def run_embedded_mutation_fixtures(source: str) -> int:
         "menu-scroll-progress-signature-mismatch",
     )
     print("[preflight][menu-scroll-progress-signature] PASS standalone AST mutation=1/1", flush=True)
+
+    def mutate_debug_broadcast_option(option):
+        mutation_tree = ast.parse(source)
+        helper = _function(mutation_tree, "_debug_broadcast_args")
+        returns = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple)
+        ]
+        if len(returns) != 1:
+            raise AssertionError("broadcast option mutation expected one tuple return")
+        returns[0].value.elts.insert(5, ast.Constant(value=option))
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    for invalid_option in ("-p", "--receiver-permission"):
+        observed = contract(mutate_debug_broadcast_option(invalid_option))
+        if "menu-debug-broadcast-invalid-options" not in observed:
+            raise AssertionError(
+                "Invalid dynamic broadcast option escaped the receiver contract: "
+                + invalid_option + "; observed=" + repr(observed)
+            )
+
+    def remove_broadcast_helper_from_caller(caller_name):
+        mutation_tree = ast.parse(source)
+        caller = _function(mutation_tree, caller_name)
+        calls = [
+            node for node in ast.walk(caller)
+            if isinstance(node, ast.Call) and named(node.func, "_debug_broadcast_args")
+        ]
+        if not calls:
+            raise AssertionError("broadcast callsite mutation found no helper in " + caller_name)
+        for call in calls:
+            call.func = ast.Name(id="_debug_broadcast_args_removed", ctx=ast.Load())
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    for caller_name in (
+        "application_ui_tree_snapshot",
+        "visual_application_ui_tree_snapshot",
+        "request_app_navigation_snapshot",
+        "set_focused_browser_input_exact",
+    ):
+        observed = contract(remove_broadcast_helper_from_caller(caller_name))
+        expected = "menu-debug-broadcast-callsite-missing:" + caller_name
+        if expected not in observed:
+            raise AssertionError(
+                "Removing the action+nonce broadcast helper escaped its callsite mutation: "
+                + caller_name + "; observed=" + repr(observed)
+            )
+    print(
+        "[preflight][menu-debug-broadcast-options] PASS invalid -p/--receiver-permission=REJECTED; "
+        "production dynamic receiver callsites=4/4",
+        flush=True,
+    )
 
     # The destination focus proof launches a new read-only broadcast after the
     # UI snapshot. Its dispatch window must contain the measured broadcast cap

@@ -1904,6 +1904,35 @@ def _navigation_request_id_from_args(args):
     return None
 
 
+_DEBUG_ACCEPTANCE_BROADCAST_ACTIONS = frozenset({
+    "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+    "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+    "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT",
+    "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+    "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT",
+    "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+})
+
+
+def _debug_broadcast_args(action, request_id):
+    """Build valid Intent argv for an exported, DUMP-protected Debug receiver."""
+    if action not in _DEBUG_ACCEPTANCE_BROADCAST_ACTIONS:
+        raise ValueError("acceptance broadcast action is not registered by the Debug receiver")
+    request_id = str(request_id)
+    if (
+        not request_id or len(request_id) > 80
+        or any(not (character.isalnum() or character in "-_") for character in request_id)
+    ):
+        raise ValueError("acceptance broadcast requestId is not a safe Intent extra")
+    # am broadcast delegates options to Intent.parseCommandArgs; -p is not
+    # a broadcast Intent option. --receiver-permission filters receivers and
+    # does not grant android.permission.DUMP to the shell sender.
+    return (
+        "shell", "am", "broadcast", "-a", action,
+        "--es", "requestId", request_id,
+    )
+
+
 def _parse_broadcast_result(output):
     """Extract the ordered-broadcast result and safely unquote Android's data string."""
     line = next(
@@ -2569,10 +2598,16 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
             'requestId=retry-fixture-a2|kind=navigation"'
         )
     retry_action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT"
-    retry_args_1 = ["shell", "am", "broadcast", "-a", retry_action, "-p",
-                    "vn.nongquangvinh.nqvbrowser", "--es", "requestId", "retry-fixture-a1"]
-    retry_args_2 = ["shell", "am", "broadcast", "-a", retry_action, "-p",
-                    "vn.nongquangvinh.nqvbrowser", "--es", "requestId", "retry-fixture-a2"]
+    retry_args_1 = _debug_broadcast_args(retry_action, "retry-fixture-a1")
+    retry_args_2 = _debug_broadcast_args(retry_action, "retry-fixture-a2")
+    for broadcast_args in (retry_args_1, retry_args_2):
+        if "-p" in broadcast_args or "--receiver-permission" in broadcast_args:
+            raise AssertionError("Dynamic acceptance broadcasts must not use unsupported -p or receiver permission filtering")
+    if retry_args_1 != (
+        "shell", "am", "broadcast", "-a", retry_action,
+        "--es", "requestId", "retry-fixture-a1",
+    ):
+        raise AssertionError("Dynamic receiver broadcast argv changed from the valid action+nonce contract")
     try:
         _run_navigation_broadcast_once(retry_args_1, 1.8, runner=retry_fixture_runner)
     except BoundedAdbCommandTimeout:
@@ -5819,17 +5854,104 @@ def _verified_app_owned_snapshot_identity(root):
     }
 
 
-def _app_view_foreground_owner(activity_dump, package):
-    """Resolve only the actually resumed browser Activity from a fresh dumpsys sample."""
+def _app_view_owner_from_dump(activity_dump, package):
+    """Resolve an NQV owner only from a resumed Activity or paired Window focus."""
+    package_folded = str(package or "").casefold()
+
+    def owner_in_line(line):
+        folded = str(line or "").casefold()
+        if package_folded not in folded:
+            return None
+        private_match = "privateactivity" in folded
+        main_match = "mainactivity" in folded
+        if bool(private_match) == bool(main_match):
+            return None
+        return "private" if private_match else "normal"
+
     lines = str(activity_dump or "").splitlines()
-    resumed = next((line for line in lines if "topResumedActivity" in line), "")
-    if not resumed:
-        resumed = next((line for line in lines if "mResumedActivity" in line), "")
-    if ".PrivateActivity" in resumed or package + ".PrivateActivity" in resumed:
-        return "private", resumed
-    if ".MainActivity" in resumed or package + ".MainActivity" in resumed:
-        return "normal", resumed
+    resumed_keys = (
+        "topresumedactivity", "mtopresumedactivity",
+        "mresumedactivity", "resumedactivity",
+    )
+    resumed = next(
+        (line for line in lines if any(key in line.casefold() for key in resumed_keys)),
+        "",
+    )
+    if resumed:
+        resumed_owner = owner_in_line(resumed)
+        if resumed_owner is not None:
+            return resumed_owner, resumed
+
+    # An empty/truncated "dumpsys activity activities" is not proof that the
+    # browser lost focus. A positive Window fallback requires both independent
+    # focus records to identify the same exact NQV Activity.
+    current_focus = next(
+        (line for line in lines if "mcurrentfocus" in line.casefold()
+         or "mfocusedwindow" in line.casefold()),
+        "",
+    )
+    focused_app = next(
+        (line for line in lines if "mfocusedapp" in line.casefold()),
+        "",
+    )
+    focus_owner = owner_in_line(current_focus)
+    app_owner = owner_in_line(focused_app)
+    if current_focus and focused_app and focus_owner is not None and focus_owner == app_owner:
+        return focus_owner, current_focus + " | " + focused_app
+    if current_focus or focused_app:
+        return None, "window-focus-owner-unresolved-or-mismatched:" + repr((current_focus, focused_app))
     return None, resumed or "no-resumed-Activity"
+
+
+def _read_app_view_owner_fallback_dumps(primary_dump, package, owner_probe_deadline,
+                                        adb_reader=bounded_adb_command):
+    """Read full ActivityManager and Window focus sources once inside the existing owner budget."""
+    outputs = []
+    if _app_view_owner_from_dump(primary_dump, package)[0] is not None:
+        return ""
+    for args in (
+        ["shell", "dumpsys", "activity"],
+        ["shell", "dumpsys", "window", "displays"],
+    ):
+        remaining = owner_probe_deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        try:
+            result = adb_reader(
+                args,
+                timeout=min(0.25, remaining),
+                check=False,
+                return_result=True,
+            )
+            output = result.stdout if isinstance(result.stdout, str) else ""
+            if output:
+                outputs.append(output)
+        except Exception as error:
+            outputs.append("owner-fallback-read-error:" + repr(error))
+        combined = chr(10).join(outputs)
+        if _app_view_owner_from_dump(
+            str(primary_dump or "") + chr(10) + combined, package
+        )[0] is not None:
+            break
+    return chr(10).join(outputs)
+
+
+def _app_view_foreground_owner(activity_dump, package, fallback_deadline=None, fallback_state=None):
+    """Resolve the current resumed browser Activity; use bounded focus fallbacks only once."""
+    owner_kind, owner_line = _app_view_owner_from_dump(activity_dump, package)
+    if owner_kind is not None or fallback_deadline is None:
+        return owner_kind, owner_line
+    state = fallback_state if isinstance(fallback_state, dict) else {}
+    if state.get("attempted") is True:
+        return owner_kind, owner_line
+    state["attempted"] = True
+    adb_reader = state.get("adb_reader", bounded_adb_command)
+    fallback_dump = _read_app_view_owner_fallback_dumps(
+        activity_dump, package, fallback_deadline, adb_reader=adb_reader
+    )
+    combined = str(activity_dump or "") + chr(10) + fallback_dump
+    return _app_view_owner_from_dump(combined, package)
+
 
 
 def _app_view_snapshot_identity_matches_readiness(previous_identity, owner_kind, readiness):
@@ -5909,6 +6031,7 @@ def application_ui_tree_snapshot(
             owner_probe_started,
             deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
         )
+        owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
         while (
             owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
@@ -5938,7 +6061,7 @@ def application_ui_tree_snapshot(
             except Exception as error:
                 owner_dump = ""
                 owner_observations.append("owner-probe-error:" + repr(error))
-            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package)
+            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)
             if owner_kind is not None:
                 break
             owner_observations.append(owner_line)
@@ -5991,6 +6114,7 @@ def application_ui_tree_snapshot(
     else:
         owner_probe_started = time.monotonic()
         owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
+        owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
         while (
             owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
@@ -6018,7 +6142,7 @@ def application_ui_tree_snapshot(
             except Exception as error:
                 owner_dump = ""
                 owner_observations.append("owner-probe-error:" + repr(error))
-            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package)
+            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)
             if owner_kind is not None:
                 break
             owner_observations.append(owner_line)
@@ -6069,9 +6193,9 @@ def application_ui_tree_snapshot(
         if not re.fullmatch(r"nqv-view-[0-9]+", request_id):
             raise RuntimeError("warm app-view snapshot requestId is not a safe shell token")
         receipt_separator = "\n__NQV_WARM_UI_TREE_RECEIPT__\n"
+        warm_broadcast_command = " ".join(_debug_broadcast_args(action, request_id)[1:])
         warm_snapshot_command = (
-            "am broadcast -a " + action + " -p " + package
-            + " --es requestId " + request_id
+            warm_broadcast_command
             + "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; "
             + "run-as " + package + " cat " + receipt_path
         )
@@ -6096,8 +6220,8 @@ def application_ui_tree_snapshot(
         ]
     else:
         broadcast_output = adb(
-            "shell", "am", "broadcast", "-a", action, "-p", package,
-            "--es", "requestId", request_id, timeout=3.0, check=False
+            *_debug_broadcast_args(action, request_id),
+            timeout=3.0, check=False
         )
         receipt_output = adb(
             "shell", "run-as", package, "cat", receipt_path,
@@ -6223,10 +6347,7 @@ def application_ui_tree_snapshot(
                 )
             try:
                 retry_broadcast_result = bounded_adb_command(
-                    [
-                        "shell", "am", "broadcast", "-a", action, "-p", package,
-                        "--es", "requestId", retry_request_id,
-                    ],
+                    list(_debug_broadcast_args(action, retry_request_id)),
                     timeout=retry_broadcast_command_timeout,
                     check=False,
                     return_result=True,
@@ -8063,11 +8184,12 @@ def _test_snapshot_dispatch_receipt_contract():
             'instance=1234|pid=5678|process=vn.nongquangvinh22.nqvbrowser|'
             'requestId=fixture-duplicate-nonce|kind=navigation"'
         )
-    duplicate_args = [
-        "shell", "am", "broadcast", "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
-        "-p", "vn.nongquangvinh.nqvbrowser",
-        "--es", "requestId", "fixture-duplicate-nonce",
-    ]
+    duplicate_args = list(_debug_broadcast_args(
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+        "fixture-duplicate-nonce",
+    ))
+    if "-p" in duplicate_args or "--receiver-permission" in duplicate_args:
+        raise AssertionError("Duplicate-nonce fixture must use valid dynamic receiver broadcast arguments")
     _run_navigation_broadcast_once(
         duplicate_args, 0.1, runner=simulated_broadcast_success,
     )
@@ -12899,6 +13021,75 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         package,
     )[0] is not None:
         raise AssertionError("Foreground owner parser must not guess NQV ownership for the launcher")
+    if _app_view_foreground_owner("", package)[0] is not None:
+        raise AssertionError("Empty Activity and Window owner evidence must remain fail-closed")
+    window_private_dump = (
+        "mCurrentFocus=Window{aa u0 " + package + "/.PrivateActivity}"
+        + chr(10) + "mFocusedApp=ActivityRecord{0x505 u0 " + package + "/.PrivateActivity t16}"
+    )
+    if _app_view_foreground_owner(window_private_dump, package)[0] != "private":
+        raise AssertionError("Paired Window focus evidence did not resolve PrivateActivity")
+    mismatched_window_dump = (
+        "mCurrentFocus=Window{aa u0 " + package + "/.MainActivity}"
+        + chr(10) + "mFocusedApp=ActivityRecord{0x505 u0 com.android.launcher/.Launcher t1}"
+    )
+    if _app_view_foreground_owner(mismatched_window_dump, package)[0] is not None:
+        raise AssertionError("Mismatched focused-window and focused-app records were accepted")
+    generic_activity_dump = (
+        "ResumedActivity: ActivityRecord{0x606 u0 "
+        + package + "/.MainActivity t17}"
+    )
+    if _app_view_foreground_owner(generic_activity_dump, package)[0] != "normal":
+        raise AssertionError("Full ActivityManager fallback dump did not resolve MainActivity")
+
+    class OwnerFallbackFixtureResult:
+        def __init__(self, stdout):
+            self.stdout = stdout
+            self.returncode = 0
+
+    owner_fallback_calls = []
+    def owner_fallback_fixture_reader(args, timeout=4.0, check=True, return_result=False):
+        owner_fallback_calls.append((tuple(args), timeout, check, return_result))
+        if tuple(args) == ("shell", "dumpsys", "activity"):
+            return OwnerFallbackFixtureResult("")
+        if tuple(args) == ("shell", "dumpsys", "window", "displays"):
+            return OwnerFallbackFixtureResult(window_private_dump)
+        raise AssertionError("Owner fallback used an unapproved command: " + repr(args))
+
+    owner_fallback_state = {
+        "attempted": False,
+        "adb_reader": owner_fallback_fixture_reader,
+    }
+    owner_fallback_kind, owner_fallback_line = _app_view_foreground_owner(
+        "", package,
+        fallback_deadline=time.monotonic() + 1.0,
+        fallback_state=owner_fallback_state,
+    )
+    if (
+        owner_fallback_kind != "private"
+        or not owner_fallback_state["attempted"]
+        or len(owner_fallback_calls) != 2
+        or any(timeout <= 0.05 or timeout > 0.25 for _args, timeout, _check, _result in owner_fallback_calls)
+        or any(check is not False or result is not True for _args, _timeout, check, result in owner_fallback_calls)
+    ):
+        raise AssertionError(
+            "Empty owner dump did not recover from two deadline-bound one-shot Activity/Window probes: "
+            + repr((owner_fallback_kind, owner_fallback_line, owner_fallback_calls))
+        )
+    application_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/NQVBApplication.kt"
+    ).read_text(encoding="utf-8")
+    if (
+        "android.Manifest.permission.DUMP" not in application_source
+        or "ContextCompat.RECEIVER_EXPORTED" not in application_source
+    ):
+        raise AssertionError("Acceptance broadcast receiver must remain Debug-only exported and protected by sender DUMP permission")
+    if (
+        not app_view_warm_snapshot_budget_ready(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)
+        or app_view_warm_snapshot_budget_ready(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.001)
+        or APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS != 4.40
+    ):
+        raise AssertionError("Verified warm second-sample budget must retain the exact 4.40s gate")
 
     previous_private_identity = {
         "ownerKind": "private",
@@ -13507,6 +13698,15 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             or call.args[0].id != "owner_dump"
             or not isinstance(call.args[1], ast.Name)
             or call.args[1].id != "package"
+            or {keyword.arg for keyword in call.keywords} != {"fallback_deadline", "fallback_state"}
+            or any(
+                not isinstance(keyword.value, ast.Name)
+                or keyword.value.id != (
+                    "owner_probe_deadline" if keyword.arg == "fallback_deadline"
+                    else "owner_probe_fallback_state"
+                )
+                for keyword in call.keywords
+            )
             for call in owner_calls
         ):
             violations.append("foreground-owner-must-bind-fresh-activity-dump")
@@ -13622,7 +13822,7 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         if "readiness = {\n            \"pid\": previous_identity[\"pid\"]" in candidate:
             violations.append("never-synthesize-current-readiness-from-previous-tree")
         if (
-            candidate.find("_app_view_foreground_owner(owner_dump, package)")
+            candidate.find("_app_view_foreground_owner(owner_dump, package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)")
             >= candidate.find("_app_view_snapshot_identity_matches_readiness(")
             or candidate.find("_app_view_snapshot_identity_matches_readiness(")
             >= candidate.find('request_id = "nqv-view-"')
@@ -13638,8 +13838,8 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             + repr(warm_owner_violations)
         )
     removed_foreground_owner_mutation = normal_snapshot_member.replace(
-        "_app_view_foreground_owner(owner_dump, package)",
-        "_app_view_foreground_owner('', package)",
+        "_app_view_foreground_owner(owner_dump, package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)",
+        "_app_view_foreground_owner('', package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)",
         1,
     )
     if "foreground-owner-must-bind-fresh-activity-dump" not in warm_owner_revalidation_violations(
@@ -16664,8 +16864,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
         try:
             broadcast = run_bounded(
-                ("shell", "am", "broadcast", "-a", action, "-p", "vn.nongquangvinh.nqvbrowser",
-                 "--es", "requestId", request_id),
+                _debug_broadcast_args(action, request_id),
                 2.8, "broadcast-attempt-" + str(attempt),
             )
         except BoundedAdbCommandTimeout as error:
@@ -18142,7 +18341,7 @@ def menu_unknown_observation_signature(root):
 
 
 def menu_closed_evidence_signature(root, app_owned_verified=False):
-    """Fingerprint only stable native evidence; transient WebView DOM is not menu state."""
+    """Fingerprint stable native closure evidence and the exact app process/Activity owner."""
     if menu_title_only_transition(root):
         return None
     nodes = menu_observation_nodes(root)
@@ -18153,6 +18352,20 @@ def menu_closed_evidence_signature(root, app_owned_verified=False):
             "clickable", "bounds", "scrollable",
         )
         return tuple((key, node.attrib.get(key, "")) for key in keys)
+
+    owner_signature = None
+    if app_owned_verified and root.attrib.get("source") == "app-native-view-plus-webview-dom":
+        owner = _verified_app_owned_snapshot_identity(root)
+        if owner is None:
+            return None
+        owner_signature = tuple(
+            owner[key] for key in (
+                "ownerKind", "activity", "processName", "pid",
+                "processInstanceId", "activityInstanceId", "receiverInstanceId",
+                "receiverThread", "applicationOnCreateElapsedRealtimeMs",
+                "receiverReadyElapsedRealtimeMs", "activityLifecycleElapsedRealtimeMs",
+            )
+        )
 
     visible_buttons = tuple(
         stable_node_fields(node)
@@ -18171,19 +18384,17 @@ def menu_closed_evidence_signature(root, app_owned_verified=False):
         )
     )
     if visible_buttons and menu_button_is_visible(root):
-        return ("visible-menu-button", visible_buttons)
+        return ("visible-menu-button", owner_signature, visible_buttons)
 
-    if (
-        app_owned_verified
-        and root.attrib.get("source") == "app-native-view-plus-webview-dom"
-    ):
+    if app_owned_verified and owner_signature is not None:
         native_tree = tuple(
             (node.attrib.get("source", ""), node.tag, stable_node_fields(node))
             for node in nodes
         )
         if native_tree:
-            return ("verified-app-owned-native-tree", native_tree)
+            return ("verified-app-owned-native-tree", owner_signature, native_tree)
     return None
+
 
 def _menu_state_absolute_deadline(requested_deadline=None):
     """Clamp menu observations to the existing section and suite deadlines."""
@@ -18531,6 +18742,53 @@ def _test_menu_state_observation_hierarchy_fixtures():
         raise AssertionError("One closed snapshot was accepted without stability")
     if closed_tracker.observe(menu_state_observation(closed_root), closed_signature) != "closed":
         raise AssertionError("Two identical positive closed snapshots did not confirm closure")
+
+    def verified_closed_root(activity_instance, process_instance, request_nonce):
+        root = ET.Element("hierarchy", {
+            "source": "app-native-view-plus-webview-dom",
+            "snapshot-request-id": request_nonce,
+            "snapshot-receipt-request-id": request_nonce,
+            "activity": "PrivateActivity",
+            "activity-instance-id": str(activity_instance),
+            "process-id": "5678",
+            "process-name": "vn.nongquangvinh.nqvbrowser:private",
+            "process-instance-id": process_instance,
+            "activity-resumed": "true",
+            "activity-foreground": "true",
+            "receiver-pid": "5678",
+            "receiver-process-instance-id": process_instance,
+            "receiver-instance-id": "4321",
+            "receiver-activity-instance-id": str(activity_instance),
+            "receiver-application-start-elapsed-realtime-ms": "100",
+            "receiver-ready-elapsed-realtime-ms": "110",
+            "receiver-activity-lifecycle-elapsed-realtime-ms": "120",
+        })
+        ET.SubElement(root, "node", {
+            "source": "native", "class": "android.widget.FrameLayout",
+            "content-desc": "Menu NQV Browser", "text": "",
+            "visible-to-user": "true", "clickable": "true",
+            "bounds": "[904,2136][1036,2268]", "scrollable": "false",
+        })
+        return root
+
+    owner_closed_a = menu_closed_evidence_signature(
+        verified_closed_root(1234, "private-generation-1", "nqv-view-100"),
+        app_owned_verified=True,
+    )
+    owner_closed_a_second_nonce = menu_closed_evidence_signature(
+        verified_closed_root(1234, "private-generation-1", "nqv-view-200"),
+        app_owned_verified=True,
+    )
+    owner_closed_b = menu_closed_evidence_signature(
+        verified_closed_root(1235, "private-generation-1", "nqv-view-300"),
+        app_owned_verified=True,
+    )
+    if (
+        owner_closed_a is None
+        or owner_closed_a != owner_closed_a_second_nonce
+        or owner_closed_a == owner_closed_b
+    ):
+        raise AssertionError("Stable closed samples must bind the same PID/process/Activity/receiver generation")
 
     partial_tracker = MenuStateObservationTracker()
     partial_states = [partial_tracker.observe("unknown") for _ in range(4)]
@@ -23123,10 +23381,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             break
         request_id = base_request_id + "-a" + str(dispatch_attempt)
         broadcast_timeout = None
-        broadcast_args = (
-            "shell", "am", "broadcast", "-a", receiver_action, "-p", package,
-            "--es", "requestId", request_id,
-        )
+        broadcast_args = _debug_broadcast_args(receiver_action, request_id)
         dispatch_remaining_before_broadcast = dispatch_deadline - time.monotonic()
         broadcast_budget = _navigation_broadcast_command_timeout_seconds(
             dispatch_remaining_before_broadcast
@@ -25156,14 +25411,13 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
         f"hostWaitMs={readiness['hostWaitMs']}",
         flush=True
     )
-    broadcast_output = adb(
-        "shell", "am", "broadcast", "-a", action, "-p", "vn.nongquangvinh.nqvbrowser",
-        "--es", "requestId", request_id,
+    input_broadcast_args = list(_debug_broadcast_args(action, request_id))
+    input_broadcast_args.extend((
         "--es", "target", target,
         "--es", "expectedTabId", expected_tab_id,
         "--es", "valueB64", expected_b64,
-        timeout=12
-    )
+    ))
+    broadcast_output = adb(*input_broadcast_args, timeout=12)
     deadline = time.monotonic() + 12.0
     input_log = ""
     input_match = None
