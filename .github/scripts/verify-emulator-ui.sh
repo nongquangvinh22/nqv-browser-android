@@ -9168,12 +9168,38 @@ def _test_ui_observation_budget_1071():
     gate_violations = menu_snapshot_gate_violations(tap_menu_member)
     if gate_violations:
         raise AssertionError("Menu action must await layout publication before its first UI tree: " + repr(gate_violations))
-    removed_menu_gate = tap_menu_member.replace(
-        "    wait_for_menu_layout_before_snapshot(_menu_state_absolute_deadline())\n",
-        "", 1,
-    )
+    removed_menu_gate_tree = ast.parse(tap_menu_member)
+    removed_menu_gate_functions = [
+        node for node in removed_menu_gate_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "tap_menu_action"
+    ]
+    if len(removed_menu_gate_functions) != 1:
+        raise AssertionError(
+            "Menu layout publication mutation expected exactly one parsed tap_menu_action; "
+            + repr(len(removed_menu_gate_functions))
+        )
+    removed_menu_gate_body = removed_menu_gate_functions[0].body
+    removed_menu_gate_calls = [
+        node for node in removed_menu_gate_body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "wait_for_menu_layout_before_snapshot"
+    ]
+    if len(removed_menu_gate_calls) != 1:
+        raise AssertionError(
+            "Menu layout publication mutation expected exactly one live gate call; "
+            + repr(len(removed_menu_gate_calls))
+        )
+    removed_menu_gate_body.remove(removed_menu_gate_calls[0])
+    removed_menu_gate = ast.unparse(ast.fix_missing_locations(removed_menu_gate_tree))
+    if removed_menu_gate == tap_menu_member:
+        raise AssertionError("Removing the menu layout publication gate did not mutate the live AST")
     if "exact-menu-layout-gate-and-first-snapshot" not in menu_snapshot_gate_violations(removed_menu_gate):
-        raise AssertionError("Removing the menu layout publication gate escaped its AST mutation")
+        raise AssertionError(
+            "Removing the menu layout publication gate escaped its AST-scoped mutation: "
+            + repr(menu_snapshot_gate_violations(removed_menu_gate))
+        )
 
     ui_tree_gate_token = "wait_for_menu_layout_before_snapshot(observation_deadline)"
     ui_tree_transition_token = "observation_route = menu_transition_observation_plan("
