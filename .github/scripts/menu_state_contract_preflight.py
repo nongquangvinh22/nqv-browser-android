@@ -1125,6 +1125,129 @@ def contract(source: str) -> tuple[str, ...]:
         for node in ast.walk(destination_wait)
     ):
         return ("menu-destination-fixed-sleep-forbidden",)
+
+    # A second menu snapshot must fit its full broadcast+receipt pair inside the
+    # already budgeted 500ms window. Do not split it into two 250ms adb clients:
+    # per-process startup overhead can consume one whole slice before broadcast.
+    warm_dispatch_guards = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.If) and named(node.test, "warm_snapshot")
+        and any(
+            isinstance(child, ast.Assign)
+            and any(named(target, "warm_dispatch_result") for target in child.targets)
+            for statement in node.body for child in ast.walk(statement)
+        )
+    ]
+    if len(warm_dispatch_guards) != 1:
+        return ("menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",)
+    warm_body = warm_dispatch_guards[0].body
+    warm_calls = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")
+    ]
+    expected_warm_argv = ast.parse(
+        '["shell", "sh", "-c", warm_snapshot_command]', mode="eval"
+    ).body
+    warm_call_valid = (
+        len(warm_calls) == 1
+        and len(warm_calls[0].args) == 1
+        and ast.dump(warm_calls[0].args[0], include_attributes=False)
+            == ast.dump(expected_warm_argv, include_attributes=False)
+    )
+    warm_timeouts = [
+        keyword.value for call in warm_calls for keyword in call.keywords
+        if keyword.arg == "timeout"
+    ]
+    expected_warm_timeout = ast.parse(
+        "min(APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS, dispatch_remaining)",
+        mode="eval",
+    ).body
+    warm_timeout_valid = (
+        len(warm_timeouts) == 1
+        and ast.dump(warm_timeouts[0], include_attributes=False)
+            == ast.dump(expected_warm_timeout, include_attributes=False)
+    )
+    warm_result_flags = {
+        keyword.arg: keyword.value for call in warm_calls for keyword in call.keywords
+    }
+    warm_flags_valid = (
+        len(warm_calls) == 1
+        and len(warm_result_flags) == 3
+        and isinstance(warm_result_flags.get("check"), ast.Constant)
+        and warm_result_flags["check"].value is False
+        and isinstance(warm_result_flags.get("return_result"), ast.Constant)
+        and warm_result_flags["return_result"].value is True
+    )
+    warm_command_assignments = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and named(node.targets[0], "warm_snapshot_command")
+    ]
+    warm_command_constants = {
+        node.value for node in ast.walk(warm_command_assignments[0].value)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    } if len(warm_command_assignments) == 1 else set()
+    warm_command_names = {
+        node.id for node in ast.walk(warm_command_assignments[0].value)
+        if isinstance(node, ast.Name)
+    } if len(warm_command_assignments) == 1 else set()
+    required_warm_command_parts = {
+        "am broadcast -a ", " -p ", " --es requestId ",
+        "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; ",
+        "run-as ", " cat ",
+    }
+    warm_command_valid = (
+        len(warm_command_assignments) == 1
+        and required_warm_command_parts.issubset(warm_command_constants)
+        and {"action", "package", "request_id", "receipt_path"}.issubset(warm_command_names)
+    )
+    separator_assignments = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and named(node.targets[0], "receipt_separator")
+        and isinstance(node.value, ast.Constant)
+        and node.value.value == "\n__NQV_WARM_UI_TREE_RECEIPT__\n"
+    ]
+    separator_find_calls = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and named(node.func.value, "combined_output") and node.func.attr == "find"
+        and len(node.args) == 1 and named(node.args[0], "receipt_separator")
+    ]
+    expected_broadcast_slice = ast.parse(
+        "broadcast_output = combined_output[:separator_position]", mode="exec"
+    ).body[0]
+    expected_receipt_slice = ast.parse(
+        "receipt_output = combined_output[separator_position + len(receipt_separator):]",
+        mode="exec",
+    ).body[0]
+    broadcast_slices = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Assign) and any(named(target, "broadcast_output") for target in node.targets)
+    ]
+    receipt_slices = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Assign) and any(named(target, "receipt_output") for target in node.targets)
+    ]
+    split_valid = (
+        len(separator_assignments) == 1
+        and len(separator_find_calls) == 1
+        and len(broadcast_slices) == 1
+        and len(receipt_slices) == 1
+        and ast.dump(broadcast_slices[0], include_attributes=False)
+            == ast.dump(expected_broadcast_slice, include_attributes=False)
+        and ast.dump(receipt_slices[0], include_attributes=False)
+            == ast.dump(expected_receipt_slice, include_attributes=False)
+    )
+    warm_hidden_adb_calls = [
+        node for statement in warm_body for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and named(node.func, "adb")
+    ]
+    if not (
+        warm_call_valid and warm_timeout_valid and warm_flags_valid
+        and warm_command_valid and split_valid and not warm_hidden_adb_calls
+    ):
+        return ("menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",)
     return ()
 
 
@@ -1553,6 +1676,28 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
                 "warm readiness forwarding mutation expected one guarded live readiness read"
             )
         warm_calls[0].func.id = "wait_for_acceptance_channel_ready_removed"
+
+    elif kind == "warm-snapshot-dispatch-budget":
+        warm_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If) and named(node.test, "warm_snapshot")
+            and any(
+                isinstance(child, ast.Assign)
+                and any(named(target, "warm_dispatch_result") for target in child.targets)
+                for statement in node.body for child in ast.walk(statement)
+            )
+        ]
+        calls = [
+            node for statement in warm_guards[0].body for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")
+        ] if len(warm_guards) == 1 else []
+        timeouts = [
+            keyword for call in calls for keyword in call.keywords
+            if keyword.arg == "timeout"
+        ]
+        if len(calls) != 1 or len(timeouts) != 1:
+            raise AssertionError("warm dispatch-budget mutation expected one combined bounded ADB call")
+        timeouts[0].value = ast.Name(id="dispatch_remaining", ctx=ast.Load())
 
     elif kind == "warm-readiness-identity-fields":
         identity_helper = _function(tree, "_app_view_snapshot_identity_matches_readiness")
@@ -2118,6 +2263,8 @@ def run_embedded_mutation_fixtures(source: str) -> int:
          "menu-warm-snapshot-owner-not-forwarded"),
         ("application_ui_tree_snapshot", "warm-readiness-identity-fields",
          "menu-warm-snapshot-owner-identity-incomplete"),
+        ("application_ui_tree_snapshot", "warm-snapshot-dispatch-budget",
+         "menu-warm-snapshot-dispatch-receipt-reserve-not-preserved"),
         ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
         ("scroll_menu_until_visible", "duplicate-target",
@@ -2139,9 +2286,9 @@ def run_embedded_mutation_fixtures(source: str) -> int:
         ("_scroll_progress_update", "progress-signature-target",
          "menu-scroll-progress-signature-mismatch"),
     )
-    if len(mutations) != 31:
+    if len(mutations) != 32:
         raise AssertionError(
-            "embedded menu AST mutation matrix must remain exactly 31: "
+            "embedded menu AST mutation matrix must remain exactly 32: "
             + str(len(mutations))
         )
     for function_name, kind, expected_reason in mutations:
@@ -2193,6 +2340,11 @@ def run_embedded_mutation_fixtures(source: str) -> int:
         if not any(reason.startswith(expected) for reason in observed):
             raise AssertionError(label + " escaped the menu helper binding contract; observed=" + repr(observed))
 
+    print(
+        "[menu-embedded-mutations] PASS AST-mutations="
+        + str(len(mutations)) + "/32 warm-dispatch-receipt-reserve=500ms",
+        flush=True,
+    )
     return len(mutations)
 
 

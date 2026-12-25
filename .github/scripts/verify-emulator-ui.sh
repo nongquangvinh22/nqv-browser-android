@@ -345,6 +345,7 @@ from ui_observation_recovery import (
     APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
     APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,
     APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS,
+    APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS,
     app_view_snapshot_retry_dispatch_timeout,
     app_view_snapshot_retry_receipt_timeout,
     app_view_snapshot_start_stall_retry_allowed,
@@ -6057,54 +6058,53 @@ def application_ui_tree_snapshot(
     cache_path = "cache/" + filename
     receipt_path = "cache/nqv-ui-tree-dispatch-" + request_id + ".json"
     if warm_snapshot:
-        # A warm menu poll has already proven the owner generation. Bound the
-        # fresh nonce broadcast+receipt pair to its explicit 500ms reserve.
+        # Reuse only the verified owner generation, but keep the new nonce,
+        # broadcast and receipt read in one ADB shell process. The pair shares
+        # the pre-existing 500ms reserve; neither command gets a separate cap.
         dispatch_remaining = deadline - time.monotonic()
         if dispatch_remaining <= 0.05:
             raise UiObservationUnavailableError(
-                "warm app-view snapshot lost its bounded dispatch reserve before broadcast"
+                "warm app-view snapshot lost its bounded dispatch/receipt reserve"
             )
-        dispatch_result = bounded_adb_command(
-            [
-                "shell", "am", "broadcast", "-a", action, "-p", package,
-                "--es", "requestId", request_id,
-            ],
-            timeout=min(0.25, dispatch_remaining),
+        if not re.fullmatch(r"nqv-view-[0-9]+", request_id):
+            raise RuntimeError("warm app-view snapshot requestId is not a safe shell token")
+        receipt_separator = "\n__NQV_WARM_UI_TREE_RECEIPT__\n"
+        warm_snapshot_command = (
+            "am broadcast -a " + action + " -p " + package
+            + " --es requestId " + request_id
+            + "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; "
+            + "run-as " + package + " cat " + receipt_path
+        )
+        warm_dispatch_result = bounded_adb_command(
+            ["shell", "sh", "-c", warm_snapshot_command],
+            timeout=min(APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS, dispatch_remaining),
             check=False,
             return_result=True,
         )
-        broadcast_output = (
-            dispatch_result.stdout
-            if isinstance(dispatch_result.stdout, str) else ""
+        combined_output = (
+            warm_dispatch_result.stdout
+            if isinstance(warm_dispatch_result.stdout, str) else ""
         )
+        separator_position = combined_output.find(receipt_separator)
+        if separator_position < 0:
+            raise UiObservationUnavailableError(
+                "warm app-view snapshot broadcast/receipt separator was not published"
+            )
+        broadcast_output = combined_output[:separator_position]
+        receipt_output = combined_output[
+            separator_position + len(receipt_separator):
+        ]
     else:
         broadcast_output = adb(
             "shell", "am", "broadcast", "-a", action, "-p", package,
             "--es", "requestId", request_id, timeout=3.0, check=False
         )
-    result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast_output)
-    result_code = int(result_match.group(1)) if result_match else None
-    if warm_snapshot:
-        receipt_remaining = deadline - time.monotonic()
-        if receipt_remaining <= 0.05:
-            raise UiObservationUnavailableError(
-                "warm app-view snapshot lost its bounded receipt-read reserve"
-            )
-        receipt_result = bounded_adb_command(
-            ["shell", "run-as", package, "cat", receipt_path],
-            timeout=min(0.25, receipt_remaining),
-            check=False,
-            return_result=True,
-        )
-        receipt_output = (
-            receipt_result.stdout
-            if isinstance(receipt_result.stdout, str) else ""
-        )
-    else:
         receipt_output = adb(
             "shell", "run-as", package, "cat", receipt_path,
             timeout=1.5, check=False
         )
+    result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast_output)
+    result_code = int(result_match.group(1)) if result_match else None
     receipt = None
     try:
         candidate_receipt = json.loads(receipt_output)

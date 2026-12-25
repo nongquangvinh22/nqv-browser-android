@@ -1514,6 +1514,13 @@ jobs:
               "observation_deadline=menu_deadline",
               "from menu_state_contract_preflight import (",
               "run_embedded_mutation_fixtures(embedded_source)",
+
+
+              "APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS",
+              "warm_snapshot_command = (",
+              "__NQV_WARM_UI_TREE_RECEIPT__",
+              "timeout=min(APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS, dispatch_remaining)",
+
               "run_live_scroll_menu_target_fixture(embedded_source)",
               "scroll-provider-deadline-forwarding=PASS; ",
               "scroll-deadline-mutations=2/2; snapshot-handoff-mutations=4/4; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
