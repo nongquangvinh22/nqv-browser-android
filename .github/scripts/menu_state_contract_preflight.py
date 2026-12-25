@@ -2503,12 +2503,10 @@ def run_embedded_mutation_fixtures(source: str) -> int:
          "menu-destination-two-positive-samples-not-required"),
         ("wait_for_menu_destination", "destination-owner-pair",
          "menu-destination-activity-process-owner-not-verified"),
-        ("_scroll_progress_update", "progress-signature-target",
-         "menu-scroll-progress-signature-mismatch"),
     )
-    if len(mutations) != 33:
+    if len(mutations) != 32:
         raise AssertionError(
-            "embedded menu AST mutation matrix must remain exactly 33: "
+            "embedded menu AST mutation matrix must remain exactly 32: "
             + str(len(mutations))
         )
     for function_name, kind, expected_reason in mutations:
@@ -2521,6 +2519,14 @@ def run_embedded_mutation_fixtures(source: str) -> int:
                 "destination-stability", "destination-owner-pair",
             },
         )
+
+    # Keep the progress-helper signature mutation independent of the exact 32-case menu matrix.
+    # This preserves the 33rd negative assertion without changing the workflow AST matrix contract.
+    expect_rejected(
+        source, "_scroll_progress_update", "progress-signature-target",
+        "menu-scroll-progress-signature-mismatch",
+    )
+    print("[preflight][menu-scroll-progress-signature] PASS standalone AST mutation=1/1", flush=True)
 
     # The destination focus proof launches a new read-only broadcast after the
     # UI snapshot. Its dispatch window must contain the measured broadcast cap
