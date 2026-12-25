@@ -9756,10 +9756,11 @@ def _test_ui_observation_budget_1071():
         validate_route(cold_routes[0], "deadline - time.monotonic()")
 
     def require_fallback_budget_dispatch_contract(actual):
-        """Bind the selected cold/warm policy and shared fail-closed gate to the live snapshot call."""
+        """Bind all live ui_tree deadline routes to the cold, warm and dispatch-only budgets."""
         reason = (
-            "ui_tree must enforce the cold 5.00s owner/marker gate or the verified "
-            "warm-snapshot gate before starting the app-owned fallback"
+            "ui_tree must preserve cold=5.50s route reserve (5.00s owner/marker predicate + "
+            "0.50s cushion), warm=4.40s verified-owner reserve, and 4.20s "
+            "absolute-deadline dispatch-only floor before app-owned fallback"
         )
         tree = parse_live_member(actual, "app-view fallback route selection")
         assignments = [
@@ -9773,7 +9774,14 @@ def _test_ui_observation_budget_1071():
         if len(assignments) != 1 or not isinstance(assignments[0].value, ast.IfExp):
             raise AssertionError(reason)
         route = assignments[0].value
-        expected_route = ast.parse(
+        expected_deadline_route = ast.parse(
+            "observation_deadline is not None", mode="eval"
+        ).body
+        expected_dispatch = ast.parse(
+            "fallback_remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+            mode="eval",
+        ).body
+        expected_warm_route = ast.parse(
             'observation_route == "app-view-warm"', mode="eval"
         ).body
         expected_warm = ast.parse(
@@ -9782,15 +9790,35 @@ def _test_ui_observation_budget_1071():
         expected_cold = ast.parse(
             "app_view_fallback_budget_ready(fallback_remaining)", mode="eval"
         ).body
+        regular_route = route.orelse
         if (
             ast.dump(route.test, include_attributes=False)
-                != ast.dump(expected_route, include_attributes=False)
+                != ast.dump(expected_deadline_route, include_attributes=False)
             or ast.dump(route.body, include_attributes=False)
+                != ast.dump(expected_dispatch, include_attributes=False)
+            or not isinstance(regular_route, ast.IfExp)
+            or ast.dump(regular_route.test, include_attributes=False)
+                != ast.dump(expected_warm_route, include_attributes=False)
+            or ast.dump(regular_route.body, include_attributes=False)
                 != ast.dump(expected_warm, include_attributes=False)
-            or ast.dump(route.orelse, include_attributes=False)
+            or ast.dump(regular_route.orelse, include_attributes=False)
                 != ast.dump(expected_cold, include_attributes=False)
         ):
             raise AssertionError(reason)
+        exact_thresholds = (
+            ("cold direct route", APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS, 5.50),
+            ("owner/marker helper floor", APP_VIEW_FALLBACK_MINIMUM_SECONDS, 5.00),
+            ("independent marker window", APP_VIEW_MARKER_READ_MINIMUM_SECONDS, 2.75),
+            ("verified warm snapshot", APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS, 4.40),
+            ("warm/absolute-deadline dispatch", APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS, 4.20),
+        )
+        incorrect = [
+            (name, actual_value, expected_value)
+            for name, actual_value, expected_value in exact_thresholds
+            if abs(actual_value - expected_value) > 0.001
+        ]
+        if incorrect:
+            raise AssertionError(reason + "; threshold drift=" + repr(incorrect))
         expected_guard = ast.parse("not fallback_budget_ready", mode="eval").body
         guards = [
             node for node in ast.walk(tree)
@@ -9852,8 +9880,11 @@ def _test_ui_observation_budget_1071():
             if isinstance(node, ast.If)
             and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
         ]
-        if len(matches) != 1:
-            raise AssertionError("app-view fallback must fail closed below its 5.00s minimum")
+        if len(matches) != 1 or abs(APP_VIEW_FALLBACK_MINIMUM_SECONDS - 5.00) > 0.001:
+            raise AssertionError(
+                "app-view owner/marker predicate must retain its exact 5.00s minimum "
+                "and separate 2.75s marker reserve; the cold route itself remains 5.50s"
+            )
 
     def require_marker_minimum_contract(actual):
         tree = parse_live_member(actual, "app-view marker policy")
@@ -11987,12 +12018,11 @@ def _test_ui_observation_budget_1071():
         mutated_fallback_gate,
         require_fallback_budget_dispatch_contract,
         "Fallback gate",
-        "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
+        "ui_tree must preserve cold=5.50s route reserve (5.00s owner/marker predicate + 0.50s cushion), warm=4.40s verified-owner reserve, and 4.20s absolute-deadline dispatch-only floor before app-owned fallback",
     )
 
-    # Mutations 8a-8b: neither branch may be substituted for the other. The
-    # warm path requires the verified prior owner; the cold path requires the
-    # complete owner-probe/marker window.
+    # Mutations 8a-8c: the verified warm route, transition dispatch-only route,
+    # and cold owner/marker route must remain three distinct deadline policies.
     mutated_warm_route = mutate_exactly_once(
         ui_tree_member,
         "app_view_warm_snapshot_budget_ready(fallback_remaining)",
@@ -12003,7 +12033,7 @@ def _test_ui_observation_budget_1071():
         mutated_warm_route,
         require_fallback_budget_dispatch_contract,
         "Warm fallback route",
-        "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
+        "ui_tree must preserve cold=5.50s route reserve (5.00s owner/marker predicate + 0.50s cushion), warm=4.40s verified-owner reserve, and 4.20s absolute-deadline dispatch-only floor before app-owned fallback",
     )
     mutated_cold_route = mutate_exactly_once(
         ui_tree_member,
@@ -12015,7 +12045,22 @@ def _test_ui_observation_budget_1071():
         mutated_cold_route,
         require_fallback_budget_dispatch_contract,
         "Cold fallback route",
-        "ui_tree must enforce the cold 5.00s owner/marker gate or the verified warm-snapshot gate before starting the app-owned fallback",
+        "ui_tree must preserve cold=5.50s route reserve (5.00s owner/marker predicate + 0.50s cushion), warm=4.40s verified-owner reserve, and 4.20s absolute-deadline dispatch-only floor before app-owned fallback",
+    )
+
+    # Mutation 8c: weakening the transition dispatch floor must fail the live AST contract.
+    mutated_transition_dispatch_floor = mutate_exactly_once(
+        ui_tree_member,
+        "fallback_remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "fallback_remaining >= 4.0",
+        "Absolute-deadline dispatch floor",
+    )
+    require_mutation_rejected_by(
+        mutated_transition_dispatch_floor,
+        require_fallback_budget_dispatch_contract,
+        "Absolute-deadline dispatch floor",
+        "ui_tree must preserve cold=5.50s route reserve (5.00s owner/marker predicate + "
+        "0.50s cushion), warm=4.40s verified-owner reserve, and 4.20s absolute-deadline dispatch-only floor before app-owned fallback",
     )
 
     # Mutations 9-10: independently remove the warm and cold route marker gates.
