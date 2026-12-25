@@ -1357,18 +1357,80 @@ def contract(source: str) -> tuple[str, ...]:
     ):
         return ("menu-debug-broadcast-invalid-options",)
     broadcast_callers = {
+        # Count effective production dispatch paths, not only syntactically direct
+        # calls: the warm app-view path delegates through its one-shell builder,
+        # while cold and HWUI-retry paths call the argv helper directly.
         "application_ui_tree_snapshot": 3,
         "visual_application_ui_tree_snapshot": 1,
         "request_app_navigation_snapshot": 1,
         "set_focused_browser_input_exact": 1,
     }
-    for caller_name, minimum_calls in broadcast_callers.items():
+    for caller_name, expected_paths in broadcast_callers.items():
         caller = defs.get(caller_name)
-        helper_calls = [
+        direct_helper_calls = [
             node for node in ast.walk(caller)
             if isinstance(node, ast.Call) and named(node.func, "_debug_broadcast_args")
         ] if caller is not None else []
-        if len(helper_calls) < minimum_calls:
+        effective_paths = len(direct_helper_calls)
+        if caller_name == "application_ui_tree_snapshot":
+            warm_builder_calls = [
+                node for node in ast.walk(caller)
+                if isinstance(node, ast.Call)
+                and named(node.func, "_warm_app_view_snapshot_command_args")
+            ] if caller is not None else []
+            warm_builder = defs.get("_warm_app_view_snapshot_command_args")
+            warm_builder_broadcast_calls = [
+                node for node in ast.walk(warm_builder)
+                if isinstance(node, ast.Call) and named(node.func, "_debug_broadcast_args")
+            ] if warm_builder is not None else []
+            warm_builder_assignments = [
+                node for node in ast.walk(caller)
+                if isinstance(node, ast.Assign)
+                and any(named(target, "warm_snapshot_command_args") for target in node.targets)
+            ] if caller is not None else []
+            warm_snapshot_guards = [
+                node for node in ast.walk(caller)
+                if isinstance(node, ast.If) and named(node.test, "warm_snapshot")
+            ] if caller is not None else []
+            expected_warm_builder_call = ast.parse(
+                "_warm_app_view_snapshot_command_args(action, request_id, package, receipt_path)",
+                mode="eval",
+            ).body
+            expected_warm_builder_broadcast = ast.parse(
+                "_debug_broadcast_args(action, request_id)", mode="eval"
+            ).body
+            warm_builder_returns = [
+                node.value for node in ast.walk(warm_builder)
+                if isinstance(node, ast.Return) and node.value is not None
+            ] if warm_builder is not None else []
+            expected_warm_builder_return = ast.parse(
+                '("shell", command)', mode="eval"
+            ).body
+            builder_assignment_valid = (
+                len(warm_builder_assignments) == 1
+                and len(warm_builder_calls) == 1
+                and ast.dump(warm_builder_assignments[0].value, include_attributes=False)
+                    == ast.dump(expected_warm_builder_call, include_attributes=False)
+                and len(warm_snapshot_guards) == 1
+                and any(
+                    child is warm_builder_assignments[0]
+                    for statement in warm_snapshot_guards[0].body
+                    for child in ast.walk(statement)
+                )
+            )
+            if (
+                len(direct_helper_calls) != 2
+                or not builder_assignment_valid
+                or len(warm_builder_broadcast_calls) != 1
+                or ast.dump(warm_builder_broadcast_calls[0], include_attributes=False)
+                    != ast.dump(expected_warm_builder_broadcast, include_attributes=False)
+                or len(warm_builder_returns) != 1
+                or ast.dump(warm_builder_returns[0], include_attributes=False)
+                    != ast.dump(expected_warm_builder_return, include_attributes=False)
+            ):
+                return ("menu-debug-broadcast-callsite-missing:" + caller_name,)
+            effective_paths += len(warm_builder_calls)
+        if effective_paths != expected_paths:
             return ("menu-debug-broadcast-callsite-missing:" + caller_name,)
 
     # A second menu snapshot must fit its full broadcast+receipt pair inside the
@@ -3020,9 +3082,57 @@ def run_embedded_mutation_fixtures(source: str) -> int:
                 "Removing the action+nonce broadcast helper escaped its callsite mutation: "
                 + caller_name + "; observed=" + repr(observed)
             )
+    def remove_warm_snapshot_builder_from_application_snapshot():
+        mutation_tree = ast.parse(source)
+        caller = _function(mutation_tree, "application_ui_tree_snapshot")
+        calls = [
+            node for node in ast.walk(caller)
+            if isinstance(node, ast.Call)
+            and named(node.func, "_warm_app_view_snapshot_command_args")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("warm-builder callsite mutation expected one delegated app-view path")
+        calls[0].func = ast.Name(
+            id="_warm_app_view_snapshot_command_args_removed", ctx=ast.Load()
+        )
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    def remove_debug_broadcast_from_warm_builder():
+        mutation_tree = ast.parse(source)
+        builder = _function(mutation_tree, "_warm_app_view_snapshot_command_args")
+        calls = [
+            node for node in ast.walk(builder)
+            if isinstance(node, ast.Call) and named(node.func, "_debug_broadcast_args")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("warm-builder nested broadcast mutation expected one action+nonce call")
+        calls[0].func = ast.Name(id="_debug_broadcast_args_removed", ctx=ast.Load())
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    delegated_mutations = (
+        (
+            "warm-builder-caller",
+            remove_warm_snapshot_builder_from_application_snapshot(),
+        ),
+        (
+            "warm-builder-broadcast",
+            remove_debug_broadcast_from_warm_builder(),
+        ),
+    )
+    for mutation_name, mutated_source in delegated_mutations:
+        observed = contract(mutated_source)
+        expected = "menu-debug-broadcast-callsite-missing:application_ui_tree_snapshot"
+        if expected not in observed:
+            raise AssertionError(
+                "Removing the delegated warm app-view broadcast escaped its callsite mutation: "
+                + mutation_name + "; observed=" + repr(observed)
+            )
     print(
         "[preflight][menu-debug-broadcast-options] PASS invalid -p/--receiver-permission=REJECTED; "
-        "production dynamic receiver callsites=4/4",
+        "production dynamic receiver callsites=4/4; app-view paths=3/3 (2 direct + 1 warm adapter); "
+        "delegated warm mutations=2/2",
         flush=True,
     )
 
