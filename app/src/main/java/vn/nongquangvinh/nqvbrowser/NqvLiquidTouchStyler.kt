@@ -92,9 +92,9 @@ internal object NqvLiquidTouchStyler {
             }
             if (view !== excluded && view is LiquidGlassView) {
                 view.glassTint = if (view is NqvQweaTouchContainer) {
-                    if (dark) Color.argb(28, 47, 62, 91) else Color.argb(28, 255, 255, 255)
+                    if (dark) Color.argb(28, 48, 48, 52) else Color.argb(28, 255, 255, 255)
                 } else {
-                    if (dark) Color.argb(26, 47, 62, 91) else Color.argb(22, 255, 255, 255)
+                    if (dark) Color.argb(26, 48, 48, 52) else Color.argb(22, 255, 255, 255)
                 }
                 view.invalidate()
             }
@@ -302,15 +302,15 @@ internal object NqvLiquidTouchStyler {
         return GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             if (dark) intArrayOf(
-                Color.argb(128, 72, 88, 118),
-                Color.argb(92, 34, 47, 70)
+                Color.argb(128, 62, 62, 66),
+                Color.argb(92, 30, 30, 34)
             ) else intArrayOf(
                 Color.argb(126, 255, 255, 255),
-                Color.argb(86, 231, 241, 255)
+                Color.argb(86, 232, 233, 236)
             )
         ).apply {
             setStroke(dp(context, 1f), if (dark) {
-                Color.argb(220, 220, 232, 255)
+                Color.argb(220, 226, 228, 232)
             } else {
                 Color.argb(224, 255, 255, 255)
             })
@@ -349,7 +349,7 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
         glassTint = if (
             context.getSharedPreferences("nqv_browser", Context.MODE_PRIVATE)
                 .getBoolean("dark_glass_enabled", false)
-        ) Color.argb(28, 47, 62, 91) else Color.argb(28, 255, 255, 255)
+        ) Color.argb(28, 48, 48, 52) else Color.argb(28, 255, 255, 255)
         globalDownsampleFactor = 0.62f
         isClickable = true
         isFocusable = true
@@ -528,7 +528,7 @@ private class NqvTouchHaloDrawable(private val density: Float) : Drawable() {
             touchX, touchY, radius,
             intArrayOf(
                 withAlpha(Color.WHITE, (0.25f * strength).coerceIn(0f, 1f)),
-                withAlpha(Color.rgb(196, 239, 220), 0.11f * strength),
+                withAlpha(Color.rgb(244, 245, 247), 0.11f * strength),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0f, 0.48f, 1f),
@@ -549,7 +549,7 @@ private class NqvTouchHaloDrawable(private val density: Float) : Drawable() {
         paint.color = withAlpha(Color.WHITE, 0.46f * strength)
         canvas.drawOval(lens, paint)
         paint.strokeWidth = max(1f, density * 0.55f)
-        paint.color = withAlpha(Color.rgb(171, 226, 202), 0.30f * strength)
+        paint.color = withAlpha(Color.rgb(232, 234, 238), 0.30f * strength)
         canvas.drawArc(lens, 198f, 116f, false, paint)
 
         paint.style = Paint.Style.FILL

@@ -2569,6 +2569,7 @@ def run_embedded_mutation_fixtures(source: str) -> int:
 def run_live_scroll_menu_target_fixture(source: str) -> None:
     """Execute the real scroll_menu_until_visible function with a measured, visible target."""
     tree = ast.parse(source)
+    stamp_function = _function(tree, "_stamp_menu_snapshot_timing")
     function = _function(tree, "scroll_menu_until_visible")
     root = ET.fromstring("<hierarchy><node text='Cài đặt' /></hierarchy>")
 
@@ -2635,7 +2636,9 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         "record_ui_observation_progress": progress_calls.append,
         "out": output,
     }
-    module = ast.Module(body=[function], type_ignores=[])
+    # Compile both production functions from this same AST: the live scroll
+    # path calls the real timing stamper before passing its snapshot to policy.
+    module = ast.Module(body=[stamp_function, function], type_ignores=[])
     ast.fix_missing_locations(module)
     exec(compile(module, "<live-scroll-menu-target-fixture>", "exec"), namespace, namespace)
     actual = namespace["scroll_menu_until_visible"](
@@ -2647,6 +2650,18 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
             "live scroll menu target fixture mismatch; actual=" + repr(actual)
             + "; expected=(fresh exact Cài đặt target, original root)"
             + "; waitCalls=" + repr(wait_calls)
+        )
+    required_timing_attributes = {
+        "menu-snapshot-started-monotonic",
+        "menu-snapshot-completed-monotonic",
+        "menu-snapshot-duration-ms",
+        "menu-snapshot-started-unix-ms",
+        "menu-snapshot-completed-unix-ms",
+    }
+    if not required_timing_attributes.issubset(root.attrib):
+        raise AssertionError(
+            "live timing stamper did not annotate the exact snapshot root: "
+            + repr(root.attrib)
         )
     if (
         wait_calls[0]["initial_root"] is not root
