@@ -9908,6 +9908,11 @@ def _test_ui_observation_budget_1071():
                 "one-shot grace required budget must sum attempt, fallback, and cushion operands"
             )
 
+    fallback_minimum_reason = (
+        "app-view owner/marker predicate must retain its exact 5.00s minimum "
+        "and separate 2.75s marker reserve; the cold route itself remains 5.50s"
+    )
+
     def require_fallback_minimum_contract(actual):
         tree = parse_live_member(actual, "app-view fallback policy")
         expected = ast.parse(
@@ -9920,10 +9925,7 @@ def _test_ui_observation_budget_1071():
             and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
         ]
         if len(matches) != 1 or abs(APP_VIEW_FALLBACK_MINIMUM_SECONDS - 5.00) > 0.001:
-            raise AssertionError(
-                "app-view owner/marker predicate must retain its exact 5.00s minimum "
-                "and separate 2.75s marker reserve; the cold route itself remains 5.50s"
-            )
+            raise AssertionError(fallback_minimum_reason)
 
     def require_marker_minimum_contract(actual):
         tree = parse_live_member(actual, "app-view marker policy")
@@ -12090,7 +12092,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_fallback_minimum, require_fallback_minimum_contract,
         "Fallback minimum",
-        "app-view fallback must fail closed below its 5.00s minimum",
+        fallback_minimum_reason,
     )
 
     # Mutation 8: bypass the caller's complete fallback-budget gate.
@@ -13208,6 +13210,10 @@ def _test_ui_observation_budget_1071():
         "Cold fallback route",
         "Warm marker gate",
         "Cold marker gate",
+        "Warm marker deadline binding",
+        "Cold marker deadline binding",
+        "Warm owner match guard",
+        "Warm owner mismatch fail-closed guard",
         "Marker minimum",
         "One-shot grace gate",
         "One-shot grace consumption",
@@ -13266,9 +13272,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 86 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 90 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 86 unique live-source mutations: "
+            "Harness mutation matrix must reject all 90 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
     print("[acceptance][harness-mutation-matrix] PASS mutations=86", flush=True)
