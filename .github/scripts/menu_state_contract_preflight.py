@@ -306,6 +306,63 @@ def contract(source: str) -> tuple[str, ...]:
         and ast.dump(warm_route_calls[0], include_attributes=False)
             == ast.dump(expected_observer_warm_route_call, include_attributes=False)
     )
+    observer_loops = [node for node in observer.body if isinstance(node, ast.While)]
+    if (
+        len(observer_loops) != 1
+        or not isinstance(observer_loops[0].test, ast.Constant)
+        or observer_loops[0].test.value is not True
+    ):
+        return ("menu-snapshot-result-not-classified-before-deadline",)
+    snapshot_attempt_tries = [
+        node for node in ast.walk(observer_loops[0])
+        if isinstance(node, ast.Try)
+        and any(isinstance(call, ast.Call) and named(call.func, "ui_tree")
+                for statement in node.body for call in ast.walk(statement))
+    ]
+    if len(snapshot_attempt_tries) != 1:
+        return ("menu-snapshot-result-not-classified-before-deadline",)
+    snapshot_attempt_try = snapshot_attempt_tries[0]
+    success_continues = [node for node in snapshot_attempt_try.body if isinstance(node, ast.Continue)]
+    success_sleeps = [
+        node for statement in snapshot_attempt_try.body for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and named(node.func.value, "time") and node.func.attr == "sleep"
+    ]
+    exception_sleeps = [
+        node for handler in snapshot_attempt_try.handlers for statement in handler.body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and named(node.func.value, "time") and node.func.attr == "sleep"
+    ]
+    sample_branches = [
+        node for node in observer_loops[0].body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and named(node.test.left, "root")
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.IsNot)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value is None
+    ]
+    sample_sleeps = [
+        node for branch in sample_branches for statement in branch.body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and named(node.func.value, "time") and node.func.attr == "sleep"
+    ]
+    if (
+        len(success_continues) != 1 or success_sleeps
+        or len(exception_sleeps) != 1 or len(sample_sleeps) != 1
+    ):
+        return ("menu-snapshot-result-not-classified-before-deadline",)
+    if (
+        "observationAttempts" not in observer_source
+        or "snapshotRootMetadata" not in observer_source
+        or "snapshot-receipt-json" not in observer_source
+        or "[acceptance][menu-state-transition-evidence][json]" not in observer_source
+        or "for evidence_line in evidence_json.splitlines()" not in observer_source
+    ):
+        return ("menu-deadline-evidence-json-not-logged",)
     observer_identity_checks = [
         node for node in ast.walk(observer)
         if isinstance(node, ast.Call)
@@ -752,7 +809,8 @@ def contract(source: str) -> tuple[str, ...]:
         or "raise UiObservationUnavailableError(" not in observer_source
         or "tracker.observe(last_state, signature)" not in observer_source
         or "menu_transition_deadline_outcome(last_state, stable_state)" not in observer_source
-        or "while time.monotonic() < deadline" not in observer_source
+        or "while True:" not in observer_source
+        or "while time.monotonic() < deadline" in observer_source
     ):
         return ("menu-closed-evidence-not-stabilized-or-partial-deadline-not-honored",)
     ensure = defs["ensure_menu_open"]
@@ -1397,6 +1455,28 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         if len(calls) != 1 or len(keywords) != 1:
             raise AssertionError("title-only AST mutation expected one live classifier keyword")
         keywords[0].value = ast.Constant(False)
+
+    elif kind == "post-snapshot-sleep":
+        attempts = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Try)
+            and any(isinstance(call, ast.Call) and named(call.func, "ui_tree")
+                    for statement in node.body for call in ast.walk(statement))
+        ]
+        if len(attempts) != 1:
+            raise AssertionError("post-snapshot-sleep mutation expected one live snapshot try")
+        continues = [node for node in attempts[0].body if isinstance(node, ast.Continue)]
+        if len(continues) != 1:
+            raise AssertionError("post-snapshot-sleep mutation expected one immediate success continue")
+        index = attempts[0].body.index(continues[0])
+        attempts[0].body.insert(
+            index,
+            ast.Expr(value=ast.Call(
+                func=ast.Attribute(value=ast.Name(id="time", ctx=ast.Load()), attr="sleep", ctx=ast.Load()),
+                args=[ast.Constant(value=0.2)],
+                keywords=[],
+            )),
+        )
 
     elif kind == "owner-source":
         assignments = [node for node in function.body if isinstance(node, ast.Assign)
@@ -2406,6 +2486,8 @@ def run_embedded_mutation_fixtures(source: str) -> int:
          "menu-call-duplicate-parameter-binding:wait_for_menu_observation_until_decisive:target"),
         ("ensure_menu_open", "ensure-deadline-forwarding",
          "menu-ensure-open-poll-deadline-not-forwarded"),
+        ("wait_for_menu_observation_until_decisive", "post-snapshot-sleep",
+         "menu-snapshot-result-not-classified-before-deadline"),
         ("wait_for_menu_observation_until_decisive", "stagnation",
          "menu-unknown-stagnation-guard-missing"),
         ("wait_for_menu_observation_until_decisive", "signature-target-order",
@@ -2421,9 +2503,9 @@ def run_embedded_mutation_fixtures(source: str) -> int:
         ("_scroll_progress_update", "progress-signature-target",
          "menu-scroll-progress-signature-mismatch"),
     )
-    if len(mutations) != 32:
+    if len(mutations) != 33:
         raise AssertionError(
-            "embedded menu AST mutation matrix must remain exactly 32: "
+            "embedded menu AST mutation matrix must remain exactly 33: "
             + str(len(mutations))
         )
     for function_name, kind, expected_reason in mutations:

@@ -6543,6 +6543,14 @@ def application_ui_tree_snapshot(
         "receiver-ready-elapsed-realtime-ms": str(readiness["receiverReadyElapsedRealtimeMs"]),
         "receiver-activity-lifecycle-elapsed-realtime-ms": str(readiness["activityLifecycleElapsedRealtimeMs"]),
         "snapshot-receipt-request-id": str(receipt_validation["requestId"]),
+        "snapshot-receipt-json": json.dumps(receipt or {}, ensure_ascii=False, sort_keys=True),
+        "snapshot-receipt-validation-json": json.dumps(receipt_validation or {}, ensure_ascii=False, sort_keys=True),
+        "snapshot-owner-evidence-json": json.dumps({
+            "ownerKind": owner_kind,
+            "ownerLine": owner_line,
+            "ownerMetadata": metadata,
+            "readiness": readiness,
+        }, ensure_ascii=False, sort_keys=True),
     })
     for item in records:
         if not isinstance(item, dict):
@@ -18198,7 +18206,7 @@ def wait_for_menu_observation_until_decisive(
     expected_state=None,
     initial_error=None,
 ):
-    """Poll fresh snapshots until open, stable-closed, or the original deadline."""
+    """Poll fresh snapshots; classify every returned tree before delay or deadline exit."""
     deadline = _menu_state_absolute_deadline(absolute_deadline)
     if expected_state not in (None, "open", "closed"):
         raise ValueError("expected menu state must be open, closed, or None")
@@ -18215,9 +18223,17 @@ def wait_for_menu_observation_until_decisive(
     last_ui = ""
     last_error = repr(initial_error) if initial_error is not None else ""
     samples = []
+    sample_root = None
+    observation_attempts = []
+    last_snapshot_timing = None
 
-    while time.monotonic() < deadline:
+    # Deliberately do not put the deadline in the while condition. A ui_tree()
+    # call begun before the deadline may return a complete fresh tree at its edge;
+    # that tree is still a real observation and must be classified before exit.
+    while True:
         if root is not None:
+            sampled_at = time.monotonic()
+            sample_root = root
             if _verified_app_owned_snapshot_identity(root) is not None:
                 last_verified_root = root
             else:
@@ -18238,6 +18254,26 @@ def wait_for_menu_observation_until_decisive(
             unknown_stagnation = menu_unknown_stagnation_outcome(tracker.unknown_stagnant_samples)
             last_xml = ET.tostring(root, encoding="unicode")
             last_ui = ui_text(root)
+            snapshot_metadata = dict(root.attrib)
+            if last_snapshot_timing is None and root.attrib.get("menu-snapshot-started-monotonic"):
+                try:
+                    last_snapshot_timing = {
+                        "status": "caller-captured-tree",
+                        "startedAtMonotonic": float(root.attrib["menu-snapshot-started-monotonic"]),
+                        "completedAtMonotonic": float(root.attrib["menu-snapshot-completed-monotonic"]),
+                        "durationMs": float(root.attrib["menu-snapshot-duration-ms"]),
+                        "startedAtUnixMs": int(root.attrib["menu-snapshot-started-unix-ms"]),
+                        "completedAtUnixMs": int(root.attrib["menu-snapshot-completed-unix-ms"]),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    last_snapshot_timing = {
+                        "status": "caller-captured-tree",
+                        "timingMetadataInvalid": True,
+                        "metadata": {
+                            key: value for key, value in root.attrib.items()
+                            if key.startswith("menu-snapshot-")
+                        },
+                    }
             sample = {
                 "sample": len(samples) + 1,
                 "rawState": last_state,
@@ -18245,6 +18281,27 @@ def wait_for_menu_observation_until_decisive(
                 "nodeCount": sum(1 for _ in root.iter("node")),
                 "xmlBytes": len(last_xml.encode("utf-8")),
                 "uiText": last_ui[-1200:],
+                "sampledAtMonotonic": round(sampled_at, 6),
+                "snapshotTiming": last_snapshot_timing,
+                "snapshotRootMetadata": snapshot_metadata,
+                "snapshotNonce": root.attrib.get("snapshot-request-id", ""),
+                "snapshotOwner": {
+                    key: root.attrib.get(key, "")
+                    for key in (
+                        "activity", "activity-instance-id", "process-id", "process-name",
+                        "process-instance-id", "activity-resumed", "activity-foreground",
+                        "receiver-pid", "receiver-process-instance-id", "receiver-instance-id",
+                        "receiver-activity-instance-id",
+                        "receiver-application-start-elapsed-realtime-ms",
+                        "receiver-ready-elapsed-realtime-ms",
+                        "receiver-activity-lifecycle-elapsed-realtime-ms",
+                    )
+                },
+                "snapshotReceipt": {
+                    "requestId": root.attrib.get("snapshot-receipt-request-id", ""),
+                    "receiptJson": root.attrib.get("snapshot-receipt-json", ""),
+                    "validationJson": root.attrib.get("snapshot-receipt-validation-json", ""),
+                },
             }
             samples.append(sample)
             poll_marker = (
@@ -18255,9 +18312,14 @@ def wait_for_menu_observation_until_decisive(
             print(
                 "[acceptance][" + poll_marker + "] "
                 + f"target={target!r} raw={last_state} stable={stable_state} "
-                + f"sample={len(samples)} xmlBytes={sample['xmlBytes']}",
+                + f"sample={len(samples)} xmlBytes={sample['xmlBytes']} "
+                + f"snapshotNonce={sample['snapshotNonce']!r} "
+                + f"snapshotElapsedMs={last_snapshot_timing.get('durationMs') if last_snapshot_timing else 'caller-supplied'}",
                 flush=True,
             )
+            # The root has now been consumed exactly once; the next iteration either
+            # returns a decisive state or checks the original deadline before another read.
+            root = None
             if unknown_stagnation is not None:
                 classification, reason = unknown_stagnation
                 evidence = {
@@ -18269,7 +18331,9 @@ def wait_for_menu_observation_until_decisive(
                     "lastStableState": stable_state,
                     "unknownStagnantSamples": tracker.unknown_stagnant_samples,
                     "sampleCount": len(samples),
-                    "samples": samples[-12:],
+                    "samples": samples,
+                    "observationAttempts": observation_attempts,
+                    "lastSnapshotTiming": last_snapshot_timing,
                     "lastObservationError": last_error,
                     "lastUiText": last_ui,
                     "lastXml": last_xml,
@@ -18287,14 +18351,21 @@ def wait_for_menu_observation_until_decisive(
                 )
             if stable_state == "open":
                 if expected_state in (None, "open"):
-                    return stable_state, root, samples
+                    return stable_state, sample_root, samples
                 # Open is an interim observation while waiting for dismissal.
             elif stable_state == "closed":
-                return stable_state, root, samples
+                return stable_state, sample_root, samples
+            # A successful but non-decisive sample is classified first; only then
+            # pay the bounded poll interval, and only while the original deadline remains.
+            remaining_after_sample = deadline - time.monotonic()
+            if remaining_after_sample > 0:
+                time.sleep(min(0.2, remaining_after_sample))
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        attempt_started_at = time.monotonic()
+        attempt_started_unix_ms = int(time.time() * 1000)
         try:
             if observation_deadline is None:
                 root = ui_tree(observation_chain_item=target)
@@ -18304,13 +18375,55 @@ def wait_for_menu_observation_until_decisive(
                     observation_deadline=min(deadline, float(observation_deadline)),
                     previous_snapshot_root=last_verified_root,
                 )
+            attempt_completed_at = time.monotonic()
+            attempt = {
+                "attempt": len(observation_attempts) + 1,
+                "status": "returned-tree",
+                "startedAtMonotonic": round(attempt_started_at, 6),
+                "completedAtMonotonic": round(attempt_completed_at, 6),
+                "durationMs": round((attempt_completed_at - attempt_started_at) * 1000.0, 3),
+                "startedAtUnixMs": attempt_started_unix_ms,
+                "completedAtUnixMs": int(time.time() * 1000),
+                "requestId": root.attrib.get("snapshot-request-id", ""),
+                "receiptRequestId": root.attrib.get("snapshot-receipt-request-id", ""),
+                "owner": {
+                    key: root.attrib.get(key, "")
+                    for key in (
+                        "activity", "activity-instance-id", "process-id", "process-name",
+                        "process-instance-id", "activity-resumed", "activity-foreground",
+                        "receiver-pid", "receiver-process-instance-id", "receiver-instance-id",
+                        "receiver-activity-instance-id",
+                    )
+                },
+                "receiptJson": root.attrib.get("snapshot-receipt-json", ""),
+                "receiptValidationJson": root.attrib.get("snapshot-receipt-validation-json", ""),
+            }
+            observation_attempts.append(attempt)
+            last_snapshot_timing = attempt
             last_error = ""
+            # Critical: don't sleep or re-check the loop deadline here. The fresh
+            # tree must be classified on the next iteration even if the read ended
+            # at/just after the deadline.
+            continue
         except UiObservationUnavailableError as error:
-            root = None
+            attempt_completed_at = time.monotonic()
             last_error = repr(error)
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(0.2, remaining))
+            nonce_match = re.search(r"(?:request|nonce)=([A-Za-z0-9_-]+)", last_error)
+            observation_attempts.append({
+                "attempt": len(observation_attempts) + 1,
+                "status": "unavailable",
+                "startedAtMonotonic": round(attempt_started_at, 6),
+                "completedAtMonotonic": round(attempt_completed_at, 6),
+                "durationMs": round((attempt_completed_at - attempt_started_at) * 1000.0, 3),
+                "startedAtUnixMs": attempt_started_unix_ms,
+                "completedAtUnixMs": int(time.time() * 1000),
+                "requestId": nonce_match.group(1) if nonce_match else "",
+                "error": last_error,
+            })
+            root = None
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.2, remaining))
 
     # menu-partial-snapshot-deadline-exhausted maps through the shared policy
     # helper to TIMEOUT_UI_OBSERVATION; it is never promoted to FAIL_ASSERT.
@@ -18324,16 +18437,25 @@ def wait_for_menu_observation_until_decisive(
         "lastStableState": stable_state,
         "deadlineMonotonic": deadline,
         "sampleCount": len(samples),
-        "samples": samples[-12:],
+        "samples": samples,
+        "observationAttempts": observation_attempts,
+        "lastSnapshotTiming": last_snapshot_timing,
         "lastObservationError": last_error,
         "lastUiText": last_ui,
         "lastXml": last_xml,
     }
     evidence_path = out / "menu-state-transition-deadline-exhausted.json"
-    evidence_path.write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    evidence_json = json.dumps(evidence, ensure_ascii=False, indent=2)
+    evidence_path.write_text(evidence_json + "\n", encoding="utf-8")
+    print(
+        "[acceptance][menu-state-transition-evidence][json] BEGIN "
+        + f"file={evidence_path.name} bytes={len(evidence_json.encode('utf-8'))} "
+        + f"samples={len(samples)} attempts={len(observation_attempts)}",
+        flush=True,
     )
+    for evidence_line in evidence_json.splitlines():
+        print("[acceptance][menu-state-transition-evidence][json] " + evidence_line, flush=True)
+    print("[acceptance][menu-state-transition-evidence][json] END", flush=True)
     if classification == "FAIL_ASSERT":
         raise RuntimeError(
             "menu-state-transition-opposite-state-at-deadline: "
@@ -19558,6 +19680,22 @@ def wait_for_menu_external_handoff(label, absolute_deadline, baseline_dispatch_i
 
 
 
+
+def _stamp_menu_snapshot_timing(root, started_monotonic, started_unix_ms, completed_monotonic):
+    """Attach host-side timing to the exact tree passed into the menu state tracker."""
+    if root is None:
+        return root
+    root.attrib["menu-snapshot-started-monotonic"] = f"{float(started_monotonic):.6f}"
+    root.attrib["menu-snapshot-completed-monotonic"] = f"{float(completed_monotonic):.6f}"
+    root.attrib["menu-snapshot-duration-ms"] = (
+        f"{max(0.0, float(completed_monotonic) - float(started_monotonic)) * 1000.0:.3f}"
+    )
+    root.attrib["menu-snapshot-started-unix-ms"] = str(int(started_unix_ms))
+    root.attrib["menu-snapshot-completed-unix-ms"] = str(int(time.time() * 1000))
+    return root
+
+
+
 def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
     """Wait for the requested menu state with stable closure and one original deadline."""
     if type(expected_open) is not bool:
@@ -19574,8 +19712,16 @@ def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
     expected_state = "open" if expected_open else "closed"
     last_root = None
     initial_error = None
+    initial_snapshot_started = time.monotonic()
+    initial_snapshot_started_unix_ms = int(time.time() * 1000)
     try:
         last_root = ui_tree(observation_deadline=deadline)
+        last_root = _stamp_menu_snapshot_timing(
+            last_root,
+            initial_snapshot_started,
+            initial_snapshot_started_unix_ms,
+            time.monotonic(),
+        )
     except UiObservationUnavailableError as error:
         initial_error = error
 
@@ -19632,7 +19778,12 @@ def ensure_menu_open(initial_root=None, absolute_deadline=None):
     )
     root = initial_root
     if root is None:
+        snapshot_started = time.monotonic()
+        snapshot_started_unix_ms = int(time.time() * 1000)
         root = ui_tree(observation_deadline=menu_deadline)
+        root = _stamp_menu_snapshot_timing(
+            root, snapshot_started, snapshot_started_unix_ms, time.monotonic()
+        )
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
         initial_root=root,
         target="ensure-menu-open-initial",
@@ -19646,7 +19797,10 @@ def ensure_menu_open(initial_root=None, absolute_deadline=None):
 
     x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
     menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
+    snapshot_started = time.monotonic()
+    snapshot_started_unix_ms = int(time.time() * 1000)
     root = ui_tree(observation_deadline=menu_deadline)
+    root = _stamp_menu_snapshot_timing(root, snapshot_started, snapshot_started_unix_ms, time.monotonic())
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
         initial_root=root,
         target="ensure-menu-open-after-toolbar",
@@ -19661,7 +19815,10 @@ def ensure_menu_open(initial_root=None, absolute_deadline=None):
     if point is None:
         x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
         menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
+        snapshot_started = time.monotonic()
+        snapshot_started_unix_ms = int(time.time() * 1000)
         root = ui_tree(observation_deadline=menu_deadline)
+        root = _stamp_menu_snapshot_timing(root, snapshot_started, snapshot_started_unix_ms, time.monotonic())
         menu_state, root, _ = wait_for_menu_observation_until_decisive(
             initial_root=root,
             target="ensure-menu-open-before-toggle",
@@ -19751,7 +19908,10 @@ def tap_menu_action(label, attempts=8):
     # start a second independent ensure_menu_open observation cycle.
     menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
     wait_for_menu_layout_before_snapshot(menu_deadline)
+    snapshot_started = time.monotonic()
+    snapshot_started_unix_ms = int(time.time() * 1000)
     root = ui_tree(observation_deadline=menu_deadline)
+    root = _stamp_menu_snapshot_timing(root, snapshot_started, snapshot_started_unix_ms, time.monotonic())
     if destination_is_active(label, root):
         print(f"[acceptance][state] destination already active; skipped duplicate action: {label}", flush=True)
         return root
@@ -21009,9 +21169,14 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
     menu_tracker = MenuStateObservationTracker()
 
     for attempt in range(max_swipes + 1):
+        snapshot_started = time.monotonic()
+        snapshot_started_unix_ms = int(time.time() * 1000)
         root = ui_tree(
             observation_chain_item=needle,
             observation_deadline=menu_deadline,
+        )
+        root = _stamp_menu_snapshot_timing(
+            root, snapshot_started, snapshot_started_unix_ms, time.monotonic()
         )
         menu_state, root, menu_samples = wait_for_menu_observation_until_decisive(
             initial_root=root,
@@ -21169,9 +21334,14 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
         last_swipe_direction = direction
         time.sleep(0.65)
 
+    snapshot_started = time.monotonic()
+    snapshot_started_unix_ms = int(time.time() * 1000)
     root = ui_tree(
         observation_chain_item=needle,
         observation_deadline=menu_deadline,
+    )
+    root = _stamp_menu_snapshot_timing(
+        root, snapshot_started, snapshot_started_unix_ms, time.monotonic()
     )
     final_menu_state, root, final_menu_samples = wait_for_menu_observation_until_decisive(
         initial_root=root,
