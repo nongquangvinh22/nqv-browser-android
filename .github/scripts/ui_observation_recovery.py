@@ -469,6 +469,32 @@ def _field_values(dump: str, field: str) -> list[str]:
     ]
 
 
+def _launcher_dispatch_state(
+    dispatch_enabled_values: list[str],
+    dispatch_frozen_values: list[str],
+) -> str:
+    """Distinguish explicit dispatcher state from missing or ambiguous dump fields."""
+    def parse_boolean(values: list[str]) -> bool | None:
+        if len(values) != 1:
+            return None
+        value = str(values[0]).strip().casefold()
+        if value in ("1", "true"):
+            return True
+        if value in ("0", "false"):
+            return False
+        return None
+
+    dispatch_enabled = parse_boolean(dispatch_enabled_values)
+    dispatch_frozen = parse_boolean(dispatch_frozen_values)
+    if dispatch_enabled is None or dispatch_frozen is None:
+        return "input-dispatch-state-unreported"
+    if not dispatch_enabled:
+        return "input-dispatch-disabled"
+    if dispatch_frozen:
+        return "input-dispatch-frozen"
+    return "ready"
+
+
 def _record_has_package(value: str, package: str) -> bool:
     return bool(re.search(re.escape(package) + r"/", value, re.IGNORECASE))
 
@@ -862,8 +888,9 @@ def launcher_observation_readiness(
 
     dispatch_enabled = _field_values(input_dump, "DispatchEnabled")
     dispatch_frozen = _field_values(input_dump, "DispatchFrozen")
-    if dispatch_enabled not in (["1"], ["true"]) or dispatch_frozen not in (["0"], ["false"]):
-        return "input-dispatch-disabled-or-frozen", ""
+    dispatch_status = _launcher_dispatch_state(dispatch_enabled, dispatch_frozen)
+    if dispatch_status != "ready":
+        return dispatch_status, ""
     input_focus = _launcher_input_focus_line(input_dump, launcher_package)
     if not input_focus:
         return "input-focus-not-owned-by-launcher", ""
@@ -1429,6 +1456,8 @@ def validate_launcher_readiness_contract() -> None:
             "input-touch-state-conflict",
             "input-pending-event",
             "input-inbound-queue-not-empty",
+            "input-dispatch-disabled",
+            "input-dispatch-frozen",
         }
         if (
             len(transient_bindings) != 1
@@ -2175,6 +2204,9 @@ def validate_launcher_readiness_contract() -> None:
         conflict = "input-touch-state-conflict"
         pending = "input-pending-event"
         inbound = "input-inbound-queue-not-empty"
+        dispatch_disabled = "input-dispatch-disabled"
+        dispatch_frozen = "input-dispatch-frozen"
+        unreported_dispatch = "input-dispatch-state-unreported"
         ready_a = {"status": "ready", "pid": "1219", "signature": "signature-A"}
         ready_b = {"status": "ready", "pid": "1219", "signature": "signature-B"}
         ready_other_pid = {"status": "ready", "pid": "1220", "signature": "signature-A"}
@@ -2204,7 +2236,7 @@ def validate_launcher_readiness_contract() -> None:
                         stable_before_last = 1
                     previous_pid = item["pid"]
                     previous_signature = item["signature"]
-                elif item["status"] in (active, conflict, pending, inbound):
+                elif item["status"] in (active, conflict, pending, inbound, dispatch_disabled, dispatch_frozen):
                     stable_before_last = 0
                     previous_pid = ""
                     previous_signature = ""
@@ -2215,7 +2247,7 @@ def validate_launcher_readiness_contract() -> None:
                     stable_after += 1
                 else:
                     stable_after = 1
-            elif last["status"] in (active, conflict, pending, inbound):
+            elif last["status"] in (active, conflict, pending, inbound, dispatch_disabled, dispatch_frozen):
                 stable_after = 0
             touch_state = (
                 "active" if last["status"] == active else
@@ -2256,6 +2288,8 @@ def validate_launcher_readiness_contract() -> None:
             (pending, "ready-pending-ready-ready", "pending-event queue"),
             (inbound, "ready-inbound-queue-ready-ready", "inbound event queue"),
             (conflict, "ready-active-idle-conflict-ready-ready", "conflicting touch-state"),
+            (dispatch_disabled, "ready-dispatch-disabled-ready-ready", "explicitly disabled input dispatcher"),
+            (dispatch_frozen, "ready-dispatch-frozen-ready-ready", "explicitly frozen input dispatcher"),
         ):
             sequence = [ready_a, transient_status, ready_a, ready_a]
             record, calls, elapsed, error = execute_case(sequence)
@@ -2280,6 +2314,17 @@ def validate_launcher_readiness_contract() -> None:
             raise AssertionError(
                 "persistent active touch must fail only when the existing reserve can no longer fit two complete probes; "
                 + case_evidence("persistent-active-until-reserve-exhausted", persistent_sequence, calls, elapsed, error)
+            )
+
+        unreported_sequence = [unreported_dispatch]
+        record, calls, elapsed, error = execute_case(unreported_sequence)
+        if (
+            record is not None or error is None or calls != 1
+            or "terminal Launcher readiness failure" not in error
+        ):
+            raise AssertionError(
+                "missing or ambiguous dispatcher state must remain immediately fail-closed; "
+                + case_evidence("unreported-dispatch-state", unreported_sequence, calls, elapsed, error)
             )
 
         invalid_after_stable_sequence = [
@@ -2380,6 +2425,43 @@ def validate_launcher_readiness_contract() -> None:
             require_signature=True,
             reason="valid Launcher process/focus/input sample must remain ready and have a non-empty signature",
         )
+
+        for case_name, api_input, expected_status in (
+            (
+                "dispatch-disabled-explicit",
+                input_state.replace("DispatchEnabled: 1", "DispatchEnabled: 0"),
+                "input-dispatch-disabled",
+            ),
+            (
+                "dispatch-frozen-explicit",
+                input_state.replace("DispatchFrozen: 0", "DispatchFrozen: 1"),
+                "input-dispatch-frozen",
+            ),
+            (
+                "dispatch-enabled-field-missing",
+                input_state.replace("DispatchEnabled: 1\n", ""),
+                "input-dispatch-state-unreported",
+            ),
+            (
+                "dispatch-frozen-field-unrecognized",
+                input_state.replace("DispatchFrozen: 0", "DispatchFrozen: maybe"),
+                "input-dispatch-state-unreported",
+            ),
+            (
+                "dispatch-enabled-duplicate",
+                input_state.replace(
+                    "DispatchEnabled: 1",
+                    "DispatchEnabled: 1\nDispatchEnabled: 1",
+                ),
+                "input-dispatch-state-unreported",
+            ),
+        ):
+            assert_case(
+                case_name, expected_status,
+                readiness(**{**common, "input_dump": api_input}, window_dump=focus),
+                api_input,
+                reason="only exact, unique dispatcher boolean fields may establish readiness or a transient state",
+            )
 
         modern_idle_input = input_state.replace(
             "TouchStatesByDisplay:\n  0: <no touched windows>",
@@ -3257,10 +3339,24 @@ def run_fixtures() -> int:
         window_dump=launcher_window_fixture, input_dump=launcher_input_fixture,
         uiautomator_probe_returncode=0, uiautomator_probe_output="/system/bin/uiautomator",
     )
-    assert_launcher_readiness_case("input-dispatch-disabled-or-frozen", "input-dispatch-disabled-or-frozen", 
+    assert_launcher_readiness_case("input-dispatch-frozen", "input-dispatch-frozen",
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture.replace("DispatchFrozen: 0", "DispatchFrozen: 1"),
+        uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )
+    assert_launcher_readiness_case("input-dispatch-disabled", "input-dispatch-disabled",
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture.replace("DispatchEnabled: 1", "DispatchEnabled: 0"),
+        uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )
+    assert_launcher_readiness_case("input-dispatch-state-unreported", "input-dispatch-state-unreported",
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture.replace("DispatchFrozen: 0", ""),
         uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
     )

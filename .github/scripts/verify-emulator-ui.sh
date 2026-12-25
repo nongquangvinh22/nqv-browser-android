@@ -3519,6 +3519,18 @@ def probe_launcher_observation_readiness(
             "partialProbeOutput": raw[-1200:],
         }
 
+    input_dispatch_evidence = {
+        "dispatchEnabled": [
+            value[:80] for value in re.findall(
+                r"(?im)^\s*DispatchEnabled\s*[:=]\s*(.*?)\s*$", input_dump or ""
+            )[:4]
+        ],
+        "dispatchFrozen": [
+            value[:80] for value in re.findall(
+                r"(?im)^\s*DispatchFrozen\s*[:=]\s*(.*?)\s*$", input_dump or ""
+            )[:4]
+        ],
+    }
     process_identity = resolve_launcher_process_identity(
         launcher_package=LAUNCHER_PACKAGE,
         pidof_output=pid_text if pid_rc == 0 else "",
@@ -3555,6 +3567,7 @@ def probe_launcher_observation_readiness(
         "pidSource": process_identity["source"],
         "processEvidence": process_identity["evidence"],
         "signature": signature,
+        "inputDispatchEvidence": input_dispatch_evidence,
         "stalePids": tuple(stale_pids),
         "adbState": "device",
         "activityProbeRc": activity_rc,
@@ -3583,6 +3596,7 @@ def probe_launcher_observation_readiness(
         + " staleUiAutomatorPids=" + repr(record["stalePids"])
         + " activityProcessesRc=" + str(activity_process_rc)
         + " uiaCached=" + str(bool(cached_uia_path))
+        + " inputDispatch=" + json.dumps(record["inputDispatchEvidence"], sort_keys=True)
         + " probeBudgetMs=" + str(record["probeBudgetMs"])
         + " sampleCostMs=" + str(elapsed_ms)
         + " remainingMs=" + str(record["deadlineRemainingMs"]),
@@ -3760,6 +3774,8 @@ def wait_for_launcher_observation_readiness(label):
                 "input-touch-state-conflict",
                 "input-pending-event",
                 "input-inbound-queue-not-empty",
+                "input-dispatch-disabled",
+                "input-dispatch-frozen",
             }
             if record["status"] in retryable_transient_statuses:
                 if stable_count > 0:
