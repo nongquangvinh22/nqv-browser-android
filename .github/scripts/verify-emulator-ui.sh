@@ -13967,6 +13967,22 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         ordered_nonce_assignments = (
             nonce_assignments["request_id"] + nonce_assignments["retry_request_id"]
         )
+        retry_allowed_guards = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "retry_allowed"
+        ]
+        retry_reservation_is_guarded = (
+            len(retry_allowed_guards) == 1
+            and len(nonce_assignments["retry_request_id"]) == 1
+            and any(
+                node is nonce_assignments["retry_request_id"][0]
+                for node in ast.walk(retry_allowed_guards[0])
+            )
+        )
+        if not retry_reservation_is_guarded:
+            violations.append("retry-request-id-must-remain-inside-retry-eligible-branch")
         if (
             len(owner_calls) != 2
             or len(identity_calls) != 1
@@ -14009,32 +14025,86 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     ):
         raise AssertionError("Removing exact current-owner identity validation escaped its mutation")
 
-    if normal_snapshot_member.count(
-        "request_id = _new_app_view_request_id(seen_request_ids)"
-    ) != 1:
+    def live_request_id_reservation_counts(candidate, target_name):
+        reservation_tree = ast.parse(candidate, filename="<warm-owner-request-id-reservation>")
+        target_assignments = [
+            node for node in ast.walk(reservation_tree)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == target_name
+                for target in node.targets
+            )
+        ]
+        allocator_assignments = [
+            node for node in target_assignments
+            if len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_new_app_view_request_id"
+            and len(node.value.args) == 1
+            and isinstance(node.value.args[0], ast.Name)
+            and node.value.args[0].id == "seen_request_ids"
+        ]
+        return len(target_assignments), len(allocator_assignments)
+
+    if live_request_id_reservation_counts(normal_snapshot_member, "request_id") != (1, 1):
         raise AssertionError("Warm-owner nonce-order mutation expected one live request-ID reservation")
+    request_id_reservation_anchor = "    request_id = _new_app_view_request_id(seen_request_ids)\n"
+    if normal_snapshot_member.count(request_id_reservation_anchor) != 1:
+        raise AssertionError("Warm-owner request-ID reservation must have one exact statement anchor")
     removed_nonce_reservation_mutation = normal_snapshot_member.replace(
-        "request_id = _new_app_view_request_id(seen_request_ids)",
-        'request_id = "nqv-view-" + str(time.monotonic_ns())',
+        request_id_reservation_anchor,
+        '    request_id = "nqv-view-" + str(time.monotonic_ns())\n',
         1,
     )
     if "owner-and-receipt-revalidation-before-new-snapshot-dispatch" not in warm_owner_revalidation_violations(
         removed_nonce_reservation_mutation
     ):
         raise AssertionError("Removing the post-revalidation seen_request_ids nonce allocator escaped its AST mutation")
-    if normal_snapshot_member.count(
-        "retry_request_id = _new_app_view_request_id(seen_request_ids)"
-    ) != 1:
+    warm_owner_route_anchor = "    if warm_candidate:\n"
+    if normal_snapshot_member.count(warm_owner_route_anchor) != 1:
+        raise AssertionError("Warm-owner route must have one exact owner-validation branch")
+    moved_nonce_reservation_mutation = normal_snapshot_member.replace(
+        request_id_reservation_anchor, "", 1
+    ).replace(
+        warm_owner_route_anchor,
+        request_id_reservation_anchor + warm_owner_route_anchor,
+        1,
+    )
+    if "owner-and-receipt-revalidation-before-new-snapshot-dispatch" not in warm_owner_revalidation_violations(
+        moved_nonce_reservation_mutation
+    ):
+        raise AssertionError("Moving the first request-ID reservation before owner/readiness validation escaped its AST mutation")
+
+    if live_request_id_reservation_counts(normal_snapshot_member, "retry_request_id") != (1, 1):
         raise AssertionError("Warm-owner retry nonce mutation expected one live request-ID reservation")
+    retry_request_id_reservation_anchor = "            retry_request_id = _new_app_view_request_id(seen_request_ids)\n"
+    if normal_snapshot_member.count(retry_request_id_reservation_anchor) != 1:
+        raise AssertionError("Warm-owner retry request-ID reservation must have one exact statement anchor")
     removed_retry_nonce_mutation = normal_snapshot_member.replace(
-        "retry_request_id = _new_app_view_request_id(seen_request_ids)",
-        'retry_request_id = "nqv-view-" + str(time.monotonic_ns())',
+        retry_request_id_reservation_anchor,
+        '            retry_request_id = "nqv-view-" + str(time.monotonic_ns())\n',
         1,
     )
     if "owner-and-receipt-revalidation-before-new-snapshot-dispatch" not in warm_owner_revalidation_violations(
         removed_retry_nonce_mutation
     ):
         raise AssertionError("Removing the post-revalidation seen_request_ids retry allocator escaped its AST mutation")
+    retry_gate_anchor = "        if retry_allowed:\n"
+    if normal_snapshot_member.count(retry_gate_anchor) != 1:
+        raise AssertionError("Warm-owner retry eligibility branch must have one exact statement anchor")
+    moved_retry_reservation_mutation = normal_snapshot_member.replace(
+        retry_request_id_reservation_anchor, "", 1
+    ).replace(
+        retry_gate_anchor,
+        "        retry_request_id = _new_app_view_request_id(seen_request_ids)\n" + retry_gate_anchor,
+        1,
+    )
+    if "retry-request-id-must-remain-inside-retry-eligible-branch" not in warm_owner_revalidation_violations(
+        moved_retry_reservation_mutation
+    ):
+        raise AssertionError("Moving retry request-ID reservation outside retry eligibility escaped its AST mutation")
 
     def mutate_owner_readiness_route(candidate, guard_expression):
         mutation_tree = ast.parse(candidate, filename="<owner-readiness-route-mutation>")
