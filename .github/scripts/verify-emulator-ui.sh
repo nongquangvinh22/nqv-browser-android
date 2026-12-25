@@ -9684,10 +9684,14 @@ def _test_ui_observation_budget_1071():
         if len(functions) != 1:
             raise AssertionError(reason)
         function = functions[0]
-        warm_condition = ast.parse(
+        warm_condition = ast.parse("warm_candidate", mode="eval").body
+        cold_condition = ast.parse("readiness is None", mode="eval").body
+        identity_condition = ast.parse(
             'owner_kind == previous_identity["ownerKind"]', mode="eval"
         ).body
-        cold_condition = ast.parse("readiness is None", mode="eval").body
+        identity_mismatch_condition = ast.parse(
+            'owner_kind != previous_identity["ownerKind"]', mode="eval"
+        ).body
         marker_condition = ast.parse(
             "not app_view_marker_budget_ready(marker_remaining)", mode="eval"
         ).body
@@ -9714,7 +9718,7 @@ def _test_ui_observation_budget_1071():
 
         def validate_route(route, marker_expression):
             gates = [
-                node for node in ast.walk(route)
+                node for node in route.body
                 if isinstance(node, ast.If)
                 and ast.dump(node.test, include_attributes=False)
                     == ast.dump(marker_condition, include_attributes=False)
@@ -9741,7 +9745,7 @@ def _test_ui_observation_budget_1071():
                 and statement.exc.func.id == "UiObservationUnavailableError"
             ]
             if (
-                len(gates) != 1 or gates[0] not in route.body
+                len(gates) != 1
                 or len(marker_assignments) != 1
                 or ast.dump(marker_assignments[0].value, include_attributes=False)
                     != ast.dump(expected_marker, include_attributes=False)
@@ -9751,9 +9755,44 @@ def _test_ui_observation_budget_1071():
                 or len(fail_closed_raises) != 1
             ):
                 raise AssertionError(reason)
+            return gates[0], readiness_calls[0], marker_assignments[0]
 
-        validate_route(warm_routes[0], "readiness_deadline - time.monotonic()")
+        warm_gate, warm_readiness_call, warm_marker_assignment = validate_route(
+            warm_routes[0], "readiness_deadline - time.monotonic()"
+        )
         validate_route(cold_routes[0], "deadline - time.monotonic()")
+
+        # Warm marker gate must precede unchanged-owner receiver revalidation.
+        # A changed owner must fail closed before the marker/receiver path.
+        identity_routes = [
+            node for node in ast.walk(warm_routes[0])
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(identity_condition, include_attributes=False)
+        ]
+        identity_mismatch_routes = [
+            node for node in warm_routes[0].body
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(identity_mismatch_condition, include_attributes=False)
+        ]
+        mismatch_raises = [
+            statement for route in identity_mismatch_routes for statement in route.body
+            if isinstance(statement, ast.Raise)
+            and isinstance(statement.exc, ast.Call)
+            and isinstance(statement.exc.func, ast.Name)
+            and statement.exc.func.id == "UiObservationUnavailableError"
+        ]
+        if (
+            len(identity_routes) != 1
+            or not any(node is warm_readiness_call for node in ast.walk(identity_routes[0]))
+            or identity_routes[0].lineno <= warm_gate.lineno
+            or len(identity_mismatch_routes) != 1
+            or warm_routes[0].body.index(identity_mismatch_routes[0])
+                >= warm_routes[0].body.index(warm_marker_assignment)
+            or len(mismatch_raises) != 1
+        ):
+            raise AssertionError(reason)
 
     def require_fallback_budget_dispatch_contract(actual):
         """Bind all live ui_tree deadline routes to the cold, warm and dispatch-only budgets."""
@@ -11295,7 +11334,7 @@ def _test_ui_observation_budget_1071():
             )
         return replace_ast_source_node(actual, values[0], replacement)
 
-    def mutate_app_view_marker_gate_route(actual, route_name):
+    def app_view_marker_gate_mutation_route(actual, route_name):
         tree = parse_live_member(actual, "app-view marker-gate route mutation")
         functions = [
             node for node in tree.body
@@ -11303,7 +11342,7 @@ def _test_ui_observation_budget_1071():
             and node.name == "application_ui_tree_snapshot"
         ]
         route_conditions = {
-            "warm": 'owner_kind == previous_identity["ownerKind"]',
+            "warm": "warm_candidate",
             "cold": "readiness is None",
         }
         if route_name not in route_conditions or len(functions) != 1:
@@ -11315,20 +11354,64 @@ def _test_ui_observation_budget_1071():
             and ast.dump(node.test, include_attributes=False)
                 == ast.dump(expected_route, include_attributes=False)
         ]
+        if len(routes) != 1:
+            raise AssertionError(
+                "app-view " + route_name + " marker-gate mutation expected one route"
+            )
+        return routes[0]
+
+    def mutate_app_view_marker_gate_route(actual, route_name):
+        route = app_view_marker_gate_mutation_route(actual, route_name)
         marker_condition = ast.parse(
             "not app_view_marker_budget_ready(marker_remaining)", mode="eval"
         ).body
         gates = [
-            gate for route in routes for gate in ast.walk(route)
-            if isinstance(gate, ast.If)
-            and ast.dump(gate.test, include_attributes=False)
+            node for node in route.body
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
                 == ast.dump(marker_condition, include_attributes=False)
         ]
-        if len(routes) != 1 or len(gates) != 1:
+        if len(gates) != 1:
             raise AssertionError(
-                "app-view " + route_name + " marker-gate mutation expected one route gate"
+                "app-view " + route_name + " marker-gate mutation expected one direct route gate"
             )
         return replace_ast_source_node(actual, gates[0].test, "False")
+
+    def mutate_app_view_marker_deadline_route(actual, route_name, replacement):
+        route = app_view_marker_gate_mutation_route(actual, route_name)
+        assignments = [
+            node for node in route.body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "marker_remaining"
+        ]
+        if len(assignments) != 1:
+            raise AssertionError(
+                "app-view " + route_name + " marker-deadline mutation expected one direct assignment"
+            )
+        return replace_ast_source_node(actual, assignments[0].value, replacement)
+
+    def mutate_app_view_warm_identity_route(actual, route_name):
+        route = app_view_marker_gate_mutation_route(actual, "warm")
+        conditions = {
+            "match": 'owner_kind == previous_identity["ownerKind"]',
+            "mismatch": 'owner_kind != previous_identity["ownerKind"]',
+        }
+        if route_name not in conditions:
+            raise AssertionError("app-view warm identity mutation must select match or mismatch")
+        expected = ast.parse(conditions[route_name], mode="eval").body
+        matches = [
+            node for node in ast.walk(route)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                "app-view warm " + route_name + " identity mutation expected one exact guard"
+            )
+        return replace_ast_source_node(actual, matches[0].test, "False")
 
     def mutate_launcher_assignment(actual, name, replacement, label):
         tree = ast.parse(actual)
@@ -12077,6 +12160,48 @@ def _test_ui_observation_budget_1071():
             marker_label,
             marker_gate_reason,
         )
+
+    # Each marker must use its own route deadline; neither warm nor cold may
+    # borrow the other route's deadline while retaining a superficial gate.
+    mutated_warm_marker_deadline = mutate_app_view_marker_deadline_route(
+        fallback_member, "warm", "deadline - time.monotonic()",
+    )
+    require_mutation_rejected_by(
+        mutated_warm_marker_deadline,
+        require_app_view_marker_gate_contract,
+        "Warm marker deadline binding",
+        marker_gate_reason,
+    )
+    mutated_cold_marker_deadline = mutate_app_view_marker_deadline_route(
+        fallback_member, "cold", "readiness_deadline - time.monotonic()",
+    )
+    require_mutation_rejected_by(
+        mutated_cold_marker_deadline,
+        require_app_view_marker_gate_contract,
+        "Cold marker deadline binding",
+        marker_gate_reason,
+    )
+
+    # Owner identity must remain fail-closed on change and must be revalidated
+    # against the exact prior owner before reusing its readiness receipt.
+    mutated_warm_owner_match = mutate_app_view_warm_identity_route(
+        fallback_member, "match",
+    )
+    require_mutation_rejected_by(
+        mutated_warm_owner_match,
+        require_app_view_marker_gate_contract,
+        "Warm owner match guard",
+        marker_gate_reason,
+    )
+    mutated_warm_owner_mismatch = mutate_app_view_warm_identity_route(
+        fallback_member, "mismatch",
+    )
+    require_mutation_rejected_by(
+        mutated_warm_owner_mismatch,
+        require_app_view_marker_gate_contract,
+        "Warm owner mismatch fail-closed guard",
+        marker_gate_reason,
+    )
     marker_minimum_contract = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
     mutated_marker_minimum = mutate_exactly_once(
         marker_policy, marker_minimum_contract, "return True", "Marker minimum",
