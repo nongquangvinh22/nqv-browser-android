@@ -2439,9 +2439,9 @@ jobs:
                   + str(len(scroll_mutation_assignments))
               )
           scroll_mutation_entries = scroll_mutation_assignments[0].value.elts
-          if len(scroll_mutation_entries) != 31:
+          if len(scroll_mutation_entries) != 32:
               raise SystemExit(
-                  "Menu AST mutation matrix must remain exactly 31: "
+                  "Menu AST mutation matrix must remain exactly 32: "
                   + str(len(scroll_mutation_entries))
               )
           expected_scroll_deadline_mutations = {
