@@ -2217,6 +2217,9 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     class FakeClock:
         def __init__(self):
             self.now = 0.0
+            self.unix_epoch = 1_700_000_000.0
+        def time(self):
+            return self.unix_epoch + self.now
         def monotonic(self):
             return self.now
         def sleep(self, seconds):
