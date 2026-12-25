@@ -18733,6 +18733,10 @@ def wait_for_menu_observation_until_decisive(
             # A successful but non-decisive sample is classified first; only then
             # pay the bounded poll interval, and only while the original deadline remains.
             remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.2, remaining))
+            remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         attempt_started_at = time.monotonic()
