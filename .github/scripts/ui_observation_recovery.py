@@ -3755,7 +3755,7 @@ def run_fixtures() -> int:
     def policy_ast_mutation_if_test(
         function_name, expected_expression, replacement_expression, label
     ):
-        """Mutate one direct If test inside its named top-level policy function."""
+        """Mutate one direct If test and verify that exact AST slot, not a duplicate sibling."""
         tree = ast.parse(policy_source, filename="<live-observation-policy>")
         functions = [
             node for node in tree.body
@@ -3771,7 +3771,8 @@ def run_fixtures() -> int:
         expected_node = ast.parse(expected_expression, mode="eval").body
         replacement_node = ast.parse(replacement_expression, mode="eval").body
         matches = [
-            node for node in function.body
+            (index, node)
+            for index, node in enumerate(function.body)
             if isinstance(node, ast.If)
             and ast.dump(node.test, include_attributes=False)
                 == ast.dump(expected_node, include_attributes=False)
@@ -3781,24 +3782,42 @@ def run_fixtures() -> int:
                 label + " AST mutation expected one direct If test in "
                 + function_name + ", found " + str(len(matches))
             )
-        target = matches[0].test
-        lines = policy_source.splitlines(keepends=True)
-        target_line = lines[target.lineno - 1]
-        encoded_line = target_line.encode("utf-8")
-        try:
-            selected_source = encoded_line[target.col_offset:target.end_col_offset].decode("utf-8")
-            char_start = len(encoded_line[:target.col_offset].decode("utf-8"))
-            char_end = len(encoded_line[:target.end_col_offset].decode("utf-8"))
-        except UnicodeDecodeError as error:
-            raise AssertionError(label + " AST mutation source range split a UTF-8 character") from error
+        target_index, target_statement = matches[0]
+        target = target_statement.test
+
+        # CPython AST columns are UTF-8 byte offsets. Apply the complete span
+        # against the encoded policy source, including multi-line expressions.
+        encoded_source = policy_source.encode("utf-8")
+        line_offsets = []
+        offset = 0
+        for line in policy_source.splitlines(keepends=True):
+            line_offsets.append(offset)
+            offset += len(line.encode("utf-8"))
+        if (
+            not hasattr(target, "lineno")
+            or not hasattr(target, "end_lineno")
+            or not hasattr(target, "col_offset")
+            or not hasattr(target, "end_col_offset")
+            or target.lineno < 1
+            or target.end_lineno > len(line_offsets)
+        ):
+            raise AssertionError(label + " AST mutation target has an invalid source span")
+        target_start = line_offsets[target.lineno - 1] + target.col_offset
+        target_end = line_offsets[target.end_lineno - 1] + target.end_col_offset
+        if target_start < 0 or target_end <= target_start or target_end > len(encoded_source):
+            raise AssertionError(label + " AST mutation source byte span is invalid")
+        selected_source = encoded_source[target_start:target_end].decode("utf-8")
         if selected_source != expected_expression:
             raise AssertionError(
                 label + " AST mutation selected unexpected source: " + repr(selected_source)
             )
-        lines[target.lineno - 1] = (
-            target_line[:char_start] + replacement_expression + target_line[char_end:]
+
+        changed_bytes = (
+            encoded_source[:target_start]
+            + replacement_expression.encode("utf-8")
+            + encoded_source[target_end:]
         )
-        changed = "".join(lines)
+        changed = changed_bytes.decode("utf-8")
         if changed == policy_source:
             raise AssertionError(label + " AST mutation did not change production policy source")
         changed_tree = ast.parse(changed, filename="<" + label + ">")
@@ -3809,16 +3828,29 @@ def run_fixtures() -> int:
         ]
         if len(changed_functions) != 1:
             raise AssertionError(label + " AST mutation changed function uniqueness")
-        changed_matches = [
-            node for node in changed_functions[0].body
-            if isinstance(node, ast.If)
-            and ast.dump(node.test, include_attributes=False)
-                == ast.dump(replacement_node, include_attributes=False)
-        ]
-        if len(changed_matches) != 1:
+
+        # Verify the selected direct If at its original body index. The
+        # replacement expression may already occur in a sibling branch
+        # (warm-owner -> cold-route), so counting all equal tests is invalid.
+        target_statement.test = replacement_node
+        expected_function_ast = ast.dump(function, include_attributes=False)
+        changed_function = changed_functions[0]
+        if ast.dump(changed_function, include_attributes=False) != expected_function_ast:
             raise AssertionError(
-                label + " AST mutation did not replace exactly the selected If test"
+                label + " AST mutation changed more than the selected If test"
             )
+        if (
+            target_index >= len(changed_function.body)
+            or not isinstance(changed_function.body[target_index], ast.If)
+            or ast.dump(
+                changed_function.body[target_index].test,
+                include_attributes=False,
+            ) != ast.dump(replacement_node, include_attributes=False)
+        ):
+            raise AssertionError(
+                label + " AST mutation did not replace the exact selected If test"
+            )
+
         namespace = {"__name__": "nqv_observation_mutation_" + label.replace(" ", "_")}
         exec(compile(changed_tree, "<" + label + ">", "exec"), namespace, namespace)
         return namespace
