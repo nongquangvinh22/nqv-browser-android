@@ -3876,37 +3876,37 @@ def run_fixtures() -> int:
 
     mutated_menu_transition_floor = policy_ast_mutation_if_test(
         "menu_transition_observation_plan",
-        "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+        "remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
         "remaining >= APP_VIEW_FALLBACK_MINIMUM_SECONDS",
         "menu-transition-floor",
     )
 
     mutated_menu_warm_owner_gate = policy_ast_mutation_if_test(
         "menu_transition_observation_plan",
-        "previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
-        "remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
         "menu-transition-warm-owner-gate",
     )
     menu_warm_owner_reason = (
-        "a 4.50s follow-up may use the warm route only with a verified prior app-owned owner"
+        "a warm menu route requires a verified prior owner; an unverified 4.243s sample stays cold"
     )
     expect_policy_rejection(
         "menu-transition-warm-owner-gate",
         mutated_menu_warm_owner_gate,
         lambda policy: require_policy(
-            policy["menu_transition_observation_plan"](4.50, False) == ("unavailable", 0.0),
+            policy["menu_transition_observation_plan"](4.243, False) == ("app-view", 0.0),
             menu_warm_owner_reason,
         ),
         menu_warm_owner_reason,
     )
     menu_transition_floor_reason = (
-        "menu transitions must retain the 5.50s owner/marker window plus 0.50s cushion"
+        "menu transitions must retain the 4.20s complete single-dispatch window"
     )
     expect_policy_rejection(
         "menu-transition-floor",
         mutated_menu_transition_floor,
         lambda policy: require_policy(
-            policy["menu_transition_observation_plan"](5.25) == ("unavailable", 0.0),
+            policy["menu_transition_observation_plan"](4.243, False) == ("app-view", 0.0),
             menu_transition_floor_reason,
         ),
         menu_transition_floor_reason,
