@@ -69,11 +69,18 @@ APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (
 # Main-Looper watchdog, progress tail, result-read reserve and bounded dispatch.
 APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS = 0.50
 APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS = 0.20
-APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS = (
+# One complete snapshot: Main-Looper watchdog + poll tail + result-read reserve
+# + one bounded dispatch/receipt call. Do not gate on a hypothetical HWUI retry,
+# worst-case owner-poll count, or a cushion; clamp each actual operation to deadline.
+APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS = (
     APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
     + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
     + APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
     + APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS
+)
+# Retain the former diagnostic estimate, but never use it as a dispatch gate.
+APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS = (
+    APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
     + APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS
 )
 
@@ -220,9 +227,9 @@ def menu_transition_observation_plan(
         raise ValueError("menu transition observation budget cannot be negative")
     if type(previous_snapshot_verified) is not bool:
         raise TypeError("previous menu snapshot verification must be a boolean")
-    if previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS:
+    if previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:
         return ("app-view-warm", 0.0)
-    if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+    if remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:
         return ("app-view", 0.0)
     return ("unavailable", 0.0)
 
@@ -323,7 +330,7 @@ def app_view_warm_snapshot_budget_ready(remaining_seconds: float) -> bool:
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("warm app-view snapshot budgets must be finite")
-    return remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    return remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
 
 
 def app_view_snapshot_start_stall_retry_allowed(
@@ -3539,26 +3546,28 @@ def run_fixtures() -> int:
     assert app_view_owner_probe_timeout(6.797) == APP_VIEW_OWNER_PROBE_MAX_SECONDS
     assert app_view_marker_budget_ready(6.797 - APP_VIEW_OWNER_PROBE_MAX_SECONDS)
     assert ui_observation_plan(5.499, grace_available=False) == ("unavailable", 0.0)
-    # Menu-local transitions must not spend their 10s deadline on a slow UIAutomator
-    # dump before starting the nonce/owner-bound app-owned snapshot. The first
-    # observation still needs the full cold owner/marker reserve; only a second
-    # fresh nonce may use the exact previously verified same-owner handshake.
-    for menu_remaining in (10.0, 8.75, 5.50):
+    # Menu planning checks only the time for one complete snapshot. Owner/readiness
+    # probes then consume their actual bounded time; the final pre-broadcast gate
+    # repeats this same single-snapshot floor without a hypothetical retry reserve.
+    for menu_remaining in (10.0, 8.75, 5.50, 4.243, 4.20):
         assert menu_transition_observation_plan(menu_remaining) == ("app-view", 0.0)
+    assert abs(APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS - 4.20) < 0.001
     assert abs(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 4.40) < 0.001
-    assert menu_transition_observation_plan(4.50) == ("unavailable", 0.0)
     assert menu_transition_observation_plan(
-        4.40, previous_snapshot_verified=True
+        4.243, previous_snapshot_verified=True
     ) == ("app-view-warm", 0.0)
     assert menu_transition_observation_plan(
-        4.399, previous_snapshot_verified=True
-    ) == ("unavailable", 0.0)
-    assert app_view_warm_snapshot_budget_ready(4.40)
-    assert not app_view_warm_snapshot_budget_ready(4.399)
+        4.20, previous_snapshot_verified=True
+    ) == ("app-view-warm", 0.0)
     assert menu_transition_observation_plan(
-        4.50, previous_snapshot_verified=False
+        4.199, previous_snapshot_verified=True
     ) == ("unavailable", 0.0)
-    assert menu_transition_observation_plan(5.499) == ("unavailable", 0.0)
+    assert app_view_warm_snapshot_budget_ready(4.20)
+    assert not app_view_warm_snapshot_budget_ready(4.199)
+    assert menu_transition_observation_plan(
+        4.243, previous_snapshot_verified=False
+    ) == ("app-view", 0.0)
+    assert menu_transition_observation_plan(4.199) == ("unavailable", 0.0)
     try:
         menu_transition_observation_plan(4.50, previous_snapshot_verified=1)
     except TypeError:

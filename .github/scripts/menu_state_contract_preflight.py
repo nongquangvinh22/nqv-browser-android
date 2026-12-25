@@ -1465,6 +1465,61 @@ def contract(source: str) -> tuple[str, ...]:
         and split_valid and not warm_hidden_adb_calls
     ):
         return ("menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",)
+
+    ui_tree_source = ast.get_source_segment(source, defs["ui_tree"]) or ""
+    app_snapshot_source = ast.get_source_segment(source, defs.get("application_ui_tree_snapshot")) or ""
+    nonce_helper_node = defs.get("_new_app_view_request_id")
+    nonce_helper_source = (
+        ast.get_source_segment(source, nonce_helper_node) if nonce_helper_node is not None else ""
+    ) or ""
+    poller_source = ast.get_source_segment(
+        source, defs["wait_for_menu_observation_until_decisive"]
+    ) or ""
+    if (
+        "required_observation = APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS"
+        not in ui_tree_source
+    ):
+        return ("menu-confirmation-single-dispatch-budget-gate-missing",)
+    if (
+        "absolute_deadline=observation_deadline" not in ui_tree_source
+        or "deadline = float(absolute_deadline)" not in app_snapshot_source
+    ):
+        return ("menu-confirmation-absolute-deadline-not-inherited",)
+    if (
+        "APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS" not in app_snapshot_source
+        or "def _deadline_step_timeout" not in app_snapshot_source
+        or "_deadline_step_timeout(" not in app_snapshot_source
+    ):
+        return ("menu-confirmation-per-step-deadline-cap-missing",)
+    if (
+        "seen_request_ids" not in nonce_helper_source
+        or "candidate not in seen_request_ids" not in nonce_helper_source
+        or "_new_app_view_request_id(seen_request_ids)" not in app_snapshot_source
+    ):
+        return ("menu-confirmation-fresh-request-id-reservation-missing",)
+    if (
+        "app_view_snapshot_start_stall_retry_allowed(" not in app_snapshot_source
+        or "retry_count=0" not in app_snapshot_source
+        or "_new_app_view_request_id(seen_request_ids)" not in app_snapshot_source
+    ):
+        return ("menu-confirmation-hwui-retry-cause-or-cap-guard-missing",)
+    if (
+        "active_owner_identity" not in poller_source
+        or "owner_identity != active_owner_identity" not in poller_source
+        or "last_sample_request_id" not in poller_source
+        or "snapshot_request_id == last_sample_request_id" not in poller_source
+        or "last_sample_observed_at" not in poller_source
+        or "observed_at <= last_sample_observed_at" not in poller_source
+    ):
+        return ("menu-confirmation-owner-nonce-monotonic-guard-missing",)
+    if (
+        "bool(getattr(error, \"terminal\", False))" not in poller_source
+        or "next_allowed_at is None" not in poller_source
+        or "next_allowed_at + APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS > deadline" not in poller_source
+        or "terminal_error = error" not in poller_source
+        or "break" not in poller_source
+    ):
+        return ("menu-confirmation-terminal-error-must-break-poller",)
     return ()
 
 
@@ -2000,6 +2055,80 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
 
 
 
+def run_menu_confirmation_mutation_fixtures(source: str) -> None:
+    """Reject removal of budget, HWUI-cause, nonce, owner, and terminal-break guards."""
+    def replace_region(start_anchor: str, end_anchor: str, old: str, new: str) -> str:
+        start = source.find(start_anchor)
+        end = source.find(end_anchor, start)
+        if start < 0 or end <= start:
+            raise AssertionError("confirmation mutation region not found: " + start_anchor)
+        region = source[start:end]
+        if region.count(old) != 1:
+            raise AssertionError("confirmation mutation anchor must occur exactly once: " + old)
+        return source[:start] + region.replace(old, new, 1) + source[end:]
+
+    cases = (
+        (
+            "budget-gate",
+            replace_region(
+                "def ui_tree(", "\ndef assert_expanded_video_host(",
+                "required_observation = APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+                "required_observation = APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+            ),
+            "menu-confirmation-single-dispatch-budget-gate-missing",
+        ),
+        (
+            "hwui-cause",
+            replace_region(
+                "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(",
+                "app_view_snapshot_start_stall_retry_allowed(",
+                "app_view_snapshot_start_stall_retry_allowed_removed(",
+            ),
+            "menu-confirmation-hwui-retry-cause-or-cap-guard-missing",
+        ),
+        (
+            "request-id",
+            replace_region(
+                "def _new_app_view_request_id(", "\ndef application_ui_tree_snapshot(",
+                "candidate not in seen_request_ids",
+                "candidate not in ()",
+            ),
+            "menu-confirmation-fresh-request-id-reservation-missing",
+        ),
+        (
+            "active-owner",
+            replace_region(
+                "def wait_for_menu_observation_until_decisive(", "\ndef _test_menu_state_observation_hierarchy_fixtures(",
+                "elif owner_identity != active_owner_identity:",
+                "elif False:",
+            ),
+            "menu-confirmation-owner-nonce-monotonic-guard-missing",
+        ),
+        (
+            "terminal-break",
+            replace_region(
+                "def wait_for_menu_observation_until_decisive(", "\ndef _test_menu_state_observation_hierarchy_fixtures(",
+                "bool(getattr(error, \"terminal\", False))",
+                "False",
+            ),
+            "menu-confirmation-terminal-error-must-break-poller",
+        ),
+    )
+    for name, changed, expected in cases:
+        if changed == source:
+            raise AssertionError(name + " mutation did not alter the live embedded source")
+        observed = contract(changed)
+        if expected not in observed:
+            raise AssertionError(
+                name + " mutation escaped live confirmation contract: " + repr(observed)
+            )
+    print(
+        "[preflight][menu-confirmation-mutations] PASS "
+        "budget-gate/HWUI/requestId/active-owner/terminal-break=5/5",
+        flush=True,
+    )
+
+
 def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     """Reproduce #1333's logged app-view 52/33/19 -> marker-poor UIA transition."""
     tree = ast.parse(source)
@@ -2318,18 +2447,34 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     def make_runtime(output: Path):
         clock = FakeClock()
         routes = []
+        snapshot_number = 0
         def ui_tree_stub(
             observation_chain_item=None,
             observation_deadline=None,
             previous_snapshot_root=None,
+            seen_request_ids=None,
         ):
+            nonlocal snapshot_number
             provider = "app-view" if observation_deadline is not None else "uiautomator"
             routes.append({
                 "provider": provider,
                 "deadline": observation_deadline,
                 "previousSnapshotRoot": previous_snapshot_root,
             })
-            return app_closed if provider == "app-view" else uia_unknown
+            if provider != "app-view":
+                return uia_unknown
+            snapshot_number += 1
+            clock.now += 0.001
+            fresh_root = ET.fromstring(ET.tostring(app_closed, encoding="unicode"))
+            request_id = "nqv-view-3515623312335" + str(snapshot_number)
+            fresh_root.attrib["snapshot-request-id"] = request_id
+            fresh_root.attrib["snapshot-receipt-request-id"] = request_id
+            fresh_root.attrib["snapshot-observed-at-monotonic"] = repr(clock.monotonic())
+            if seen_request_ids is not None:
+                if request_id in seen_request_ids:
+                    raise AssertionError("fixture generated a duplicate app-view requestId")
+                seen_request_ids.add(request_id)
+            return fresh_root
         namespace = {
             "re": re, "ET": ET, "json": json, "time": clock,
             "MenuStateObservationTracker": MenuStateObservationTracker,
@@ -5062,6 +5207,7 @@ def main() -> None:
     run_menu_action_accessibility_target_fixtures(embedded)
     run_destination_dispatch_contract_mutations(embedded)
     embedded_mutation_count = run_embedded_mutation_fixtures(embedded)
+    run_menu_confirmation_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
     run_menu_snapshot_source_transition_fixture(embedded)
 
@@ -5088,7 +5234,7 @@ def main() -> None:
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
         f"AST-mutations={embedded_mutation_count}/{embedded_mutation_count}; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
         "all-menu-action-dispatch-labels=PASS; accessibility-label-aliases=PASS; dynamic-status=PASS; "
-        "fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
+        "fresh-dispatch-id=PASS; menu-confirmation-budget/HWUI/nonce/owner/terminal=PASS; idempotent-skip-policy=PASS; "
         "menu-scroll-reason-bindings=PASS; menu-action-route-acceptance=3-arg-baseline; "
         "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
