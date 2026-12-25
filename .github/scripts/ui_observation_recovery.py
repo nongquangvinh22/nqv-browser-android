@@ -78,7 +78,9 @@ APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS = (
     + APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
     + APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS
 )
-# Retain the former diagnostic estimate, but never use it as a dispatch gate.
+# Enforce the verified warm second-sample reserve: one complete dispatch plus
+# the measured 200ms owner-revalidation cushion. The dispatch-only floor above
+# remains distinct and applies after owner/receiver revalidation.
 APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS = (
     APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
     + APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS
@@ -219,7 +221,7 @@ def menu_transition_observation_plan(
     remaining_seconds: float,
     previous_snapshot_verified: bool = False,
 ) -> tuple[str, float]:
-    """Use a cold owner-bound route first, then a nonce-fresh same-owner warm sample."""
+    """Require 4.40s for a verified same-owner sample and 5.50s for a cold route."""
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("menu transition observation budgets must be finite")
@@ -227,9 +229,9 @@ def menu_transition_observation_plan(
         raise ValueError("menu transition observation budget cannot be negative")
     if type(previous_snapshot_verified) is not bool:
         raise TypeError("previous menu snapshot verification must be a boolean")
-    if previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:
+    if previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS:
         return ("app-view-warm", 0.0)
-    if remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:
+    if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
         return ("app-view", 0.0)
     return ("unavailable", 0.0)
 
@@ -326,11 +328,11 @@ def app_view_fallback_budget_ready(remaining_seconds: float) -> bool:
 
 
 def app_view_warm_snapshot_budget_ready(remaining_seconds: float) -> bool:
-    """Require the measured Looper, poll, result-read and bounded fresh-receipt window."""
+    """Require the full 4.40s verified warm-sample reserve, including its 200ms cushion."""
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("warm app-view snapshot budgets must be finite")
-    return remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+    return remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
 
 
 def app_view_snapshot_start_stall_retry_allowed(
@@ -3546,27 +3548,31 @@ def run_fixtures() -> int:
     assert app_view_owner_probe_timeout(6.797) == APP_VIEW_OWNER_PROBE_MAX_SECONDS
     assert app_view_marker_budget_ready(6.797 - APP_VIEW_OWNER_PROBE_MAX_SECONDS)
     assert ui_observation_plan(5.499, grace_available=False) == ("unavailable", 0.0)
-    # Menu planning checks only the time for one complete snapshot. Owner/readiness
-    # probes then consume their actual bounded time; the final pre-broadcast gate
-    # repeats this same single-snapshot floor without a hypothetical retry reserve.
-    for menu_remaining in (10.0, 8.75, 5.50, 4.243, 4.20):
+    # Menu transitions keep the routes distinct: a verified same-owner second
+    # sample needs 4.40s; a cold owner/marker route needs the full 5.50s window.
+    # The 4.20s dispatch-only floor remains unchanged after warm owner revalidation.
+    for menu_remaining in (10.0, 8.75, 5.50):
         assert menu_transition_observation_plan(menu_remaining) == ("app-view", 0.0)
     assert abs(APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS - 4.20) < 0.001
     assert abs(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 4.40) < 0.001
     assert menu_transition_observation_plan(
-        4.243, previous_snapshot_verified=True
+        4.40, previous_snapshot_verified=True
     ) == ("app-view-warm", 0.0)
+    assert menu_transition_observation_plan(
+        4.399, previous_snapshot_verified=True
+    ) == ("unavailable", 0.0)
     assert menu_transition_observation_plan(
         4.20, previous_snapshot_verified=True
-    ) == ("app-view-warm", 0.0)
-    assert menu_transition_observation_plan(
-        4.199, previous_snapshot_verified=True
     ) == ("unavailable", 0.0)
-    assert app_view_warm_snapshot_budget_ready(4.20)
-    assert not app_view_warm_snapshot_budget_ready(4.199)
+    assert app_view_warm_snapshot_budget_ready(4.40)
+    assert not app_view_warm_snapshot_budget_ready(4.399)
+    assert menu_transition_observation_plan(
+        4.50, previous_snapshot_verified=False
+    ) == ("unavailable", 0.0)
+    assert menu_transition_observation_plan(5.499) == ("unavailable", 0.0)
     assert menu_transition_observation_plan(
         4.243, previous_snapshot_verified=False
-    ) == ("app-view", 0.0)
+    ) == ("unavailable", 0.0)
     assert menu_transition_observation_plan(4.199) == ("unavailable", 0.0)
     try:
         menu_transition_observation_plan(4.50, previous_snapshot_verified=1)
@@ -3908,37 +3914,37 @@ def run_fixtures() -> int:
 
     mutated_menu_transition_floor = policy_ast_mutation_if_test(
         "menu_transition_observation_plan",
-        "remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
         "remaining >= APP_VIEW_FALLBACK_MINIMUM_SECONDS",
         "menu-transition-floor",
     )
 
     mutated_menu_warm_owner_gate = policy_ast_mutation_if_test(
         "menu_transition_observation_plan",
-        "previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
-        "remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
         "menu-transition-warm-owner-gate",
     )
     menu_warm_owner_reason = (
-        "a warm menu route requires a verified prior owner; an unverified 4.243s sample stays cold"
+        "a warm menu route requires a verified prior owner; an unverified 4.40s sample stays below the 5.50s cold gate"
     )
     expect_policy_rejection(
         "menu-transition-warm-owner-gate",
         mutated_menu_warm_owner_gate,
         lambda policy: require_policy(
-            policy["menu_transition_observation_plan"](4.243, False) == ("app-view", 0.0),
+            policy["menu_transition_observation_plan"](4.40, False) == ("unavailable", 0.0),
             menu_warm_owner_reason,
         ),
         menu_warm_owner_reason,
     )
     menu_transition_floor_reason = (
-        "menu transitions must retain the 4.20s complete single-dispatch window"
+        "menu transitions must retain the 5.50s complete cold owner/marker window"
     )
     expect_policy_rejection(
         "menu-transition-floor",
         mutated_menu_transition_floor,
         lambda policy: require_policy(
-            policy["menu_transition_observation_plan"](4.243, False) == ("app-view", 0.0),
+            policy["menu_transition_observation_plan"](5.499, False) == ("unavailable", 0.0),
             menu_transition_floor_reason,
         ),
         menu_transition_floor_reason,
