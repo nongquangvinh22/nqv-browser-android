@@ -40,6 +40,51 @@ def definitions(source: str) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef
     }
 
 
+def embedded_fixture_import_bindings(
+    tree: ast.Module,
+    functions: list[ast.FunctionDef | ast.AsyncFunctionDef],
+) -> dict[str, object]:
+    """Import only globals referenced by extracted functions, from their source AST."""
+    referenced = {
+        node.id
+        for function in functions
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    import_nodes: list[ast.stmt] = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            aliases = [
+                alias for alias in statement.names
+                if (alias.asname or alias.name.split(".", 1)[0]) in referenced
+            ]
+            if aliases:
+                import_nodes.append(ast.Import(names=aliases))
+        elif isinstance(statement, ast.ImportFrom):
+            aliases = [
+                alias for alias in statement.names
+                if alias.name != "*"
+                and (alias.asname or alias.name) in referenced
+            ]
+            if aliases:
+                import_nodes.append(ast.ImportFrom(
+                    module=statement.module,
+                    names=aliases,
+                    level=statement.level,
+                ))
+    namespace: dict[str, object] = {}
+    if import_nodes:
+        import_module = ast.Module(body=import_nodes, type_ignores=[])
+        ast.fix_missing_locations(import_module)
+        exec(
+            compile(import_module, "<embedded-fixture-imports>", "exec"),
+            namespace,
+            namespace,
+        )
+    namespace.pop("__builtins__", None)
+    return namespace
+
+
 def named(node: ast.AST, name: str) -> bool:
     return isinstance(node, ast.Name) and node.id == name
 
@@ -294,7 +339,8 @@ def contract(source: str) -> tuple[str, ...]:
     expected_observer_warm_route_call = ast.parse(
         "ui_tree(observation_chain_item=target, "
         "observation_deadline=min(deadline, float(observation_deadline)), "
-        "previous_snapshot_root=last_verified_root)",
+        "previous_snapshot_root=last_verified_root, "
+        "seen_request_ids=seen_request_ids)",
         mode="eval",
     ).body
     observer_route_shape_valid = (
@@ -1512,12 +1558,28 @@ def contract(source: str) -> tuple[str, ...]:
         or "observed_at <= last_sample_observed_at" not in poller_source
     ):
         return ("menu-confirmation-owner-nonce-monotonic-guard-missing",)
+    expected_terminal_guard = ast.parse(
+        'bool(getattr(error, "terminal", False)) or '
+        "next_allowed_at is None or remaining <= 0.0",
+        mode="eval",
+    ).body
+    terminal_break_guards = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected_terminal_guard, include_attributes=False)
+        and any(
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and named(statement.targets[0], "terminal_error")
+            and named(statement.value, "error")
+            for statement in node.body
+        )
+        and any(isinstance(statement, ast.Break) for statement in node.body)
+    ]
     if (
-        "bool(getattr(error, \"terminal\", False))" not in poller_source
-        or "next_allowed_at is None" not in poller_source
+        len(terminal_break_guards) != 1
         or "next_allowed_at + APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS > deadline" not in poller_source
-        or "terminal_error = error" not in poller_source
-        or "break" not in poller_source
     ):
         return ("menu-confirmation-terminal-error-must-break-poller",)
     return ()
@@ -1812,6 +1874,29 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("warm-owner forwarding mutation could not isolate the warm ui_tree branch")
         owner_calls[0].keywords.remove(owner_keyword)
 
+    elif kind == "warm-seen-request-id-forwarding":
+        route_test = ast.parse("observation_deadline is None", mode="eval").body
+        route_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(route_test, include_attributes=False)
+        ]
+        warm_calls = [
+            node for statement in route_guards[0].orelse
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ] if len(route_guards) == 1 else []
+        id_keywords = [
+            keyword for call in warm_calls for keyword in call.keywords
+            if keyword.arg == "seen_request_ids" and named(keyword.value, "seen_request_ids")
+        ]
+        if len(warm_calls) != 1 or len(id_keywords) != 1:
+            raise AssertionError(
+                "warm request-ID forwarding mutation expected one exact warm-only seen_request_ids binding"
+            )
+        warm_calls[0].keywords.remove(id_keywords[0])
+
     elif kind == "warm-owner-cold-route-forwarding":
         route_test = ast.parse("observation_deadline is None", mode="eval").body
         route_guards = [
@@ -2057,66 +2142,173 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
 
 def run_menu_confirmation_mutation_fixtures(source: str) -> None:
     """Reject removal of budget, HWUI-cause, nonce, owner, and terminal-break guards."""
-    def replace_region(start_anchor: str, end_anchor: str, old: str, new: str) -> str:
-        start = source.find(start_anchor)
-        end = source.find(end_anchor, start)
-        if start < 0 or end <= start:
-            raise AssertionError("confirmation mutation region not found: " + start_anchor)
-        region = source[start:end]
-        if region.count(old) != 1:
-            raise AssertionError("confirmation mutation anchor must occur exactly once: " + old)
-        return source[:start] + region.replace(old, new, 1) + source[end:]
+    def mutate_function(
+        function_name: str,
+        mutation_name: str,
+        select_target,
+        replacement_expression: str,
+    ) -> str:
+        # Parse the entire embedded source. String boundary markers can occur
+        # inside other functions and are not safe Python slicing delimiters.
+        tree = ast.parse(source, filename="<menu-confirmation-source>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == function_name
+        ]
+        if len(functions) != 1:
+            raise AssertionError(
+                mutation_name + " AST mutation expected exactly one top-level FunctionDef "
+                + function_name + ", found " + str(len(functions))
+            )
+        function = functions[0]
+        targets = select_target(function)
+        if len(targets) != 1:
+            raise AssertionError(
+                mutation_name + " AST mutation expected exactly one live target, found "
+                + str(len(targets))
+            )
+        target = targets[0]
+        replacement_node = ast.parse(replacement_expression, mode="eval").body
+        replacement_text = ast.unparse(replacement_node).encode("utf-8")
+        encoded_source = source.encode("utf-8")
+        line_offsets = []
+        offset = 0
+        for line in source.splitlines(keepends=True):
+            line_offsets.append(offset)
+            offset += len(line.encode("utf-8"))
+        if (
+            not hasattr(target, "lineno")
+            or not hasattr(target, "end_lineno")
+            or not hasattr(target, "col_offset")
+            or not hasattr(target, "end_col_offset")
+        ):
+            raise AssertionError(mutation_name + " AST target has no source span")
+        if target.lineno < 1 or target.end_lineno > len(line_offsets):
+            raise AssertionError(mutation_name + " AST target line span is outside embedded source")
+        # CPython AST column offsets are UTF-8 byte offsets, so apply them to
+        # encoded_source rather than Python character indices.
+        target_start = line_offsets[target.lineno - 1] + target.col_offset
+        target_end = line_offsets[target.end_lineno - 1] + target.end_col_offset
+        if target_start < 0 or target_end <= target_start or target_end > len(encoded_source):
+            raise AssertionError(mutation_name + " AST source span is invalid")
+        changed_bytes = (
+            encoded_source[:target_start] + replacement_text + encoded_source[target_end:]
+        )
+        changed = changed_bytes.decode("utf-8")
+        ast.parse(changed, filename="<menu-confirmation-mutated-source>")
+        compile(changed, "<menu-confirmation-mutated-source>", "exec")
+        if changed == source:
+            raise AssertionError(mutation_name + " mutation did not alter the live embedded source")
+        return changed
+    def budget_target(function: ast.FunctionDef) -> list[ast.AST]:
+        return [
+            node.value for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and named(node.targets[0], "required_observation")
+            and named(node.value, "APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS")
+        ]
+
+    def hwui_target(function: ast.FunctionDef) -> list[ast.AST]:
+        return [
+            node.func for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and named(node.func, "app_view_snapshot_start_stall_retry_allowed")
+        ]
+
+    def request_id_target(function: ast.FunctionDef) -> list[ast.AST]:
+        return [
+            node.comparators[0] for node in ast.walk(function)
+            if isinstance(node, ast.Compare)
+            and named(node.left, "candidate")
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.NotIn)
+            and len(node.comparators) == 1
+            and named(node.comparators[0], "seen_request_ids")
+        ]
+
+    def active_owner_target(function: ast.FunctionDef) -> list[ast.AST]:
+        return [
+            node.test for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and named(node.test.left, "owner_identity")
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.NotEq)
+            and len(node.test.comparators) == 1
+            and named(node.test.comparators[0], "active_owner_identity")
+        ]
+
+    expected_terminal_guard = ast.parse(
+        'bool(getattr(error, "terminal", False)) or '
+        "next_allowed_at is None or remaining <= 0.0",
+        mode="eval",
+    ).body
+
+    def terminal_break_target(function: ast.FunctionDef) -> list[ast.AST]:
+        targets = []
+        for node in ast.walk(function):
+            if not (
+                isinstance(node, ast.If)
+                and ast.dump(node.test, include_attributes=False)
+                    == ast.dump(expected_terminal_guard, include_attributes=False)
+                and any(
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and named(statement.targets[0], "terminal_error")
+                    and named(statement.value, "error")
+                    for statement in node.body
+                )
+                and any(isinstance(statement, ast.Break) for statement in node.body)
+                and isinstance(node.test, ast.BoolOp)
+                and node.test.values
+            ):
+                continue
+            targets.append(node.test.values[0])
+        return targets
 
     cases = (
         (
             "budget-gate",
-            replace_region(
-                "def ui_tree(", "\ndef assert_expanded_video_host(",
-                "required_observation = APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
-                "required_observation = APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+            mutate_function(
+                "ui_tree", "budget-gate", budget_target, "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
             ),
             "menu-confirmation-single-dispatch-budget-gate-missing",
         ),
         (
             "hwui-cause",
-            replace_region(
-                "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(",
-                "app_view_snapshot_start_stall_retry_allowed(",
-                "app_view_snapshot_start_stall_retry_allowed_removed(",
+            mutate_function(
+                "application_ui_tree_snapshot", "hwui-cause", hwui_target, "app_view_snapshot_start_stall_retry_allowed_removed",
             ),
             "menu-confirmation-hwui-retry-cause-or-cap-guard-missing",
         ),
         (
             "request-id",
-            replace_region(
-                "def _new_app_view_request_id(", "\ndef application_ui_tree_snapshot(",
-                "candidate not in seen_request_ids",
-                "candidate not in ()",
+            mutate_function(
+                "_new_app_view_request_id", "request-id", request_id_target, "()",
             ),
             "menu-confirmation-fresh-request-id-reservation-missing",
         ),
         (
             "active-owner",
-            replace_region(
-                "def wait_for_menu_observation_until_decisive(", "\ndef _test_menu_state_observation_hierarchy_fixtures(",
-                "elif owner_identity != active_owner_identity:",
-                "elif False:",
+            mutate_function(
+                "wait_for_menu_observation_until_decisive", "active-owner", active_owner_target, "False",
             ),
             "menu-confirmation-owner-nonce-monotonic-guard-missing",
         ),
         (
             "terminal-break",
-            replace_region(
-                "def wait_for_menu_observation_until_decisive(", "\ndef _test_menu_state_observation_hierarchy_fixtures(",
-                "bool(getattr(error, \"terminal\", False))",
-                "False",
+            mutate_function(
+                "wait_for_menu_observation_until_decisive", "terminal-break", terminal_break_target, "False",
             ),
             "menu-confirmation-terminal-error-must-break-poller",
         ),
     )
+    if tuple(name for name, _, _ in cases) != (
+        "budget-gate", "hwui-cause", "request-id", "active-owner", "terminal-break"
+    ):
+        raise AssertionError("confirmation mutation fixture lost one of its five independent guards")
     for name, changed, expected in cases:
-        if changed == source:
-            raise AssertionError(name + " mutation did not alter the live embedded source")
         observed = contract(changed)
         if expected not in observed:
             raise AssertionError(
@@ -2124,10 +2316,9 @@ def run_menu_confirmation_mutation_fixtures(source: str) -> None:
             )
     print(
         "[preflight][menu-confirmation-mutations] PASS "
-        "budget-gate/HWUI/requestId/active-owner/terminal-break=5/5",
+        "budget-gate/HWUI/requestId/active-owner/terminal-break=5/5; targets=AST-span",
         flush=True,
     )
-
 
 def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     """Reproduce #1333's logged app-view 52/33/19 -> marker-poor UIA transition."""
@@ -2357,12 +2548,20 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     app_closed_native_only = make_snapshot(
         "app-native-view-plus-webview-dom", 14, 0
     )
-    native_fixture_ns = {
+    fixture_imports = embedded_fixture_import_bindings(tree, selected)
+    missing_imports = {"math", "time"} - fixture_imports.keys()
+    if missing_imports:
+        raise AssertionError(
+            "menu snapshot fixture did not inherit production AST imports: "
+            + repr(sorted(missing_imports))
+        )
+    native_fixture_ns = dict(fixture_imports)
+    native_fixture_ns.update({
         "re": re, "ET": ET, "classify_menu_state_observation": classify_menu_state_observation,
         "menu_unknown_stagnation_outcome": menu_unknown_stagnation_outcome,
         "menu_transition_deadline_outcome": menu_transition_deadline_outcome,
         "MenuStateObservationTracker": MenuStateObservationTracker,
-    }
+    })
     native_module = ast.Module(body=selected, type_ignores=[])
     ast.fix_missing_locations(native_module)
     exec(
@@ -2475,7 +2674,8 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
                     raise AssertionError("fixture generated a duplicate app-view requestId")
                 seen_request_ids.add(request_id)
             return fresh_root
-        namespace = {
+        namespace = dict(fixture_imports)
+        namespace.update({
             "re": re, "ET": ET, "json": json, "time": clock,
             "MenuStateObservationTracker": MenuStateObservationTracker,
             "classify_menu_state_observation": classify_menu_state_observation,
@@ -2487,7 +2687,9 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
                 "_verified_app_owned_snapshot_identity"
             ],
             "ui_tree": ui_tree_stub, "ui_text": ui_text, "out": output,
-        }
+        })
+        if namespace.get("time") is not clock:
+            raise AssertionError("menu snapshot fixture must retain its deterministic FakeClock override")
         module = ast.Module(body=selected, type_ignores=[])
         ast.fix_missing_locations(module)
         exec(compile(module, "<menu-#1333-provider-fixture>", "exec"), namespace, namespace)
@@ -2752,6 +2954,16 @@ def run_embedded_mutation_fixtures(source: str) -> int:
             },
         )
 
+    expect_rejected(
+        source, "wait_for_menu_observation_until_decisive",
+        "warm-seen-request-id-forwarding",
+        "menu-warm-snapshot-owner-not-forwarded", exact=True,
+    )
+    print(
+        "[preflight][menu-warm-request-id] PASS warm-only seen_request_ids removal rejected=1/1",
+        flush=True,
+    )
+
     # Keep the progress-helper signature mutation independent of the exact 32-case menu matrix.
     # This preserves the 33rd negative assertion without changing the workflow AST matrix contract.
     expect_rejected(
@@ -2913,7 +3125,8 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         })
         return root
 
-    namespace = {
+    namespace = embedded_fixture_import_bindings(tree, [stamp_function, function])
+    namespace.update({
         "re": re,
         "time": time,
         "ET": ET,
@@ -2930,7 +3143,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         "ui_text": lambda observed_root: "Cài đặt",
         "record_ui_observation_progress": progress_calls.append,
         "out": output,
-    }
+    })
     # Compile both production functions from this same AST: the live scroll
     # path calls the real timing stamper before passing its snapshot to policy.
     module = ast.Module(body=[stamp_function, function], type_ignores=[])
@@ -3263,14 +3476,15 @@ def run_menu_action_accessibility_target_fixtures(source: str) -> None:
         descendants = list(scroll_view.iter("node"))
         return descendants if len(descendants) > 1 else list(root.iter("node"))
 
-    namespace = {
+    namespace = embedded_fixture_import_bindings(tree, [helper, resolver])
+    namespace.update({
         "json": json,
         "menu_destination_dispatch_label": menu_destination_dispatch_label,
         "_menu_scroll_scoped_nodes": scoped_nodes,
         "menu_action_target_center": menu_action_target_center,
         "re": re,
         "out": FakeOutput(),
-    }
+    })
     module = ast.Module(body=[helper, resolver], type_ignores=[])
     ast.fix_missing_locations(module)
     exec(compile(module, "<menu-action-accessibility-fixture>", "exec"), namespace, namespace)

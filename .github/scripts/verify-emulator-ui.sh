@@ -6089,12 +6089,89 @@ def application_ui_tree_snapshot(
     readiness = None
 
     if warm_candidate:
-        owner_kind = previous_identity["ownerKind"]
-        owner_line = "active owner pinned by the immediately preceding verified app-owned snapshot"
-        readiness = dict(previous_identity)
-        readiness["accepted"] = True
-        readiness["ready"] = True
-        warm_snapshot = True
+        owner_probe_started = time.monotonic()
+        owner_probe_deadline = app_view_owner_probe_deadline(
+            owner_probe_started,
+            deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+        )
+        owner_probe_fallback_state = {"attempted": False}
+        owner_probe_attempts = 0
+        while (
+            owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
+            and time.monotonic() < owner_probe_deadline
+        ):
+            owner_remaining = min(
+                owner_probe_deadline - time.monotonic(),
+                deadline - time.monotonic()
+                - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+            )
+            owner_timeout = app_view_owner_probe_attempt_timeout(
+                owner_remaining,
+                APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts,
+            )
+            if owner_timeout is None or owner_timeout <= 0.05:
+                break
+            owner_probe_attempts += 1
+            try:
+                owner_result = bounded_adb_command(
+                    ["shell", "dumpsys", "activity", "activities"],
+                    timeout=owner_timeout,
+                    check=False,
+                    return_result=True,
+                )
+                owner_dump = owner_result.stdout if isinstance(owner_result.stdout, str) else ""
+            except Exception as error:
+                owner_dump = ""
+                owner_observations.append("owner-probe-error:" + repr(error))
+            owner_kind, owner_line = _app_view_foreground_owner(owner_dump, package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)
+            if owner_kind is not None:
+                break
+            owner_observations.append(owner_line)
+            owner_sleep_budget = owner_probe_deadline - time.monotonic()
+            if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
+                time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
+        if owner_kind is None:
+            raise UiObservationUnavailableError(
+                "uiautomator-app-snapshot-foreground-owner-unavailable: "
+                f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
+                f"activityDump={owner_dump[-1800:]}"
+            )
+        if owner_kind != previous_identity["ownerKind"]:
+            raise UiObservationUnavailableError(
+                "app-view warm snapshot rejected a changed foreground owner; "
+                f"previous={previous_identity['ownerKind']!r}; current={owner_kind!r}; "
+                f"owner={owner_line!r}",
+                code="warm_owner_identity_revalidation_failed",
+                request_id="", terminal=True,
+            )
+        readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        marker_remaining = readiness_deadline - time.monotonic()
+        if not app_view_marker_budget_ready(marker_remaining):
+            raise UiObservationUnavailableError(
+                "warm app-view owner revalidation lost its independent marker window; "
+                f"remaining={max(0.0, marker_remaining):.3f}s "
+                f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s"
+            )
+        if owner_kind == previous_identity["ownerKind"]:
+            readiness = wait_for_acceptance_channel_ready(
+                owner_kind,
+                'PrivateActivity' if owner_kind == 'private' else 'MainActivity',
+                package + (':private' if owner_kind == 'private' else ''),
+                timeout=min(8.0, marker_remaining),
+                label='uiautomator-app-snapshot-owner-revalidation',
+                external_deadline=readiness_deadline,
+            )
+            warm_snapshot = _app_view_snapshot_identity_matches_readiness(
+                previous_identity, owner_kind, readiness
+            )
+            if not warm_snapshot:
+                raise UiObservationUnavailableError(
+                    "app-view warm snapshot rejected changed PID/process/Activity/receiver readiness identity; "
+                    f"previous={previous_identity!r}; readiness={readiness!r}",
+                    code="warm_owner_identity_revalidation_failed",
+                    request_id="", terminal=True,
+                )
     else:
         owner_probe_started = time.monotonic()
         owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
@@ -6118,7 +6195,7 @@ def application_ui_tree_snapshot(
             try:
                 owner_result = bounded_adb_command(
                     ["shell", "dumpsys", "activity", "activities"],
-                    timeout=_deadline_step_timeout(owner_timeout, "cold-owner-dumpsys"),
+                    timeout=owner_timeout,
                     check=False,
                     return_result=True,
                 )
@@ -6139,7 +6216,6 @@ def application_ui_tree_snapshot(
                 f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
                 f"activityDump={owner_dump[-1800:]}"
             )
-
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
     action = (
@@ -13872,11 +13948,35 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             violations.append("explicit-warm-candidate-gate")
         if "readiness = {\n            \"pid\": previous_identity[\"pid\"]" in candidate:
             violations.append("never-synthesize-current-readiness-from-previous-tree")
+        nonce_assignments = {
+            name: [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == name
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "_new_app_view_request_id"
+                and len(node.value.args) == 1
+                and isinstance(node.value.args[0], ast.Name)
+                and node.value.args[0].id == "seen_request_ids"
+            ]
+            for name in ("request_id", "retry_request_id")
+        }
+        ordered_nonce_assignments = (
+            nonce_assignments["request_id"] + nonce_assignments["retry_request_id"]
+        )
         if (
-            candidate.find("_app_view_foreground_owner(owner_dump, package, fallback_deadline=owner_probe_deadline, fallback_state=owner_probe_fallback_state)")
-            >= candidate.find("_app_view_snapshot_identity_matches_readiness(")
-            or candidate.find("_app_view_snapshot_identity_matches_readiness(")
-            >= candidate.find('request_id = "nqv-view-"')
+            len(owner_calls) != 2
+            or len(identity_calls) != 1
+            or len(nonce_assignments["request_id"]) != 1
+            or len(nonce_assignments["retry_request_id"]) != 1
+            or min(call.lineno for call in owner_calls) >= identity_calls[0].lineno
+            or any(
+                identity_calls[0].lineno >= node.lineno
+                for node in ordered_nonce_assignments
+            )
         ):
             violations.append("owner-and-receipt-revalidation-before-new-snapshot-dispatch")
         return tuple(violations)
@@ -13908,6 +14008,33 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         removed_identity_gate_mutation
     ):
         raise AssertionError("Removing exact current-owner identity validation escaped its mutation")
+
+    if normal_snapshot_member.count(
+        "request_id = _new_app_view_request_id(seen_request_ids)"
+    ) != 1:
+        raise AssertionError("Warm-owner nonce-order mutation expected one live request-ID reservation")
+    removed_nonce_reservation_mutation = normal_snapshot_member.replace(
+        "request_id = _new_app_view_request_id(seen_request_ids)",
+        'request_id = "nqv-view-" + str(time.monotonic_ns())',
+        1,
+    )
+    if "owner-and-receipt-revalidation-before-new-snapshot-dispatch" not in warm_owner_revalidation_violations(
+        removed_nonce_reservation_mutation
+    ):
+        raise AssertionError("Removing the post-revalidation seen_request_ids nonce allocator escaped its AST mutation")
+    if normal_snapshot_member.count(
+        "retry_request_id = _new_app_view_request_id(seen_request_ids)"
+    ) != 1:
+        raise AssertionError("Warm-owner retry nonce mutation expected one live request-ID reservation")
+    removed_retry_nonce_mutation = normal_snapshot_member.replace(
+        "retry_request_id = _new_app_view_request_id(seen_request_ids)",
+        'retry_request_id = "nqv-view-" + str(time.monotonic_ns())',
+        1,
+    )
+    if "owner-and-receipt-revalidation-before-new-snapshot-dispatch" not in warm_owner_revalidation_violations(
+        removed_retry_nonce_mutation
+    ):
+        raise AssertionError("Removing the post-revalidation seen_request_ids retry allocator escaped its AST mutation")
 
     def mutate_owner_readiness_route(candidate, guard_expression):
         mutation_tree = ast.parse(candidate, filename="<owner-readiness-route-mutation>")
@@ -18747,7 +18874,7 @@ def wait_for_menu_observation_until_decisive(
             else:
                 root = ui_tree(
                     observation_chain_item=target,
-                    observation_deadline=deadline,
+                    observation_deadline=min(deadline, float(observation_deadline)),
                     previous_snapshot_root=last_verified_root,
                     seen_request_ids=seen_request_ids,
                 )
