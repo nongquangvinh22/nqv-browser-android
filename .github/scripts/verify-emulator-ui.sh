@@ -13263,6 +13263,7 @@ def _test_ui_observation_budget_1071():
         "Menu ScrollView inset duplicate-pending guard",
         "Menu ScrollView inset frame-bounded deadline",
         "Menu ScrollView inset enqueue-failure cleanup",
+        "Absolute-deadline dispatch floor",
     }
     expected_harness_mutations.update({
         "Launcher stable sample count",
@@ -13272,12 +13273,12 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 90 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 91 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 90 unique live-source mutations: "
+            "Harness mutation matrix must reject all 91 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
-    print("[acceptance][harness-mutation-matrix] PASS mutations=90", flush=True)
+    print("[acceptance][harness-mutation-matrix] PASS mutations=91", flush=True)
 
     if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
         raise AssertionError("8.75s must select a complete UIAutomator observation cycle")

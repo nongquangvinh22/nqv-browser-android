@@ -1247,8 +1247,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 90 unique live-source mutations",
-              "len(harness_mutations_rejected) != 90",
+              "all 91 unique live-source mutations",
+              "len(harness_mutations_rejected) != 91",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1465,9 +1465,9 @@ jobs:
               "expected_harness_mutations = {",
               "Warm fallback route",
               "Cold fallback route",
-              "len(harness_mutations_rejected) != 90",
+              "len(harness_mutations_rejected) != 91",
               "set(harness_mutations_rejected) != expected_harness_mutations",
-              "mutations=90",
+              "mutations=91",
               "def mutate_unique_call_target(",
               "def mutate_unique_assignment_call(",
               "def mutate_unique_call_argument(",
