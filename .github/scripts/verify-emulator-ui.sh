@@ -867,6 +867,34 @@ class UiObservationUnavailableError(RuntimeError):
         self.min_required_ms = min_required_ms
 
 
+def _wrap_ui_tree_fallback_unavailable(fallback_error, message):
+    """Preserve retry classification/metadata across the shared ui_tree fallback boundary."""
+    request_match = re.search(r"(?:request|nonce)=([A-Za-z0-9_-]+)", str(fallback_error))
+    failure_request_id = (
+        getattr(fallback_error, "request_id", "")
+        or (request_match.group(1) if request_match else "")
+    )
+    return UiObservationUnavailableError(
+        message,
+        code=getattr(fallback_error, "code", "app_view_snapshot_terminal"),
+        request_id=failure_request_id,
+        terminal=bool(getattr(fallback_error, "terminal", True)),
+        next_allowed_at=getattr(fallback_error, "next_allowed_at", None),
+        remaining_ms=getattr(fallback_error, "remaining_ms", None),
+        min_required_ms=getattr(fallback_error, "min_required_ms", None),
+    )
+
+
+MAX_MENU_SNAPSHOT_DISPATCH_COMMAND_RECOVERIES = 1
+
+
+def _menu_snapshot_dispatch_recovery_allowed(error_code, recovery_count):
+    return (
+        error_code == "snapshot_dispatch_command_usage_rejected"
+        and recovery_count < MAX_MENU_SNAPSHOT_DISPATCH_COMMAND_RECOVERIES
+    )
+
+
 class LauncherStateUnavailableError(RuntimeError):
     """The launcher did not reach the expected app-drawer state after bounded gestures."""
 
@@ -1943,6 +1971,112 @@ def _debug_broadcast_args(action, request_id):
     return (
         "shell", "am", "broadcast", "-a", action,
         "--es", "requestId", request_id,
+    )
+
+
+def _warm_app_view_snapshot_command_args(action, request_id, package, receipt_path):
+    """Build one adb shell command without a second nested shell invocation."""
+    if not re.fullmatch(r"vn\.nongquangvinh\.nqvbrowser(?::private)?", str(package)):
+        raise ValueError("warm app-view package is not a registered NQV process")
+    if not re.fullmatch(
+        r"cache/nqv-ui-tree-dispatch-nqv-view-[0-9]+\.json", str(receipt_path)
+    ):
+        raise ValueError("warm app-view receipt path is not a nonce-scoped cache file")
+    broadcast_args = _debug_broadcast_args(action, request_id)
+    if not broadcast_args or broadcast_args[0] != "shell":
+        raise ValueError("warm app-view broadcast argv must begin with adb shell")
+    command = (
+        " ".join(broadcast_args[1:])
+        + "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; "
+        + "run-as " + package + " cat " + receipt_path
+    )
+    return ("shell", command)
+
+
+def _is_retryable_warm_snapshot_command_failure(
+    returncode, result_code, receipt, broadcast_output
+):
+    """Retry only explicit Activity Manager CLI usage failure before receiver entry."""
+    if type(returncode) is not int or result_code is not None or receipt is not None:
+        return False
+    output = str(broadcast_output or "")
+    folded = output.casefold()
+    if any(marker in folded for marker in (
+        "permission denial", "not allowed to send broadcast", "securityexception",
+    )):
+        return False
+    if "broadcast completed:" in folded or "starting: intent" in folded:
+        return False
+    return (
+        re.search(r"(?im)^\s*usage:\s*am(?:\s|$)", output) is not None
+        and re.search(r"(?i)\bam\s+broadcast\b", output) is not None
+    )
+
+
+def _test_warm_app_view_dispatch_recovery_contract():
+    action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
+    request_id = "nqv-view-123456789"
+    package = "vn.nongquangvinh.nqvbrowser"
+    receipt_path = "cache/nqv-ui-tree-dispatch-nqv-view-123456789.json"
+    args = _warm_app_view_snapshot_command_args(
+        action, request_id, package, receipt_path,
+    )
+    expected_command = (
+        "am broadcast -a " + action + " --es requestId " + request_id
+        + "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; "
+        + "run-as " + package + " cat " + receipt_path
+    )
+    if args != ("shell", expected_command) or "sh -c" in args[1]:
+        raise AssertionError(
+            "Warm app-view dispatch must use one adb shell command without nested shell invocation"
+        )
+    usage_output = (
+        "usage: am [subcommand] [options]\n"
+        "       am broadcast [--user USER_ID] [-a ACTION] [--es KEY VALUE]"
+    )
+    if not _is_retryable_warm_snapshot_command_failure(1, None, None, usage_output):
+        raise AssertionError("Explicit pre-dispatch am usage failure was not classified retryable")
+    if _is_retryable_warm_snapshot_command_failure(
+        1, None, None, "Permission Denial: not allowed to send broadcast"
+    ):
+        raise AssertionError("Broadcast permission denial must remain terminal")
+    if _is_retryable_warm_snapshot_command_failure(
+        0, None, None, "successful adb call with no receiver result"
+    ):
+        raise AssertionError("Ambiguous successful transport must not be blindly replayed")
+    if _is_retryable_warm_snapshot_command_failure(
+        1, 100, {"accepted": True}, usage_output
+    ):
+        raise AssertionError("A receiver-acknowledged dispatch must not be retried")
+    retry_error = UiObservationUnavailableError(
+        "pre-dispatch command usage failure",
+        code="snapshot_dispatch_command_usage_rejected",
+        request_id=request_id,
+        terminal=False,
+        next_allowed_at=123.0,
+    )
+    wrapped = _wrap_ui_tree_fallback_unavailable(retry_error, "wrapped")
+    if (
+        wrapped.terminal
+        or wrapped.next_allowed_at != 123.0
+        or wrapped.request_id != request_id
+    ):
+        raise AssertionError("ui_tree wrapper must preserve bounded retry metadata")
+    if not _menu_snapshot_dispatch_recovery_allowed(
+        "snapshot_dispatch_command_usage_rejected", 0
+    ):
+        raise AssertionError("The first same-deadline dispatch recovery was withheld")
+    if _menu_snapshot_dispatch_recovery_allowed(
+        "snapshot_dispatch_command_usage_rejected", 1
+    ):
+        raise AssertionError("A second dispatch recovery exceeded the one-retry cap")
+    if _menu_snapshot_dispatch_recovery_allowed("snapshot_dispatch_rejected", 0):
+        raise AssertionError("A true receiver-side rejection must remain terminal")
+    print(
+        "[preflight][warm-app-view-dispatch-recovery] PASS direct-adb-shell/no-nested-sh; "
+        "am-usage-only-pre-entry-retry; permission/ambiguous/receiver-rejection-fail-closed; "
+        "wrapper-preserves-retry-metadata; one-fresh-nonce-retry-cap",
+        flush=True,
     )
 
 
@@ -6264,11 +6398,8 @@ def application_ui_tree_snapshot(
         if not re.fullmatch(r"nqv-view-[0-9]+", request_id):
             raise RuntimeError("warm app-view snapshot requestId is not a safe shell token")
         receipt_separator = "\n__NQV_WARM_UI_TREE_RECEIPT__\n"
-        warm_broadcast_command = " ".join(_debug_broadcast_args(action, request_id)[1:])
-        warm_snapshot_command = (
-            warm_broadcast_command
-            + "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; "
-            + "run-as " + package + " cat " + receipt_path
+        warm_snapshot_command_args = _warm_app_view_snapshot_command_args(
+            action, request_id, package, receipt_path,
         )
         if seen_request_ids is not None:
             if request_id in seen_request_ids:
@@ -6276,13 +6407,15 @@ def application_ui_tree_snapshot(
             seen_request_ids.add(request_id)
         current_request_id = request_id
         warm_dispatch_timed_out = False
+        warm_dispatch_returncode = None
         try:
             warm_dispatch_result = bounded_adb_command(
-                ["shell", "sh", "-c", warm_snapshot_command],
+                list(warm_snapshot_command_args),
                 timeout=min(APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS, dispatch_remaining),
                 check=False,
                 return_result=True,
             )
+            warm_dispatch_returncode = warm_dispatch_result.returncode
             combined_output = (
                 warm_dispatch_result.stdout
                 if isinstance(warm_dispatch_result.stdout, str) else ""
@@ -6297,11 +6430,23 @@ def application_ui_tree_snapshot(
             )
         separator_position = combined_output.find(receipt_separator)
         if separator_position < 0:
+            retryable_command_failure = _is_retryable_warm_snapshot_command_failure(
+                warm_dispatch_returncode, None, None, combined_output,
+            )
             raise UiObservationUnavailableError(
                 "warm app-view snapshot broadcast/receipt separator was not published; "
-                f"requestId={request_id}; transportTimedOut={warm_dispatch_timed_out}",
-                code="snapshot_dispatch_receipt_unavailable",
-                request_id=request_id, terminal=True,
+                f"requestId={request_id}; returncode={warm_dispatch_returncode!r}; "
+                f"transportTimedOut={warm_dispatch_timed_out}; "
+                f"retryableCommandFailure={retryable_command_failure}",
+                code=(
+                    "snapshot_dispatch_command_usage_rejected"
+                    if retryable_command_failure else "snapshot_dispatch_receipt_unavailable"
+                ),
+                request_id=request_id,
+                terminal=not retryable_command_failure,
+                next_allowed_at=(
+                    time.monotonic() + 0.12 if retryable_command_failure else None
+                ),
             )
         broadcast_output = combined_output[:separator_position]
         receipt_output = combined_output[
@@ -6368,15 +6513,30 @@ def application_ui_tree_snapshot(
             _classify_debug_receiver_delivery(result_code, broadcast_output)
             if receipt is None else "receiver-receipt-rejected"
         )
+        retryable_command_failure = (
+            warm_snapshot and _is_retryable_warm_snapshot_command_failure(
+                warm_dispatch_returncode, result_code, receipt, broadcast_output,
+            )
+        )
+        failure_code = (
+            "snapshot_dispatch_command_usage_rejected"
+            if retryable_command_failure else "snapshot_dispatch_rejected"
+        )
         raise UiObservationUnavailableError(
             "uiautomator-app-snapshot-dispatch-rejected: "
             f"delivery={delivery_kind}; "
             f"request={request_id}; action={action}; readiness={readiness!r}; resultCode={result_code}; "
             f"status={receipt_status!r}; queued={receipt_queued}; detail={receipt_detail!r}; "
             f"validation={receipt_validation!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
-            f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}",
-            code="snapshot_dispatch_rejected",
-            request_id=request_id, terminal=True,
+            f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}; "
+            f"warmDispatchReturncode={warm_dispatch_returncode!r}; "
+            f"retryableCommandFailure={retryable_command_failure}",
+            code=failure_code,
+            request_id=request_id,
+            terminal=not retryable_command_failure,
+            next_allowed_at=(
+                time.monotonic() + 0.12 if retryable_command_failure else None
+            ),
         )
 
     progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
@@ -8638,6 +8798,7 @@ def _extract_kotlin_braced_member(source, signature):
 
 def _test_ui_observation_budget_1071():
     """Bind #1071 timing and negative mutations to exact executable source functions."""
+    _test_warm_app_view_dispatch_recovery_contract()
     source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
     policy_source = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
     menu_press = source.rfind('capture_pointer_press("Menu NQV Browser"')
@@ -18092,21 +18253,18 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
                 getattr(fallback_error, "request_id", "")
                 or (request_match.group(1) if request_match else "")
             )
-            raise UiObservationUnavailableError(
-                "Bounded UI hierarchy unavailable; " + combined,
-                code=getattr(fallback_error, "code", "app_view_snapshot_terminal"),
-                request_id=failure_request_id, terminal=True,
+            raise _wrap_ui_tree_fallback_unavailable(
+                fallback_error, "Bounded UI hierarchy unavailable; " + combined,
             ) from fallback_error
         request_match = re.search(r"(?:request|nonce)=([A-Za-z0-9_-]+)", str(fallback_error))
         failure_request_id = (
             getattr(fallback_error, "request_id", "")
             or (request_match.group(1) if request_match else "")
         )
-        raise UiObservationUnavailableError(
+        raise _wrap_ui_tree_fallback_unavailable(
+            fallback_error,
             "Could not obtain a valid Android UI hierarchy; no UI assertion was evaluated. "
             + combined + "; evidence=screenshots/" + evidence_path.name,
-            code=getattr(fallback_error, "code", "app_view_snapshot_terminal"),
-            request_id=failure_request_id, terminal=True,
         ) from fallback_error
 
 def assert_expanded_video_host(evidence_prefix):
@@ -18960,6 +19118,7 @@ def wait_for_menu_observation_until_decisive(
     samples = []
     sample_root = None
     observation_attempts = []
+    dispatch_command_recovery_count = 0
     last_snapshot_timing = None
 
     def terminate_sample(error):
@@ -19223,6 +19382,28 @@ def wait_for_menu_observation_until_decisive(
             continue
         except UiObservationUnavailableError as error:
             attempt_completed_at = time.monotonic()
+            if error.code == "snapshot_dispatch_command_usage_rejected":
+                if _menu_snapshot_dispatch_recovery_allowed(
+                    error.code, dispatch_command_recovery_count
+                ):
+                    dispatch_command_recovery_count += 1
+                    print(
+                        "[acceptance][menu-snapshot-dispatch-recovery] "
+                        f"attempt={dispatch_command_recovery_count}/"
+                        f"{MAX_MENU_SNAPSHOT_DISPATCH_COMMAND_RECOVERIES} "
+                        "reason=proven-am-usage-failure; "
+                        "next=fresh-nonce+owner-readiness-revalidation; "
+                        f"remainingMs={max(0, int((deadline-time.monotonic())*1000))}",
+                        flush=True,
+                    )
+                else:
+                    error = UiObservationUnavailableError(
+                        "same-deadline menu snapshot dispatch recovery exhausted its "
+                        "one fresh-nonce attempt; " + str(error),
+                        code="snapshot_dispatch_command_retry_exhausted",
+                        request_id=error.request_id,
+                        terminal=True,
+                    )
             last_error = repr(error)
             nonce_match = re.search(r"(?:request|nonce)=([A-Za-z0-9_-]+)", last_error)
             failure_request_id = (

@@ -1662,7 +1662,18 @@ jobs:
 
 
               "APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS",
-              "warm_snapshot_command = (",
+              "_warm_app_view_snapshot_command_args(",
+              "_is_retryable_warm_snapshot_command_failure(",
+              "snapshot_dispatch_command_usage_rejected",
+              "MAX_MENU_SNAPSHOT_DISPATCH_COMMAND_RECOVERIES = 1",
+              "_menu_snapshot_dispatch_recovery_allowed(",
+              "dispatch_command_recovery_count = 0",
+              "next_allowed_at=getattr(fallback_error, ",
+              "terminal=bool(getattr(fallback_error, ",
+              "list(warm_snapshot_command_args)",
+              "_test_warm_app_view_dispatch_recovery_contract()",
+              "preflight][warm-app-view-dispatch-recovery]",
+              "next=fresh-nonce+owner-readiness-revalidation",
               "__NQV_WARM_UI_TREE_RECEIPT__",
               "timeout=min(APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS, dispatch_remaining)",
 
