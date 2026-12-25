@@ -1453,7 +1453,7 @@ def contract(source: str) -> tuple[str, ...]:
         if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")
     ]
     expected_warm_argv = ast.parse(
-        '["shell", "sh", "-c", warm_snapshot_command]', mode="eval"
+        "list(warm_snapshot_command_args)", mode="eval"
     ).body
     warm_call_valid = (
         len(warm_calls) == 1
@@ -1485,44 +1485,91 @@ def contract(source: str) -> tuple[str, ...]:
         and isinstance(warm_result_flags.get("return_result"), ast.Constant)
         and warm_result_flags["return_result"].value is True
     )
-    warm_command_assignments = [
-        node for statement in warm_body for node in ast.walk(statement)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1 and named(node.targets[0], "warm_snapshot_command")
-    ]
-    warm_command_constants = {
-        node.value for node in ast.walk(warm_command_assignments[0].value)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    } if len(warm_command_assignments) == 1 else set()
-    warm_command_names = {
-        node.id for node in ast.walk(warm_command_assignments[0].value)
-        if isinstance(node, ast.Name)
-    } if len(warm_command_assignments) == 1 else set()
+
+    # The warm builder is the single-shell dispatch adapter. Lock its command
+    # construction and all process/receipt guards here, not the retired nested
+    # adb shell sh -c implementation.
+    warm_builder = defs.get("_warm_app_view_snapshot_command_args")
     warm_broadcast_assignments = [
-        node for statement in warm_body for node in ast.walk(statement)
+        node for node in ast.walk(warm_builder)
         if isinstance(node, ast.Assign)
-        and len(node.targets) == 1 and named(node.targets[0], "warm_broadcast_command")
-    ]
+        and len(node.targets) == 1 and named(node.targets[0], "broadcast_args")
+    ] if warm_builder is not None else []
     expected_warm_broadcast = ast.parse(
-        '" ".join(_debug_broadcast_args(action, request_id)[1:])',
+        "broadcast_args = _debug_broadcast_args(action, request_id)", mode="exec"
+    ).body[0]
+    warm_command_assignments = [
+        node for node in ast.walk(warm_builder)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and named(node.targets[0], "command")
+    ] if warm_builder is not None else []
+    expected_warm_command = ast.parse(
+        r'''command = (
+            " ".join(broadcast_args[1:])
+            + "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; "
+            + "run-as " + package + " cat " + receipt_path
+        )''',
+        mode="exec",
+    ).body[0]
+    warm_builder_returns = [
+        node.value for node in ast.walk(warm_builder)
+        if isinstance(node, ast.Return) and node.value is not None
+    ] if warm_builder is not None else []
+    expected_warm_builder_return = ast.parse(
+        '("shell", command)', mode="eval"
+    ).body
+
+    expected_package_guard = ast.parse(
+        r'''not re.fullmatch(
+            r"vn\.nongquangvinh\.nqvbrowser(?::private)?", str(package)
+        )''',
         mode="eval",
     ).body
+    expected_receipt_guard = ast.parse(
+        r'''not re.fullmatch(
+            r"cache/nqv-ui-tree-dispatch-nqv-view-[0-9]+\.json", str(receipt_path)
+        )''',
+        mode="eval",
+    ).body
+    expected_shell_guard = ast.parse(
+        'not broadcast_args or broadcast_args[0] != "shell"', mode="eval"
+    ).body
+    warm_builder_guards = [
+        node.test for node in ast.walk(warm_builder)
+        if isinstance(node, ast.If)
+    ] if warm_builder is not None else []
+    warm_builder_constants = {
+        node.value for node in ast.walk(warm_builder)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    } if warm_builder is not None else set()
     warm_broadcast_valid = (
         len(warm_broadcast_assignments) == 1
-        and ast.dump(warm_broadcast_assignments[0].value, include_attributes=False)
+        and ast.dump(warm_broadcast_assignments[0], include_attributes=False)
             == ast.dump(expected_warm_broadcast, include_attributes=False)
+        and len(warm_builder_returns) == 1
+        and ast.dump(warm_builder_returns[0], include_attributes=False)
+            == ast.dump(expected_warm_builder_return, include_attributes=False)
     )
-    required_warm_command_parts = {
-        "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; ",
-        "run-as ", " cat ",
-    }
     warm_command_valid = (
         len(warm_command_assignments) == 1
-        and required_warm_command_parts.issubset(warm_command_constants)
-        and {"warm_broadcast_command", "package", "receipt_path"}.issubset(warm_command_names)
+        and ast.dump(warm_command_assignments[0], include_attributes=False)
+            == ast.dump(expected_warm_command, include_attributes=False)
+        and len(warm_builder_guards) == 3
+        and all(
+            any(
+                ast.dump(guard, include_attributes=False) == ast.dump(expected, include_attributes=False)
+                for guard in warm_builder_guards
+            )
+            for expected in (
+                expected_package_guard, expected_receipt_guard, expected_shell_guard
+            )
+        )
+        and "; printf '\\n__NQV_WARM_UI_TREE_RECEIPT__\\n'; " in warm_builder_constants
+        and "run-as " in warm_builder_constants
+        and " cat " in warm_builder_constants
         and not any(
-            " -p " in value or "--receiver-permission" in value
-            for value in warm_command_constants
+            " -p " in value or "--receiver-permission" in value or "sh -c" in value
+            for value in warm_builder_constants
         )
     )
     separator_assignments = [
@@ -3129,6 +3176,60 @@ def run_embedded_mutation_fixtures(source: str) -> int:
                 "Removing the delegated warm app-view broadcast escaped its callsite mutation: "
                 + mutation_name + "; observed=" + repr(observed)
             )
+    def mutate_warm_builder_drop_receipt_separator():
+        mutation_tree = ast.parse(source)
+        builder = _function(mutation_tree, "_warm_app_view_snapshot_command_args")
+        assignments = [
+            node for node in ast.walk(builder)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1 and named(node.targets[0], "command")
+        ]
+        if len(assignments) != 1:
+            raise AssertionError("warm receipt-separator mutation expected one command assignment")
+        assignments[0].value = ast.parse(
+            r'''command = (
+                " ".join(broadcast_args[1:])
+                + "run-as " + package + " cat " + receipt_path
+            )''',
+            mode="exec",
+        ).body[0].value
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    def mutate_warm_builder_to_nested_shell():
+        mutation_tree = ast.parse(source)
+        builder = _function(mutation_tree, "_warm_app_view_snapshot_command_args")
+        assignments = [
+            node for node in ast.walk(builder)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1 and named(node.targets[0], "command")
+        ]
+        if len(assignments) != 1:
+            raise AssertionError("warm nested-shell mutation expected one command assignment")
+        assignments[0].value = ast.BinOp(
+            left=ast.Constant(value="sh -c "),
+            op=ast.Add(),
+            right=assignments[0].value,
+        )
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
+    for mutation_name, mutated_source in (
+        ("receipt-separator", mutate_warm_builder_drop_receipt_separator()),
+        ("nested-shell", mutate_warm_builder_to_nested_shell()),
+    ):
+        observed = contract(mutated_source)
+        expected = "menu-warm-snapshot-dispatch-receipt-reserve-not-preserved"
+        if expected not in observed:
+            raise AssertionError(
+                "Warm dispatch/receipt contract mutation escaped: "
+                + mutation_name + "; observed=" + repr(observed)
+            )
+    print(
+        "[preflight][warm-dispatch-receipt-reserve-mutations] PASS "
+        "separator-loss and nested-shell mutations rejected=2/2",
+        flush=True,
+    )
     print(
         "[preflight][menu-debug-broadcast-options] PASS invalid -p/--receiver-permission=REJECTED; "
         "production dynamic receiver callsites=4/4; app-view paths=3/3 (2 direct + 1 warm adapter); "
