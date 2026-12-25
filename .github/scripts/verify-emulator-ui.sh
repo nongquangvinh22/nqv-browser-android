@@ -13277,7 +13277,7 @@ def _test_ui_observation_budget_1071():
             "Harness mutation matrix must reject all 90 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
-    print("[acceptance][harness-mutation-matrix] PASS mutations=86", flush=True)
+    print("[acceptance][harness-mutation-matrix] PASS mutations=90", flush=True)
 
     if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
         raise AssertionError("8.75s must select a complete UIAutomator observation cycle")
