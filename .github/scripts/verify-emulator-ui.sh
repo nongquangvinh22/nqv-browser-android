@@ -13983,6 +13983,27 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         )
         if not retry_reservation_is_guarded:
             violations.append("retry-request-id-must-remain-inside-retry-eligible-branch")
+        active_request_id_retry_rebinds = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "request_id"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "retry_request_id"
+        ]
+        retry_rebind_is_guarded = (
+            len(retry_allowed_guards) == 1
+            and len(active_request_id_retry_rebinds) == 1
+            and any(
+                node is active_request_id_retry_rebinds[0]
+                for node in ast.walk(retry_allowed_guards[0])
+            )
+        )
+        if not retry_rebind_is_guarded:
+            violations.append(
+                "active-request-id-must-remain-bound-to-retry-nonce-inside-retry-eligible-branch"
+            )
         if (
             len(owner_calls) != 2
             or len(identity_calls) != 1
@@ -14046,10 +14067,42 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             and isinstance(node.value.args[0], ast.Name)
             and node.value.args[0].id == "seen_request_ids"
         ]
-        return len(target_assignments), len(allocator_assignments)
+        retry_alias_assignments = [
+            node for node in target_assignments
+            if target_name == "request_id"
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "request_id"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "retry_request_id"
+        ]
+        classified_assignment_ids = {
+            id(node) for node in allocator_assignments + retry_alias_assignments
+        }
+        unexpected_assignments = [
+            node for node in target_assignments if id(node) not in classified_assignment_ids
+        ]
+        return (
+            len(target_assignments),
+            len(allocator_assignments),
+            len(retry_alias_assignments),
+            len(unexpected_assignments),
+        )
 
-    if live_request_id_reservation_counts(normal_snapshot_member, "request_id") != (1, 1):
-        raise AssertionError("Warm-owner nonce-order mutation expected one live request-ID reservation")
+    if live_request_id_reservation_counts(normal_snapshot_member, "request_id") != (2, 1, 1, 0):
+        raise AssertionError(
+            "Warm-owner first nonce plus one accepted retry-nonce rebind must remain exact"
+        )
+    retry_request_id_rebind_anchor = "            request_id = retry_request_id\n"
+    if normal_snapshot_member.count(retry_request_id_rebind_anchor) != 1:
+        raise AssertionError("Warm-owner retry result must rebind one exact active request ID")
+    invalid_retry_rebind_mutation = normal_snapshot_member.replace(
+        retry_request_id_rebind_anchor,
+        "            request_id = request_id\n",
+        1,
+    )
+    if live_request_id_reservation_counts(invalid_retry_rebind_mutation, "request_id") == (2, 1, 1, 0):
+        raise AssertionError("Invalid active request-ID retry rebind escaped its AST mutation")
     request_id_reservation_anchor = "    request_id = _new_app_view_request_id(seen_request_ids)\n"
     if normal_snapshot_member.count(request_id_reservation_anchor) != 1:
         raise AssertionError("Warm-owner request-ID reservation must have one exact statement anchor")
@@ -14077,7 +14130,7 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     ):
         raise AssertionError("Moving the first request-ID reservation before owner/readiness validation escaped its AST mutation")
 
-    if live_request_id_reservation_counts(normal_snapshot_member, "retry_request_id") != (1, 1):
+    if live_request_id_reservation_counts(normal_snapshot_member, "retry_request_id") != (1, 1, 0, 0):
         raise AssertionError("Warm-owner retry nonce mutation expected one live request-ID reservation")
     retry_request_id_reservation_anchor = "            retry_request_id = _new_app_view_request_id(seen_request_ids)\n"
     if normal_snapshot_member.count(retry_request_id_reservation_anchor) != 1:
@@ -14105,6 +14158,17 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         moved_retry_reservation_mutation
     ):
         raise AssertionError("Moving retry request-ID reservation outside retry eligibility escaped its AST mutation")
+    moved_retry_binding_mutation = normal_snapshot_member.replace(
+        retry_request_id_rebind_anchor, "", 1
+    ).replace(
+        retry_gate_anchor,
+        "        request_id = retry_request_id\n" + retry_gate_anchor,
+        1,
+    )
+    if "active-request-id-must-remain-bound-to-retry-nonce-inside-retry-eligible-branch" not in warm_owner_revalidation_violations(
+        moved_retry_binding_mutation
+    ):
+        raise AssertionError("Moving the active request-ID retry rebind outside retry eligibility escaped its AST mutation")
 
     def mutate_owner_readiness_route(candidate, guard_expression):
         mutation_tree = ast.parse(candidate, filename="<owner-readiness-route-mutation>")
