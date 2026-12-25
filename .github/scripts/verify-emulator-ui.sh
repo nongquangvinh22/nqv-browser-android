@@ -19597,10 +19597,16 @@ def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
     return last_root
 
 
-def ensure_menu_open():
-    """Open the menu only after two stable closed observations prove it is closed."""
-    menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
-    root = ui_tree(observation_deadline=menu_deadline)
+def ensure_menu_open(initial_root=None, absolute_deadline=None):
+    """Open only after two stable closed observations; reuse a fresh caller-owned snapshot."""
+    menu_deadline = (
+        _menu_state_absolute_deadline(time.monotonic() + 8.0)
+        if absolute_deadline is None
+        else _menu_state_absolute_deadline(absolute_deadline)
+    )
+    root = initial_root
+    if root is None:
+        root = ui_tree(observation_deadline=menu_deadline)
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
         initial_root=root,
         target="ensure-menu-open-initial",
@@ -19714,13 +19720,17 @@ def exact_visible_center(root, label):
     return ((left + right) // 2, (top + bottom) // 2)
 
 def tap_menu_action(label, attempts=8):
-    wait_for_menu_layout_before_snapshot(_menu_state_absolute_deadline())
-    root = ui_tree()
+    # One absolute menu-open deadline covers the marker gate, initial owner snapshot,
+    # and any second stable-closed observation. Do not discard a fresh UI tree and
+    # start a second independent ensure_menu_open observation cycle.
+    menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
+    wait_for_menu_layout_before_snapshot(menu_deadline)
+    root = ui_tree(observation_deadline=menu_deadline)
     if destination_is_active(label, root):
         print(f"[acceptance][state] destination already active; skipped duplicate action: {label}", flush=True)
         return root
 
-    ensure_menu_open()
+    ensure_menu_open(initial_root=root, absolute_deadline=menu_deadline)
     point, latest_root = scroll_menu_until_visible(
         label,
         max_swipes=max(6, min(12, attempts + 2)),
