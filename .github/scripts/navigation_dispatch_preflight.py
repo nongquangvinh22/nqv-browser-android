@@ -1334,23 +1334,52 @@ def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
     }
     builder = functions.get("_navigation_attempt_file_batch_args")
     classifier = functions.get("_classify_navigation_attempt_missing_probe_result")
+    paths_function = functions.get("_navigation_attempt_file_paths")
     request = functions.get("request_app_navigation_snapshot")
     fixture = functions.get("_test_navigation_attempt_mksh_probe_fixtures")
-    if any(node is None for node in (builder, classifier, request, fixture)):
+    if any(node is None for node in (builder, classifier, paths_function, request, fixture)):
         fail("navigation mksh probe helper/classifier/callsite/fixture is incomplete")
 
     builder_source = ast.get_source_segment(source, builder) or ""
     classifier_source = ast.get_source_segment(source, classifier) or ""
     fixture_source = ast.get_source_segment(source, fixture) or ""
+    path_return_nodes = [
+        node for node in ast.walk(paths_function)
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)
+    ]
+    if len(path_return_nodes) != 1:
+        fail("navigation mksh path map must expose one exact five-path dictionary")
+    path_map = path_return_nodes[0].value
+    expected_path_keys = ("ingress", "receipt", "progress", "snapshot", "error")
+    actual_path_keys = tuple(
+        key.value if isinstance(key, ast.Constant) else None
+        for key in path_map.keys
+    )
+    expected_path_values = (
+        '"cache/nqv-navigation-ingress-" + nonce + ".json"',
+        '"cache/nqv-navigation-dispatch-" + nonce + ".json"',
+        '"cache/nqv-navigation-progress-" + nonce + ".json"',
+        '"cache/nqv-navigation-" + nonce + ".json"',
+        '"cache/nqv-navigation-error-" + nonce + ".json"',
+    )
+    actual_path_values = tuple(
+        ast.get_source_segment(source, value) or "" for value in path_map.values
+    )
+    if actual_path_keys != expected_path_keys or actual_path_values != expected_path_values:
+        fail(
+            "navigation mksh path map must bind exact ordered ingress/receipt/progress/snapshot/error nonce paths; "
+            f"keys={actual_path_keys!r} values={actual_path_values!r}"
+        )
     if (
         'command not in ("ls", "cat")' not in builder_source
         or "_navigation_attempt_file_paths(nonce)" not in builder_source
         or '("shell", "run-as", package, "ls", "-d", *paths.values())' not in builder_source
         or '("shell", "run-as", package, "cat", *paths.values())' not in builder_source
-        or '"no such file or directory"' not in classifier_source
+        or "no such file or directory" not in classifier_source.casefold()
         or "result.returncode != 0" not in classifier_source
         or 'states[key] = "missing"' not in classifier_source
         or "present-empty" not in fixture_source
+        or 'tuple(names.keys()) != ("ingress", "receipt", "progress", "snapshot", "error")' not in fixture_source
     ):
         fail("navigation mksh probe must bind five exact paths and distinguish missing/present/read-error")
 
@@ -1409,6 +1438,21 @@ def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
             "probe_started + 1.5",
             "probe_started + 2.0",
         ),
+        (
+            "drop-error-path-binding",
+            '"error": "cache/nqv-navigation-error-" + nonce + ".json",',
+            '"error_sidecar": "cache/nqv-navigation-error-" + nonce + ".json",',
+        ),
+        (
+            "truncate-ls-batch",
+            'return ("shell", "run-as", package, "ls", "-d", *paths.values())',
+            'return ("shell", "run-as", package, "ls", "-d", *tuple(paths.values())[:-1])',
+        ),
+        (
+            "truncate-cat-batch",
+            'return ("shell", "run-as", package, "cat", *paths.values())',
+            'return ("shell", "run-as", package, "cat", *tuple(paths.values())[:-1])',
+        ),
     )
     for label, before, after in mutations:
         if source.count(before) != 1:
@@ -1420,14 +1464,20 @@ def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
             rejected = 'for command in ("ls", "cat"):' not in candidate
         elif label == "per-command-timeout-widened":
             rejected = "probe_timeout = min(0.35, probe_remaining)" not in candidate
-        else:
+        elif label == "total-probe-deadline-widened":
             rejected = 'probe_deadline = min(request_deadline, probe_started + 1.5)' not in candidate
+        elif label == "drop-error-path-binding":
+            rejected = '"error": "cache/nqv-navigation-error-" + nonce + ".json",' not in candidate
+        elif label == "truncate-ls-batch":
+            rejected = 'return ("shell", "run-as", package, "ls", "-d", *paths.values())' not in candidate
+        else:
+            rejected = 'return ("shell", "run-as", package, "cat", *paths.values())' not in candidate
         if not rejected:
             fail(label + " escaped the navigation mksh probe contract")
     print(
         "[preflight][navigation-reader-mksh-probe] PASS argv-only ls -d/cat batch; "
         "five nonce paths; present-empty/read-error fail-closed; "
-        "per-command=350ms; total=1500ms; mutations=4/4",
+        "per-command=350ms; total=1500ms; mutations=7/7",
         flush=True,
     )
 

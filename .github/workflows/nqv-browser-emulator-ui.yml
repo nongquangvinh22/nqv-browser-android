@@ -1904,6 +1904,12 @@ jobs:
               "_navigation_attempt_file_paths",
               "_navigation_attempt_file_cat_args",
               "_navigation_attempt_file_batch_args",
+              'tuple(paths.keys()) != ("ingress", "receipt", "progress", "snapshot", "error")',
+              '"ingress": "cache/nqv-navigation-ingress-" + nonce + ".json"',
+              '"receipt": "cache/nqv-navigation-dispatch-" + nonce + ".json"',
+              '"progress": "cache/nqv-navigation-progress-" + nonce + ".json"',
+              '"snapshot": "cache/nqv-navigation-" + nonce + ".json"',
+              '"error": "cache/nqv-navigation-error-" + nonce + ".json"',
               "_classify_navigation_attempt_missing_probe_result",
               "navigation-reader-mksh-probe",
               "perCommandCapMs=350",
@@ -1928,7 +1934,7 @@ jobs:
               "navigation-dispatch-observation-read-file-error",
               "return_result=True",
               "navigation-reader-mksh-preflight",
-              "actual adb shell run-as cat",
+              "one batch per command: ls -d + cat",
               "ingress-missing",
               "all-files-missing",
               "present-empty",
@@ -2270,7 +2276,10 @@ jobs:
           mksh_probe_source = harness[mksh_probe_start:mksh_probe_end]
           if (
               'for command in ("ls", "cat"):' not in mksh_probe_source
-              or "_navigation_attempt_file_batch_args(package, probe_nonce, command)" not in mksh_probe_source
+              or "probe_args = _navigation_attempt_file_batch_args(package, probe_nonce, command)" not in mksh_probe_source
+              or 'required_missing = ("ingress", "receipt", "progress", "snapshot", "error")' not in mksh_probe_source
+              or "_classify_navigation_attempt_missing_probe_result(" not in mksh_probe_source
+              or mksh_probe_source.count("snapshot_adb_once_result(") != 1
               or "probe_timeout = min(0.35, probe_remaining)" not in mksh_probe_source
               or "probe_started + 1.5" not in mksh_probe_source
               or "read_navigation_attempt_files(" in mksh_probe_source

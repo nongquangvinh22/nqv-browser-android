@@ -23051,8 +23051,12 @@ def _navigation_attempt_file_batch_args(package, nonce, command):
     if command not in ("ls", "cat"):
         raise ValueError("navigation lifecycle batch command must be ls or cat")
     paths = _navigation_attempt_file_paths(nonce)
-    if len(paths) != 5 or len(set(paths.values())) != 5:
-        raise RuntimeError("navigation lifecycle batch probe requires five unique nonce paths")
+    if (
+        tuple(paths.keys()) != ("ingress", "receipt", "progress", "snapshot", "error")
+        or len(paths) != 5
+        or len(set(paths.values())) != 5
+    ):
+        raise RuntimeError("navigation lifecycle batch probe requires the exact five unique nonce paths")
     if command == "ls":
         return ("shell", "run-as", package, "ls", "-d", *paths.values())
     return ("shell", "run-as", package, "cat", *paths.values())
@@ -23908,6 +23912,8 @@ def _test_navigation_attempt_mksh_probe_fixtures():
     package = "vn.nongquangvinh.nqvbrowser"
     nonce = "799-reader-probe"
     names = _navigation_attempt_file_paths(nonce)
+    if tuple(names.keys()) != ("ingress", "receipt", "progress", "snapshot", "error"):
+        raise AssertionError("mksh fixture did not bind the exact ordered five nonce sidecar paths")
     ls_args = _navigation_attempt_file_batch_args(package, nonce, "ls")
     cat_args = _navigation_attempt_file_batch_args(package, nonce, "cat")
     if ls_args != ("shell", "run-as", package, "ls", "-d", *names.values()):
@@ -24425,9 +24431,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "TIMEOUT_INFRA: mksh nonce probe cannot spawn bounded " + command +
                     "; requestId=" + probe_nonce
                 )
-            probe_args = _navigation_attempt_file_batch_args(
-                package, probe_nonce, command
-            )
+            probe_args = _navigation_attempt_file_batch_args(package, probe_nonce, command)
             probe_result = snapshot_adb_once_result(
                 probe_args, probe_timeout,
                 "navigation-reader-mksh-preflight-" + command,
@@ -24468,8 +24472,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
         _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE = True
         print(
-            "[acceptance][navigation-reader-mksh] PASS one argv-only run-as ls -d + cat "
-            "on Android guest; five nonce-scoped paths confirmed missing twice; "
+            "[acceptance][navigation-reader-mksh] PASS one batch per command: ls -d + cat; "
+            "five exact nonce-scoped paths bound per batch and confirmed missing twice; "
             "per-command-cap=350ms; total-probe-cap=1500ms; no compound shell source",
             flush=True,
         )
