@@ -1931,38 +1931,146 @@ jobs:
                   return ""
               return "".join(source_lines[starts[0]:ends[0]])
 
-          menu_reader_source = top_level_source_member(
-              harness,
-              "def _read_menu_scroll_diagnostic_logcat_until(",
-              "def _wait_for_menu_scroll_diagnostics(",
+          python_launch_marker = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'\n"
+          if harness.count(python_launch_marker) != 1:
+              raise SystemExit("Expected exactly one main Python acceptance harness heredoc")
+          python_payload_start = harness.index(python_launch_marker) + len(python_launch_marker)
+          python_payload_lines = harness[python_payload_start:].splitlines(keepends=True)
+          python_payload_end = next(
+              (
+                  index for index, line in enumerate(python_payload_lines)
+                  if line.rstrip("\r\n") == "PY"
+              ),
+              None,
           )
-          if not menu_reader_source or any(
-              token in menu_reader_source
-              for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")
-          ):
-              raise SystemExit("Menu marker waiter must poll only the in-memory stream and never invoke ADB")
-          menu_snapshot_gate = top_level_source_member(
-              harness,
-              "def wait_for_menu_layout_before_snapshot(",
-              "def _menu_scroll_live_state(",
+          if python_payload_end is None:
+              raise SystemExit("Main Python acceptance harness heredoc terminator is missing")
+          navigation_main_python_source = "".join(python_payload_lines[:python_payload_end])
+          harness_tree = ast.parse(
+              navigation_main_python_source,
+              filename=".github/scripts/verify-emulator-ui.sh::<main-python-heredoc>",
           )
+          harness_top_level_functions = {}
+          for node in harness_tree.body:
+              if isinstance(node, ast.FunctionDef):
+                  harness_top_level_functions.setdefault(node.name, []).append(node)
+
+          def harness_function_node(name):
+              matches = harness_top_level_functions.get(name, [])
+              return matches[0] if len(matches) == 1 else None
+
+          def harness_call_name(function):
+              if isinstance(function, ast.Name):
+                  return function.id
+              if isinstance(function, ast.Attribute):
+                  if isinstance(function.value, ast.Name) and function.value.id == "subprocess":
+                      return "subprocess." + function.attr
+                  return function.attr
+              return ""
+
+          def harness_production_nodes():
+              return [
+                  node for node in harness_tree.body
+                  if not (
+                      isinstance(node, ast.FunctionDef)
+                      and node.name.startswith(("_test_", "_run_"))
+                  )
+              ]
+
+          def harness_expression_contains_text(expression, text):
+              return any(
+                  isinstance(node, ast.Constant)
+                  and isinstance(node.value, str)
+                  and text in node.value
+                  for node in ast.walk(expression)
+              )
+
+          forbidden_menu_process_calls = {
+              "bounded_adb_command", "subprocess.run", "subprocess.Popen"
+          }
+          menu_reader_node = harness_function_node("_read_menu_scroll_diagnostic_logcat_until")
+          if menu_reader_node is None:
+              raise SystemExit("Menu marker waiter must be one unique live AST function")
+          menu_reader_forbidden_calls = sorted({
+              harness_call_name(node.func)
+              for node in ast.walk(menu_reader_node)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) in forbidden_menu_process_calls
+          })
+          if menu_reader_forbidden_calls:
+              raise SystemExit(
+                  "Menu marker waiter must poll only the in-memory stream and never invoke ADB: "
+                  + repr(menu_reader_forbidden_calls)
+              )
+
+          menu_snapshot_gate_node = harness_function_node("wait_for_menu_layout_before_snapshot")
+          if menu_snapshot_gate_node is None:
+              raise SystemExit("UI snapshot menu gate must be one unique live AST function")
+          menu_snapshot_gate_calls = [
+              harness_call_name(node.func)
+              for node in ast.walk(menu_snapshot_gate_node)
+              if isinstance(node, ast.Call)
+          ]
           if (
-              not menu_snapshot_gate
-              or "_menu_scroll_diagnostic_logcat_snapshot()" not in menu_snapshot_gate
-              or any(token in menu_snapshot_gate for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen("))
+              "_menu_scroll_diagnostic_logcat_snapshot" not in menu_snapshot_gate_calls
+              or any(name in forbidden_menu_process_calls for name in menu_snapshot_gate_calls)
           ):
               raise SystemExit("UI snapshot menu gate must inspect the in-memory marker buffer without blocking ADB")
-          menu_logcat_args = top_level_source_member(
-              harness,
-              "def _menu_scroll_diagnostic_logcat_args():",
-              "def _menu_scroll_diagnostic_logcat_snapshot(",
+
+          menu_logcat_args_node = harness_function_node("_menu_scroll_diagnostic_logcat_args")
+          menu_logcat_returns = [
+              node for node in ast.walk(menu_logcat_args_node)
+              if isinstance(node, ast.Return) and node.value is not None
+          ] if menu_logcat_args_node is not None else []
+          menu_logcat_argv = (
+              [item.value for item in menu_logcat_returns[0].value.elts]
+              if len(menu_logcat_returns) == 1
+              and isinstance(menu_logcat_returns[0].value, ast.List)
+              and all(
+                  isinstance(item, ast.Constant) and isinstance(item.value, str)
+                  for item in menu_logcat_returns[0].value.elts
+              )
+              else []
           )
-          if (
-              not menu_logcat_args
-              or '"-s", "NQV-Menu:V"' not in menu_logcat_args
-              or any(token in menu_logcat_args for token in ('"-d"', '"-t"', '"-m"', '"-e"'))
-          ):
-              raise SystemExit("Persistent NQV-Menu argv must keep tag filtering and reject historical logcat dump options")
+          if menu_logcat_argv != ["logcat", "-b", "main", "-v", "time", "-s", "NQV-Menu:V"]:
+              raise SystemExit(
+                  "Persistent NQV-Menu argv must keep tag filtering and reject historical logcat dump options: "
+                  + repr(menu_logcat_argv)
+              )
+
+          legacy_menu_global_log_tail_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) == "bounded_logcat_snapshot"
+              and node.args
+              and harness_expression_contains_text(node.args[0], "NQV-Menu:V")
+          ]
+          if legacy_menu_global_log_tail_calls:
+              raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
+
+          forbidden_static_receiver_components = (
+              "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
+              "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver",
+          )
+          stale_static_receiver_literals = [
+              node.value
+              for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Constant)
+              and isinstance(node.value, str)
+              and any(component in node.value for component in forbidden_static_receiver_components)
+          ]
+          if stale_static_receiver_literals:
+              raise SystemExit(
+                  "Harness still targets static navigation receivers instead of process-scoped dynamic actions: "
+                  + repr(stale_static_receiver_literals)
+              )
+
+          removed_snapshot_reader_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call) and harness_call_name(node.func) == "read_snapshot_file"
+          ]
+          if removed_snapshot_reader_calls:
+              raise SystemExit("Harness still calls a removed read_snapshot_file helper")
 
           startup_foreground_policy = Path(".github/scripts/startup_foreground_policy.py").read_text(encoding="utf-8")
           startup_foreground_preflight = Path(".github/scripts/startup_foreground_preflight.py").read_text(encoding="utf-8")
@@ -2154,21 +2262,238 @@ jobs:
               for node in ast.walk(mutated_tree)
           ):
               raise SystemExit("Future-global regex mutation escaped the workflow guard")
-          if 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' in harness:
+          legacy_menu_global_log_tail_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) == "bounded_logcat_snapshot"
+              and node.args
+              and harness_expression_contains_text(node.args[0], "NQV-Menu:V")
+          ]
+          if legacy_menu_global_log_tail_calls:
               raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
           if harness.count("wait_for_acceptance_channel_ready(") < 5:
               raise SystemExit("Every navigation, input and app-owned UI-tree broadcast must wait for live receiver/Activity readiness")
-          if "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver" in harness or "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver" in harness:
-              raise SystemExit("Harness still targets static navigation receivers instead of process-scoped dynamic actions")
-          reader_start = harness.find("def _navigation_attempt_file_cat_args(")
-          reader_end = harness.find("def request_app_navigation_snapshot(", reader_start)
+          forbidden_static_receiver_components = (
+              "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
+              "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver",
+          )
+          stale_static_receiver_literals = [
+              node.value
+              for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Constant)
+              and isinstance(node.value, str)
+              and any(component in node.value for component in forbidden_static_receiver_components)
+          ]
+          if stale_static_receiver_literals:
+              raise SystemExit(
+                  "Harness still targets static navigation receivers instead of process-scoped dynamic actions: "
+                  + repr(stale_static_receiver_literals)
+              )
+          reader_start = navigation_main_python_source.find("def _navigation_attempt_file_cat_args(")
+          reader_end = navigation_main_python_source.find("\ndef _snapshot_rect(", reader_start)
           if reader_start < 0 or reader_end <= reader_start:
               raise SystemExit("Standalone argv-only navigation reader helpers are missing")
-          reader_source = harness[reader_start:reader_end]
-          forbidden_reader_shell = ("_build_navigation_attempt_reader_command", '"sh", "-c"', '("shell", "run-as", package, "sh"', "printf '%s", "base64 ")
-          stale_reader_shell = [item for item in forbidden_reader_shell if item in reader_source]
-          if stale_reader_shell:
-              raise SystemExit("Navigation lifecycle reader must not generate shell source: " + repr(stale_reader_shell))
+          reader_start = navigation_main_python_source.find("def _navigation_attempt_file_cat_args(")
+          reader_end = navigation_main_python_source.find("\ndef _snapshot_rect(", reader_start)
+          if reader_start < 0 or reader_end <= reader_start:
+              raise SystemExit("Standalone argv-only navigation reader helpers are missing")
+          reader_source = navigation_main_python_source[reader_start:reader_end]
+
+          def navigation_reader_shell_violations(source_text):
+              try:
+                  tree = ast.parse(
+                      source_text,
+                      filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+                  )
+              except SyntaxError as error:
+                  return ("navigation-reader-python-parse-failed:" + str(error),)
+              functions = {}
+              for node in tree.body:
+                  if isinstance(node, ast.FunctionDef):
+                      functions.setdefault(node.name, []).append(node)
+              required_names = (
+                  "_navigation_attempt_file_cat_args",
+                  "_navigation_attempt_file_batch_args",
+                  "_read_navigation_cat_with_retry",
+                  "request_app_navigation_snapshot",
+              )
+              missing = [
+                  name for name in required_names if len(functions.get(name, [])) != 1
+              ]
+              if missing:
+                  return ("navigation-reader-live-function-missing:" + repr(missing),)
+              cat_args_node = functions["_navigation_attempt_file_cat_args"][0]
+              request_node = functions["request_app_navigation_snapshot"][0]
+              reader_scopes = [
+                  node for node in tree.body
+                  if isinstance(node, ast.FunctionDef)
+                  and cat_args_node.lineno <= node.lineno < request_node.lineno
+                  and not node.name.startswith(("_test_", "_run_"))
+              ]
+              reader_scopes.append(request_node)
+
+              def call_name(function):
+                  if isinstance(function, ast.Name):
+                      return function.id
+                  if isinstance(function, ast.Attribute):
+                      if isinstance(function.value, ast.Name) and function.value.id == "subprocess":
+                          return "subprocess." + function.attr
+                      return function.attr
+                  return ""
+
+              def argv_tokens(expressions):
+                  return [
+                      item.value
+                      if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                      else None
+                      for item in expressions
+                  ]
+
+              def has_shell_program_argv(expressions):
+                  values = argv_tokens(expressions)
+                  if any(
+                      values[index:index + 2] == ["sh", "-c"]
+                      for index in range(max(0, len(values) - 1))
+                  ):
+                      return True
+                  if values[:2] == ["shell", "run-as"] and len(values) >= 4:
+                      run_as_command = values[3]
+                      if run_as_command is not None and run_as_command not in ("cat", "ls"):
+                          return True
+                      if "-c" in values[4:]:
+                          return True
+                  return False
+
+              violations = []
+              for scope in reader_scopes:
+                  for node in ast.walk(scope):
+                      if isinstance(node, ast.Call):
+                          name = call_name(node.func)
+                          if name == "_build_navigation_attempt_reader_command":
+                              violations.append("shell-source-builder-call:" + scope.name)
+                          if name == "read_snapshot_file":
+                              violations.append("removed-snapshot-reader-call:" + scope.name)
+                          if has_shell_program_argv(node.args):
+                              violations.append("shell-command-argv:" + scope.name)
+                          if (
+                              name == "min"
+                              and len(node.args) == 3
+                              and any(
+                                  isinstance(argument, ast.Constant)
+                                  and argument.value == 0.35
+                                  for argument in node.args
+                              )
+                              and {
+                                  argument.id for argument in node.args
+                                  if isinstance(argument, ast.Name)
+                              } >= {"remaining", "cap"}
+                          ):
+                              violations.append("fixed-350ms-single-attempt-cap:" + scope.name)
+                      if isinstance(node, (ast.Tuple, ast.List)) and has_shell_program_argv(node.elts):
+                          violations.append("shell-command-argv:" + scope.name)
+              return tuple(sorted(set(violations)))
+
+          def mutate_navigation_reader_function(source_text, function_name, before, after):
+              tree = ast.parse(
+                  source_text,
+                  filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+              )
+              matches = [
+                  node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == function_name
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(
+                      "Navigation reader AST mutation requires one owning function "
+                      + function_name + "; found=" + str(len(matches))
+                  )
+              function_node = matches[0]
+              function_source = ast.get_source_segment(source_text, function_node) or ""
+              if function_source.count(before) != 1:
+                  raise SystemExit(
+                      "Navigation reader AST mutation anchor must be unique inside "
+                      + function_name
+                  )
+              mutated_function = function_source.replace(before, after, 1)
+              lines = source_text.splitlines(keepends=True)
+              first = function_node.lineno - 1
+              last = function_node.end_lineno
+              original_block = "".join(lines[first:last])
+              replacement_lines = mutated_function.splitlines(keepends=True)
+              if original_block.endswith(("\n", "\r")) and replacement_lines:
+                  if not replacement_lines[-1].endswith(("\n", "\r")):
+                      replacement_lines[-1] += "\n"
+              lines[first:last] = replacement_lines
+              candidate = "".join(lines)
+              ast.parse(
+                  candidate,
+                  filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+              )
+              return candidate
+
+          navigation_slice_tree = ast.parse(
+              reader_source,
+              filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+          )
+          navigation_slice_functions = {
+              node.name: node
+              for node in navigation_slice_tree.body
+              if isinstance(node, ast.FunctionDef)
+          }
+          navigation_fixture_node = navigation_slice_functions.get(
+              "_test_navigation_attempt_mksh_probe_fixtures"
+          )
+          fixture_shell_token_tuples = [
+              node for node in ast.walk(navigation_fixture_node)
+              if isinstance(node, ast.Tuple)
+              and [
+                  item.value
+                  for item in node.elts
+                  if isinstance(item, ast.Constant) and isinstance(item.value, str)
+              ] == ["sh", "-c", "printf", "base64"]
+          ] if navigation_fixture_node is not None else []
+          if not fixture_shell_token_tuples:
+              raise SystemExit(
+                  "Navigation shell-token positive fixture must retain its intentional ('sh', '-c', ...) assertion"
+              )
+
+          navigation_reader_violations = navigation_reader_shell_violations(reader_source)
+          if navigation_reader_violations:
+              raise SystemExit(
+                  "Navigation lifecycle reader must not generate shell source: "
+                  + repr(navigation_reader_violations)
+              )
+          live_shell_mutation = mutate_navigation_reader_function(
+              reader_source,
+              "_navigation_attempt_file_cat_args",
+              'return ("shell", "run-as", package, "cat", path)',
+              'return ("shell", "run-as", package, "sh", "-c", "printf %s")',
+          )
+          expected_live_shell_mutation = (
+              "shell-command-argv:_navigation_attempt_file_cat_args",
+          )
+          actual_live_shell_mutation = navigation_reader_shell_violations(live_shell_mutation)
+          if actual_live_shell_mutation != expected_live_shell_mutation:
+              raise SystemExit(
+                  "Live sh -c argv mutation must fail for the shell-command argv reason: "
+                  + repr(actual_live_shell_mutation)
+              )
+          live_builder_mutation = mutate_navigation_reader_function(
+              reader_source,
+              "_navigation_attempt_file_cat_args",
+              'return ("shell", "run-as", package, "cat", path)',
+              "return _build_navigation_attempt_reader_command(package, path)",
+          )
+          expected_live_builder_mutation = (
+              "shell-source-builder-call:_navigation_attempt_file_cat_args",
+          )
+          actual_live_builder_mutation = navigation_reader_shell_violations(live_builder_mutation)
+          if actual_live_builder_mutation != expected_live_builder_mutation:
+              raise SystemExit(
+                  "Live navigation shell-source-builder mutation must fail for the builder-call reason: "
+                  + repr(actual_live_builder_mutation)
+              )
+
           for contract in (
               'return bounded_adb_command(',
               "return_result=True",
@@ -2184,7 +2509,7 @@ jobs:
           ):
               if contract not in harness:
                   raise SystemExit("Standalone navigation cat reader contract mismatch: " + contract)
-          if "min(0.35, remaining, cap)" in harness:
+          if any(item.startswith("fixed-350ms-single-attempt-cap:") for item in navigation_reader_violations):
               raise SystemExit("Navigation lifecycle reader still has a fatal fixed 350ms single-attempt cap")
           if "_read_navigation_cat_with_retry(" not in reader_source or "max_attempts=4" not in reader_source:
               raise SystemExit("Navigation lifecycle cat retries are not bounded and deadline-aware")
@@ -2207,7 +2532,7 @@ jobs:
               or "probe_deadline" not in mksh_probe_source
           ):
               raise SystemExit("Navigation mksh probe regressed to sequential cats, shell source, or widened deadline")
-          if "read_snapshot_file(" in harness:
+          if any(item.startswith("removed-snapshot-reader-call:") for item in navigation_reader_violations):
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
           print('PASS: Debug UI snapshot publishes process-bound HandlerThread receiver readiness and preserves UI-thread WebView snapshot behavior')
           PY
