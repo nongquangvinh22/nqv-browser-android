@@ -2269,31 +2269,6 @@ jobs:
               for node in ast.walk(mutated_tree)
           ):
               raise SystemExit("Future-global regex mutation escaped the workflow guard")
-          legacy_menu_global_log_tail_calls = [
-              node for scope in harness_production_nodes() for node in ast.walk(scope)
-              if isinstance(node, ast.Call)
-              and harness_call_name(node.func) == "bounded_logcat_snapshot"
-              and node.args
-              and harness_expression_contains_text(node.args[0], "NQV-Menu:V")
-          ]
-          if legacy_menu_global_log_tail_calls:
-              raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
-          def top_level_source_member(source_text, start_definition, end_definition):
-              source_lines = source_text.splitlines(keepends=True)
-              starts = [
-                  index for index, line in enumerate(source_lines)
-                  if line.startswith(start_definition)
-              ]
-              if len(starts) != 1:
-                  return ""
-              ends = [
-                  index for index, line in enumerate(source_lines)
-                  if index > starts[0] and line.startswith(end_definition)
-              ]
-              if len(ends) != 1:
-                  return ""
-              return "".join(source_lines[starts[0]:ends[0]])
-
           python_launch_marker = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'\n"
           if harness.count(python_launch_marker) != 1:
               raise SystemExit("Expected exactly one main Python acceptance harness heredoc")
@@ -2347,6 +2322,31 @@ jobs:
                   and text in node.value
                   for node in ast.walk(expression)
               )
+
+          legacy_menu_global_log_tail_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) == "bounded_logcat_snapshot"
+              and node.args
+              and harness_expression_contains_text(node.args[0], "NQV-Menu:V")
+          ]
+          if legacy_menu_global_log_tail_calls:
+              raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
+          def top_level_source_member(source_text, start_definition, end_definition):
+              source_lines = source_text.splitlines(keepends=True)
+              starts = [
+                  index for index, line in enumerate(source_lines)
+                  if line.startswith(start_definition)
+              ]
+              if len(starts) != 1:
+                  return ""
+              ends = [
+                  index for index, line in enumerate(source_lines)
+                  if index > starts[0] and line.startswith(end_definition)
+              ]
+              if len(ends) != 1:
+                  return ""
+              return "".join(source_lines[starts[0]:ends[0]])
 
           forbidden_menu_process_calls = {
               "bounded_adb_command", "subprocess.run", "subprocess.Popen"
