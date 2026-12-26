@@ -918,8 +918,9 @@ def contract(source: str) -> tuple[str, ...]:
         node for function in terminate_sample_functions for node in ast.walk(function)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and named(node.func, "observe")
-        and named(node.func.value, "tracker")
+        and node.func.attr == "observe"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tracker"
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Constant)
         and node.args[0].value == "unknown"
@@ -934,8 +935,9 @@ def contract(source: str) -> tuple[str, ...]:
         node for handler in snapshot_error_handlers for node in ast.walk(handler)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and named(node.func, "observe")
-        and named(node.func.value, "tracker")
+        and node.func.attr == "observe"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tracker"
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Constant)
         and node.args[0].value == "unknown"
@@ -2101,8 +2103,9 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         node for handler in error_handlers for node in ast.walk(handler)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and named(node.func, "observe")
-        and named(node.func.value, "tracker")
+        and node.func.attr == "observe"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tracker"
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Constant)
         and node.args[0].value == "unknown"
@@ -2132,8 +2135,9 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         node for function in terminate_functions for node in ast.walk(function)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and named(node.func, "observe")
-        and named(node.func.value, "tracker")
+        and node.func.attr == "observe"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tracker"
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Constant)
         and node.args[0].value == "unknown"
