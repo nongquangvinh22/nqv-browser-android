@@ -4205,11 +4205,13 @@ def run_fixtures() -> int:
     )
 
     mutated_owner_probe_marker = policy_mutation(
-        "deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "deadline - reserve",
         "deadline",
         "owner-probe-marker-reserve",
     )
-    owner_probe_marker_reason = "owner probe must preserve the independent 2.75s marker window"
+    owner_probe_marker_reason = (
+        "cold owner probe must preserve its default 2.75s independent marker-read reserve"
+    )
     expect_policy_rejection(
         "owner-probe-marker-reserve",
         mutated_owner_probe_marker,
@@ -4218,6 +4220,31 @@ def run_fixtures() -> int:
             owner_probe_marker_reason,
         ),
         owner_probe_marker_reason,
+    )
+
+    # A warm route supplies 4.40s explicitly; replacing the caller reserve with
+    # the cold 2.75s default must be rejected by an exact, discriminating boundary.
+    mutated_owner_probe_warm_reserve = policy_mutation(
+        "deadline - reserve",
+        "deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "owner-probe-warm-reserve",
+    )
+    owner_probe_warm_reserve_reason = (
+        "warm owner probe must honor the caller's exact 4.40s snapshot reserve, "
+        "not fall back to the cold 2.75s marker reserve"
+    )
+    expect_policy_rejection(
+        "owner-probe-warm-reserve",
+        mutated_owner_probe_warm_reserve,
+        lambda policy: require_policy(
+            abs(
+                policy["app_view_owner_probe_deadline"](
+                    100.0, 105.5, result_read_reserve_seconds=4.40
+                ) - 101.10
+            ) < 0.001,
+            owner_probe_warm_reserve_reason,
+        ),
+        owner_probe_warm_reserve_reason,
     )
 
     mutated_owner_probe_attempt_cap = policy_mutation(
@@ -4659,7 +4686,7 @@ def run_fixtures() -> int:
         "app-view-required-dom", "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
         "launcher-ps-process-match", "launcher-pidof-conflict",
         "owner-probe-cumulative-cap", "owner-probe-marker-reserve",
-        "owner-probe-attempt-cap", "owner-probe-early-stop",
+        "owner-probe-warm-reserve", "owner-probe-attempt-cap", "owner-probe-early-stop",
         "owner-probe-attempt-overflow", "owner-probe-retry-backoff",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
@@ -4667,7 +4694,7 @@ def run_fixtures() -> int:
         "menu-transition-ui-automator-route", "menu-transition-floor",
         "menu-transition-warm-owner-gate",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 30:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 31:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -4887,7 +4914,7 @@ def run_fixtures() -> int:
     print(
         "[ui-observation-policy] PASS cumulative owner probe <=2.00s; "
         "fast-Activity-transition-poll=11/12; persistent-no-owner-fail-closed; "
-        "marker reserve=2.75s preserved; early-stop and overflow mutations rejected",
+        "cold marker reserve=2.75s and explicit warm snapshot reserve=4.40s preserved; early-stop and overflow mutations rejected",
         flush=True,
     )
 
@@ -4902,7 +4929,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=30/30 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=31/31 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
