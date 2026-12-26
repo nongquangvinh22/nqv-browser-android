@@ -1392,16 +1392,17 @@ jobs:
               )
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
-          navigation_preflight = Path(".github/scripts/navigation_dispatch_preflight.py").read_text(encoding="utf-8")
+          preflight_path = Path(".github/scripts/navigation_dispatch_preflight.py")
+          navigation_preflight = preflight_path.read_text(encoding="utf-8")
           navigation_preflight_contract = (
               "def _replace_navigation_probe_function_source(",
               "function_source.count(before)",
               "mutation anchor is not unique in AST function scope",
               "run_mutations: bool = True",
-              "navigation_preflight_tree = ast.parse(navigation_preflight, filename=str(preflight_path))",
-              "mksh_validator_source = ast.get_source_segment(navigation_preflight, mksh_validator)",
+              "ast.get_source_segment(source, function_node) or \"\"",
               "function_source.replace(before, after, 1)",
-              "run_mutations=False",
+              "candidate = _replace_navigation_probe_function_source(",
+              "candidate, run_mutations=False",
               "navigation mksh fixture newline separators must be actual LF characters",
               '"shell-program-command"',
               '"drop-existence-probe"',
@@ -1419,25 +1420,62 @@ jobs:
                   "Navigation preflight lost AST-scoped mutation contract: "
                   + repr(missing_navigation_preflight_contract)
               )
-          preflight_path = Path(".github/scripts/navigation_dispatch_preflight.py")
           navigation_preflight_tree = ast.parse(navigation_preflight, filename=str(preflight_path))
-          navigation_preflight_functions = {
-              node.name: node for node in navigation_preflight_tree.body
-              if isinstance(node, ast.FunctionDef)
-          }
-          scoped_mutation_helper = navigation_preflight_functions.get("_replace_navigation_probe_function_source")
-          mksh_validator = navigation_preflight_functions.get("validate_navigation_reader_mksh_probe_contract")
-          if scoped_mutation_helper is None or mksh_validator is None:
-              raise SystemExit("Navigation preflight AST-scoped mutation helper/validator is missing")
+          navigation_preflight_functions = {}
+          for node in navigation_preflight_tree.body:
+              if isinstance(node, ast.FunctionDef):
+                  navigation_preflight_functions.setdefault(node.name, []).append(node)
+          scoped_mutation_helpers = navigation_preflight_functions.get(
+              "_replace_navigation_probe_function_source", []
+          )
+          mksh_validators = navigation_preflight_functions.get(
+              "validate_navigation_reader_mksh_probe_contract", []
+          )
+          if len(scoped_mutation_helpers) != 1 or len(mksh_validators) != 1:
+              raise SystemExit(
+                  "Navigation preflight must define exactly one top-level AST mutation helper and mksh validator: "
+                  f"helpers={len(scoped_mutation_helpers)} validators={len(mksh_validators)}"
+              )
+          scoped_mutation_helper = scoped_mutation_helpers[0]
+          mksh_validator = mksh_validators[0]
           scoped_helper_source = ast.get_source_segment(navigation_preflight, scoped_mutation_helper) or ""
           mksh_validator_source = ast.get_source_segment(navigation_preflight, mksh_validator) or ""
+          scoped_helper_contract = (
+              "parsed = ast.parse(source, filename=str(HARNESS))",
+              "node.name == function_name",
+              "function_node = matches[0]",
+              "function_source = ast.get_source_segment(source, function_node) or \"\"",
+              "anchor_count = function_source.count(before)",
+              "mutated_function = function_source.replace(before, after, 1)",
+              "ast.parse(candidate, filename=str(HARNESS))",
+          )
+          missing_scoped_helper_contract = [
+              item for item in scoped_helper_contract if item not in scoped_helper_source
+          ]
+          mksh_validator_contract = (
+              "parsed = ast.parse(source, filename=str(HARNESS))",
+              'fixture = functions.get("_test_navigation_attempt_mksh_probe_fixtures")',
+              "builder_source = ast.get_source_segment(source, builder) or \"\"",
+              "classifier_source = ast.get_source_segment(source, classifier) or \"\"",
+              "fixture_source = ast.get_source_segment(source, fixture) or \"\"",
+              "candidate = _replace_navigation_probe_function_source(",
+              "source, function_name, before, after, label",
+              "validate_navigation_reader_mksh_probe_contract(",
+              "candidate, run_mutations=False",
+          )
+          missing_mksh_validator_contract = [
+              item for item in mksh_validator_contract if item not in mksh_validator_source
+          ]
           if (
-              "function_source.count(before)" not in scoped_helper_source
-              or "function_source.replace(before, after, 1)" not in scoped_helper_source
+              missing_scoped_helper_contract
+              or missing_mksh_validator_contract
               or "source.count(before)" in mksh_validator_source
               or "candidate = source.replace(before, after, 1)" in mksh_validator_source
           ):
-              raise SystemExit("Navigation preflight mutation anchors must stay inside their owning AST function")
+              raise SystemExit(
+                  "Navigation preflight AST-function-scoped mutation contract is incomplete: "
+                  f"helper={missing_scoped_helper_contract!r} validator={missing_mksh_validator_contract!r}"
+              )
           harness_contract = (
               "all 91 unique live-source mutations",
               "len(harness_mutations_rejected) != 91",
