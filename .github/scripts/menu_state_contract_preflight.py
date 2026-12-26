@@ -102,6 +102,34 @@ def _function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctio
     return matches[0]
 
 
+def assert_ui_tree_fixture_double_matches_live(source: str, stub, label: str) -> None:
+    """Keep fixture doubles on the exact live ui_tree positional/default API."""
+    live_ui_tree = _function(ast.parse(source), "ui_tree")
+    live_parameters = [
+        argument.arg
+        for argument in live_ui_tree.args.posonlyargs + live_ui_tree.args.args
+    ]
+    stub_code = getattr(stub, "__code__", None)
+    if stub_code is None:
+        raise AssertionError(label + ": ui_tree fixture double is not a Python function")
+    stub_parameters = list(stub_code.co_varnames[:stub_code.co_argcount])
+    if stub_parameters != live_parameters:
+        raise AssertionError(
+            label + ": ui_tree fixture parameters differ from live API; "
+            + "stub=" + repr(stub_parameters) + "; live=" + repr(live_parameters)
+        )
+    if stub_code.co_flags & 0x0C:
+        raise AssertionError(label + ": ui_tree fixture may not hide signature drift with *args/**kwargs")
+    live_defaults = tuple(ast.literal_eval(value) for value in live_ui_tree.args.defaults)
+    if stub.__defaults__ != live_defaults:
+        raise AssertionError(
+            label + ": ui_tree fixture defaults differ from live API; "
+            + "stub=" + repr(stub.__defaults__) + "; live=" + repr(live_defaults)
+        )
+    if not live_parameters or live_parameters[-1] != "defer_start_stall_retry" or live_defaults[-1] is not False:
+        raise AssertionError(label + ": live defer_start_stall_retry default is not explicit False")
+
+
 def source_owner_check(node: ast.AST, root_name: str) -> bool:
     return any(
         isinstance(item, ast.Compare)
@@ -2904,17 +2932,29 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
         routes = []
         snapshot_number = 0
         def ui_tree_stub(
+            attempts=10,
+            command_timeout=14.0,
+            collect_failure=True,
+            require_web_dom=False,
+            app_owned_timeout=None,
             observation_chain_item=None,
             observation_deadline=None,
             previous_snapshot_root=None,
             seen_request_ids=None,
+            defer_start_stall_retry=False,
         ):
             nonlocal snapshot_number
+            if defer_start_stall_retry and observation_deadline is None:
+                raise AssertionError("menu fixture enabled deferred HWUI retry without an observation deadline")
+            if type(defer_start_stall_retry) is not bool:
+                raise AssertionError("menu fixture defer_start_stall_retry must be an explicit bool")
             provider = "app-view" if observation_deadline is not None else "uiautomator"
             routes.append({
                 "provider": provider,
                 "deadline": observation_deadline,
                 "previousSnapshotRoot": previous_snapshot_root,
+                "seenRequestIds": tuple(sorted(seen_request_ids)) if isinstance(seen_request_ids, set) else None,
+                "deferStartStallRetry": defer_start_stall_retry,
             })
             if provider != "app-view":
                 return uia_unknown
@@ -2930,6 +2970,9 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
                     raise AssertionError("fixture generated a duplicate app-view requestId")
                 seen_request_ids.add(request_id)
             return fresh_root
+        assert_ui_tree_fixture_double_matches_live(
+            source, ui_tree_stub, "menu-snapshot-source-transition"
+        )
         namespace = dict(fixture_imports)
         namespace.update({
             "re": re, "ET": ET, "json": json, "time": clock,
@@ -2965,7 +3008,10 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
                 raise AssertionError("old #1333 route failed for an unexpected reason: " + str(error))
         else:
             raise AssertionError("missing observation_deadline did not reproduce #1333 fail-fast")
-        if len(old_routes) != 3 or any(item["provider"] != "uiautomator" for item in old_routes):
+        if len(old_routes) != 3 or any(
+            item["provider"] != "uiautomator" or item["deferStartStallRetry"] is not False
+            for item in old_routes
+        ):
             raise AssertionError("#1333 negative control did not switch each poll to UIAutomator")
         evidence_path = old_out / "menu-state-transition-stalled.json"
         if evidence_path.name != "menu-state-transition-stalled.json" or not evidence_path.is_file():
@@ -3022,6 +3068,15 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             raise AssertionError("forwarded deadline did not retain the same-provider two-sample proof")
         if fixed_routes[0]["previousSnapshotRoot"] is not app_closed:
             raise AssertionError("second menu sample did not receive the exact verified prior app-owned root")
+        if (
+            fixed_routes[0]["deferStartStallRetry"] is not True
+            or fixed_routes[0]["deadline"] != 10.0
+            or not fixed_routes[0]["seenRequestIds"]
+            or app_closed.attrib["snapshot-request-id"] not in fixed_routes[0]["seenRequestIds"]
+        ):
+            raise AssertionError(
+                "bounded menu waiter did not forward defer=true with its deadline, prior owner and nonce ledger"
+            )
 
     # The live classifier still recognizes MainActivity's actual Dialog markers as open.
     dialog_open = make_snapshot("app-native-view-plus-webview-dom", 33, 19, dialog_open=True)
@@ -3512,13 +3567,34 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         })
         return "open", initial_root, []
 
-    def ui_tree_stub(observation_chain_item=None, observation_deadline=None):
+    def ui_tree_stub(
+        attempts=10,
+        command_timeout=14.0,
+        collect_failure=True,
+        require_web_dom=False,
+        app_owned_timeout=None,
+        observation_chain_item=None,
+        observation_deadline=None,
+        previous_snapshot_root=None,
+        seen_request_ids=None,
+        defer_start_stall_retry=False,
+    ):
+        if defer_start_stall_retry and observation_deadline is None:
+            raise AssertionError("scroll fixture enabled deferred HWUI retry without an observation deadline")
+        if type(defer_start_stall_retry) is not bool:
+            raise AssertionError("scroll fixture defer_start_stall_retry must be an explicit bool")
         tree_calls.append({
             "observation_chain_item": observation_chain_item,
             "observation_deadline": observation_deadline,
+            "previous_snapshot_root": previous_snapshot_root,
+            "seen_request_ids": seen_request_ids,
+            "defer_start_stall_retry": defer_start_stall_retry,
         })
         return root
 
+    assert_ui_tree_fixture_double_matches_live(
+        source, ui_tree_stub, "live-scroll-menu-target"
+    )
     namespace = embedded_fixture_import_bindings(tree, [stamp_function, function])
     namespace.update({
         "re": re,
@@ -3574,6 +3650,9 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         or tree_calls != [{
             "observation_chain_item": "Cài đặt",
             "observation_deadline": 123.0,
+            "previous_snapshot_root": None,
+            "seen_request_ids": None,
+            "defer_start_stall_retry": False,
         }]
         or progress_calls != ["menu-target-visible:Cài đặt"]
     ):
