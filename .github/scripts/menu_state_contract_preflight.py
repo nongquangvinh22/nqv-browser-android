@@ -2206,6 +2206,8 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "_menu_hwui_stall_context_valid(",
         "hwui_quiescence_seconds = min(",
         "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45",
+        # #1555: cold-stall quiescence also preserves the 5.50s cold floor.
+        "- APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45",
         "time.sleep(hwui_quiescence_seconds)",
     )
     if any(token not in waiter_source for token in required_waiter_tokens):
@@ -2228,6 +2230,18 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
     )
     if any(token not in snapshot_source for token in required_snapshot_tokens):
         return ("menu-warm-revalidation-double-charges-reserve",)
+    # #1555: a cold first dispatch has no prior sample, so its exact HWUI
+    # stall must defer to the waiter under the 5.50s cold-route floor
+    # instead of falling through to a plain terminal error; a genuinely
+    # terminal progress failure keeps its typed code.
+    required_cold_snapshot_tokens = (
+        "and not warm_candidate",
+        ">= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+        '"previous_identity": None,',
+        'code="app_view_snapshot_progress_not_published"',
+    )
+    if any(token not in snapshot_source for token in required_cold_snapshot_tokens):
+        return ("menu-cold-hwui-stall-not-deferred-to-waiter",)
     helper_source = ast.get_source_segment(source, defs["_menu_consume_fresh_nonce_retry"]) or ""
     required_retry_guards = (
         "count != 0",
@@ -2311,6 +2325,24 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-warm-revalidation-double-charges-reserve",
         ),
         (
+            "cold-hwui-grant-removed",
+            "                and not warm_candidate\n",
+            "                and warm_candidate\n",
+            "menu-cold-hwui-stall-not-deferred-to-waiter",
+        ),
+        (
+            "cold-hwui-floor-lowered-to-warm-reserve",
+            "                    >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS\n",
+            "                    >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS\n",
+            "menu-cold-hwui-stall-not-deferred-to-waiter",
+        ),
+        (
+            "cold-quiescence-floor-removed",
+            "                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,\n",
+            "                                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,\n",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
             "second-stall-cooldown-unbounded",
             'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic() + 0.45,',
             'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic(),',
@@ -2328,7 +2360,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation=12/12",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant=15/15",
         flush=True,
     )
 

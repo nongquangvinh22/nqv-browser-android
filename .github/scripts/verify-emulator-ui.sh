@@ -6797,8 +6797,49 @@ def application_ui_tree_snapshot(
                         "request_id": request_id,
                     },
                 )
-            # Menu transitions must not consume a hidden retry here. An initial
-            # cold observation has no prior verified sample to anchor a warm retry.
+            if (
+                retry_allowed
+                and not warm_candidate
+                and previous_identity is None
+                and deferred_remaining + 0.000001
+                    >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+                and (
+                    menu_retry_state is None
+                    or _menu_fresh_nonce_retry_count(menu_retry_state) == 0
+                )
+            ):
+                # Emulator #1555: the first dispatch after tapping a menu
+                # action is cold (no prior sample), so the warm grant above
+                # can never fire and the exact HWUI stall fell through to a
+                # plain terminal error with ~7.15s still on the deadline.
+                # Defer the sole fresh-nonce retry to the waiter instead;
+                # it re-validates progress against this readiness identity
+                # and re-dispatches the complete cold route. No hidden
+                # retry is consumed here.
+                raise UiObservationUnavailableError(
+                    "verified cold menu snapshot encountered the exact foreground HWUI start stall; "
+                    "defer the sole fresh-nonce retry to the menu observation waiter; "
+                    f"requestId={request_id}; remainingMs={max(0, int(deferred_remaining * 1000))}; "
+                    f"coldRouteMs={int(APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS * 1000)}",
+                    code="app_view_snapshot_start_stall_retry_deferred",
+                    request_id=request_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic(),
+                    remaining_ms=max(0, int(deferred_remaining * 1000)),
+                    min_required_ms=int(APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS * 1000),
+                    recovery_context={
+                        "progress": first_progress_wait.get("progress"),
+                        "readiness": readiness,
+                        "expected_activity": expected_activity,
+                        "expected_process": expected_process,
+                        "owner_kind": owner_kind,
+                        "previous_identity": None,
+                        "request_id": request_id,
+                    },
+                )
+            # Menu transitions must not consume a hidden retry here. Any
+            # other deferred stall (unproven shape, spent claim, or a
+            # deadline that cannot fund the reserve/cold route) is terminal.
             retry_allowed = False
         if retry_allowed:
             if menu_retry_state is not None:
@@ -6979,12 +7020,18 @@ def application_ui_tree_snapshot(
             progress_output = first_progress_wait["progressOutput"]
             progress_state = first_progress_wait["state"]
             progress_problems = first_progress_wait["problems"]
-            raise RuntimeError(
+            # Typed terminal: a plain RuntimeError here lost its code at the
+            # ui_tree fallback boundary and was mislabelled
+            # app_view_snapshot_terminal (Emulator #1555, samples=0).
+            raise UiObservationUnavailableError(
                 "uiautomator-ui-tree-" + progress_state + ": "
                 f"request={request_id}; progressWaitElapsedMs={first_progress_wait['elapsedMs']}; "
                 f"progressReads={first_progress_wait['reads']}; progressTimedOut={first_progress_wait['timedOut']}; "
                 f"progressProblems={progress_problems!r}; progress={progress!r}; "
-                f"lastReadError={first_progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={owner_line!r}"
+                f"lastReadError={first_progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={owner_line!r}",
+                code="app_view_snapshot_progress_not_published",
+                request_id=request_id,
+                terminal=True,
             )
     progress = progress_wait["progress"]
     progress_output = progress_wait["progressOutput"]
@@ -19447,19 +19494,18 @@ def _menu_hwui_stall_context_valid(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
     max_next_allowed_delay_seconds,
 ):
-    """Prove a same-owner foreground HWUI start stall produced no observation.
+    """Prove a foreground HWUI start stall produced no observation.
 
     The snapshot callback never started (callbackEvent=none, write-failed),
     so this is a non-observation: it neither confirms nor contradicts the
-    previous sample. Budget/claim decisions stay with the callers.
+    previous sample. Warm stalls additionally bind the previous verified
+    owner; a cold first dispatch (no previous sample yet, Emulator #1555)
+    binds progress to its own readiness identity instead. Budget/claim
+    decisions stay with the callers.
     """
     if not isinstance(error, UiObservationUnavailableError):
         return False
-    if (
-        error.terminal is not False
-        or not isinstance(seen_request_ids, set)
-        or previous_snapshot_root is None
-    ):
+    if error.terminal is not False or not isinstance(seen_request_ids, set):
         return False
     try:
         remaining = float(remaining_seconds)
@@ -19479,8 +19525,13 @@ def _menu_hwui_stall_context_valid(
     context = error.recovery_context
     if not isinstance(context, dict):
         return False
-    previous_identity = _verified_app_owned_snapshot_identity(previous_snapshot_root)
-    if previous_identity is None or context.get("previous_identity") != previous_identity:
+    previous_identity = (
+        _verified_app_owned_snapshot_identity(previous_snapshot_root)
+        if previous_snapshot_root is not None else None
+    )
+    if previous_snapshot_root is not None and previous_identity is None:
+        return False
+    if context.get("previous_identity") != previous_identity:
         return False
     readiness = context.get("readiness")
     progress = context.get("progress")
@@ -19488,19 +19539,34 @@ def _menu_hwui_stall_context_valid(
     expected_activity = context.get("expected_activity")
     expected_process = context.get("expected_process")
     request_id = str(context.get("request_id") or "")
+    if previous_identity is not None:
+        owner_binding_valid = (
+            request_id != previous_identity.get("requestId")
+            and expected_activity == previous_identity.get("activity")
+            and expected_process == previous_identity.get("processName")
+            and owner_kind == previous_identity.get("ownerKind")
+            and _app_view_snapshot_identity_matches_readiness(
+                previous_identity, owner_kind, readiness
+            )
+        )
+    else:
+        # Cold first dispatch: no prior sample exists to anchor to, so the
+        # owner kind must exactly determine the expected Activity/process
+        # and progress must match this dispatch's readiness identity below.
+        owner_binding_valid = (
+            (owner_kind, expected_activity, expected_process)
+            in (
+                ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+                ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
+            )
+        )
     if (
         not isinstance(progress, dict)
         or progress.get("requestId") != request_id
         or not request_id
         or request_id != error.request_id
-        or request_id == previous_identity.get("requestId")
         or request_id not in seen_request_ids
-        or expected_activity != previous_identity.get("activity")
-        or expected_process != previous_identity.get("processName")
-        or owner_kind != previous_identity.get("ownerKind")
-        or not _app_view_snapshot_identity_matches_readiness(
-            previous_identity, owner_kind, readiness
-        )
+        or not owner_binding_valid
     ):
         return False
     # retry_count=0 proves only the exact stall shape here; the shared
@@ -19516,7 +19582,12 @@ def _menu_deferred_hwui_retry_context_allowed(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
     menu_retry_state, absolute_deadline,
 ):
-    """Allow one fresh-nonce retry only for a verified same-owner HWUI start stall."""
+    """Allow one fresh-nonce retry only for a verified HWUI start stall.
+
+    A warm stall needs the 4.40s reserve for the one remaining sample; a
+    cold stall (no sample yet) must still fund the complete 5.50s cold
+    route for its retry dispatch inside the original deadline.
+    """
     if not isinstance(error, UiObservationUnavailableError):
         return False
     if (
@@ -19524,6 +19595,16 @@ def _menu_deferred_hwui_retry_context_allowed(
         or _menu_fresh_nonce_retry_count(menu_retry_state, absolute_deadline) != 0
     ):
         return False
+    if previous_snapshot_root is None:
+        try:
+            cold_remaining = float(remaining_seconds)
+        except (TypeError, ValueError):
+            return False
+        if (
+            not math.isfinite(cold_remaining)
+            or cold_remaining + 0.000001 < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        ):
+            return False
     return _menu_hwui_stall_context_valid(
         error, previous_snapshot_root, seen_request_ids, remaining_seconds, 0.05,
     )
@@ -19939,6 +20020,7 @@ def wait_for_menu_observation_until_decisive(
                 # original deadline still funds cooldown + full reserve.
                 proven_nonobservation_recovery = (
                     _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
+                    and last_verified_root is not None
                     and _menu_hwui_stall_context_valid(
                         error, last_verified_root, seen_request_ids,
                         deadline - time.monotonic(), 0.50,
@@ -19968,6 +20050,18 @@ def wait_for_menu_observation_until_decisive(
                             retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
                         ),
                     )
+                    if not samples:
+                        # Cold stall (#1555): the retry dispatch is the
+                        # complete cold route, so quiescence may only spend
+                        # slack above its 5.50s floor plus the same margin.
+                        hwui_quiescence_seconds = min(
+                            hwui_quiescence_seconds,
+                            max(
+                                0.0,
+                                retry_remaining
+                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,
+                            ),
+                        )
                     print(
                         "[acceptance][menu-deferred-hwui-retry] "
                         f"attempt={retry_count}/1 proof=foreground-HWUI-write-failed "
@@ -21068,6 +21162,22 @@ def _test_menu_deferred_hwui_retry_fixtures():
                     next_allowed_at=time.monotonic(),
                     recovery_context=context,
                 )
+            if action == "cold-deferred-stall":
+                cold_id = "nqv-view-1555001"
+                seen.add(cold_id)
+                raise UiObservationUnavailableError(
+                    "fixture: verified cold foreground HWUI start stall",
+                    code="app_view_snapshot_start_stall_retry_deferred",
+                    request_id=cold_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic(),
+                    recovery_context=dict(
+                        context,
+                        progress=dict(progress, requestId=cold_id),
+                        previous_identity=None,
+                        request_id=cold_id,
+                    ),
+                )
             if action in ("cooldown-stall", "invalid-cooldown-stall"):
                 cooldown_id = "nqv-view-1553002"
                 seen.add(cooldown_id)
@@ -21222,6 +21332,89 @@ def _test_menu_deferred_hwui_retry_fixtures():
         raise AssertionError(
             "HWUI cooldown with a changed owner must fail closed, not preserve "
             "the closed streak"
+        )
+    # Regression #1555 live numbers on the original 10s deadline: the first
+    # dispatch after tapping "Tab mới" is cold, stalls exactly
+    # 2851.041ms with samples=0, and ~7.149s remain. The warm-only grant
+    # made it terminal (app_view_snapshot_terminal); the cold grant must
+    # defer one fresh nonce, spend 900ms quiescence above the 5.50s cold
+    # floor, then prove stable closure with two fresh closed samples.
+    live1555_clock = {}
+    (live1555_state, _, live1555_samples), live1555_dispatches = (
+        stall_sequence_waiter(
+            ["cold-deferred-stall", "sample1", "sample2"],
+            durations={
+                "cold-deferred-stall": 2.851041,
+                "sample1": 1.083908,
+                "sample2": 1.083908,
+            },
+            clock_log=live1555_clock,
+        )
+    )
+    live1555_remaining_at_retry = 10.0 - 2.851041 - 0.900
+    live1555_remaining_at_sample2 = (
+        live1555_remaining_at_retry - 1.083908 - 0.200
+    )
+    if (
+        live1555_state != "closed"
+        or len(live1555_samples) != 2
+        or live1555_dispatches != ["cold-deferred-stall", "sample1", "sample2"]
+        or len(live1555_clock.get("sleeps", [])) != 2
+        or abs(live1555_clock["sleeps"][0] - 0.900) > 0.000001
+        or abs(live1555_clock["sleeps"][1] - 0.200) > 0.000001
+        or abs(live1555_clock["elapsed"] - 6.118857) > 0.000001
+        or live1555_clock["elapsed"] >= live1555_clock["deadline"]
+        or live1555_remaining_at_retry < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        or live1555_remaining_at_sample2 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    ):
+        raise AssertionError(
+            "#1555 cold stall + fresh-nonce retry did not prove stable "
+            "closure inside the original deadline: "
+            + repr((live1555_state, len(live1555_samples), live1555_dispatches, live1555_clock))
+        )
+    # Cold-grant negatives: changed readiness owner, a previous root the
+    # context does not bind, and remaining below the 5.50s cold floor all
+    # fail closed; the exact cold context at live remaining is allowed.
+    cold_id = "nqv-view-1555001"
+    cold_context = dict(
+        context,
+        progress=dict(progress, requestId=cold_id),
+        previous_identity=None,
+        request_id=cold_id,
+    )
+    def cold_denied(candidate_context, candidate_root, remaining):
+        probe = UiObservationUnavailableError(
+            "fixture: candidate cold menu HWUI retry",
+            code="app_view_snapshot_start_stall_retry_deferred",
+            request_id=cold_id,
+            terminal=False,
+            next_allowed_at=time.monotonic(),
+            recovery_context=candidate_context,
+        )
+        return not _menu_deferred_hwui_retry_context_allowed(
+            probe, candidate_root, {cold_id}, remaining,
+            _new_menu_fresh_nonce_retry_state(retry_state_deadline),
+            retry_state_deadline,
+        )
+    cold_owner_mismatch = dict(
+        cold_context, readiness=dict(readiness, pid=pid + 1)
+    )
+    cold_activity_mismatch = dict(
+        cold_context, expected_activity="PrivateActivity"
+    )
+    if (
+        cold_denied(cold_context, None, 10.0 - 2.851041)
+        or not cold_denied(cold_owner_mismatch, None, 10.0 - 2.851041)
+        or not cold_denied(cold_activity_mismatch, None, 10.0 - 2.851041)
+        or not cold_denied(cold_context, previous_root, 10.0 - 2.851041)
+        or not cold_denied(
+            cold_context, None,
+            APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.001,
+        )
+    ):
+        raise AssertionError(
+            "cold HWUI retry owner/activity/root-binding/cold-floor "
+            "mutations were not fail-closed"
         )
 
     print(
