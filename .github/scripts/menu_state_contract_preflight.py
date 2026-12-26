@@ -126,7 +126,19 @@ def assert_ui_tree_fixture_double_matches_live(source: str, stub, label: str) ->
             label + ": ui_tree fixture defaults differ from live API; "
             + "stub=" + repr(stub.__defaults__) + "; live=" + repr(live_defaults)
         )
-    if not live_parameters or live_parameters[-1] != "defer_start_stall_retry" or live_defaults[-1] is not False:
+    # defer_start_stall_retry is no longer the final parameter
+    # (menu_retry_state follows it); locate it by name and verify the
+    # default aligned to its position is explicit False.
+    defer_index = (
+        live_parameters.index("defer_start_stall_retry")
+        if "defer_start_stall_retry" in live_parameters else -1
+    )
+    defer_default_index = defer_index - (len(live_parameters) - len(live_defaults))
+    if (
+        defer_index < 0
+        or defer_default_index < 0
+        or live_defaults[defer_default_index] is not False
+    ):
         raise AssertionError(label + ": live defer_start_stall_retry default is not explicit False")
 
 
@@ -234,7 +246,9 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     layout_planner_calls = [
         node for node in ast.walk(ui_tree)
-        if isinstance(node, ast.Call) and named(node.func, "menu_transition_observation_plan")
+        if isinstance(node, ast.Call)
+        and (named(node.func, "menu_transition_observation_plan")
+             or named(node.func, "ui_observation_plan"))
     ]
     if (
         len(layout_publication_gates) != 1
@@ -312,7 +326,13 @@ def contract(source: str) -> tuple[str, ...]:
             == ast.dump(expected_observation_deadline, include_attributes=False)
     ]
     if len(ui_calls) != 2 or len(forwarded) != 1:
-        return ("menu-deadline-not-forwarded-to-ui_tree",)
+        # The bounded warm route carries both the forwarded deadline and
+        # the verified warm-owner handoff; losing it breaks both contracts,
+        # so report both reasons instead of masking one behind the other.
+        return (
+            "menu-deadline-not-forwarded-to-ui_tree",
+            "menu-warm-snapshot-owner-not-forwarded",
+        )
     owner_assignments = [
         node for node in ast.walk(observer)
         if isinstance(node, ast.Assign)
@@ -2359,13 +2379,23 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         ]
         if len(calls) != 2:
             raise AssertionError("scroll initial-deadline mutation expected two waiter-owned snapshots")
+        # ast.walk is breadth-first: the shallower final poll is visited
+        # before the in-loop initial snapshot, so index-based selection
+        # swaps the phases. Select the initial phase by its exact target.
+        scroll_ui_deadline_calls = [
+            call for call in calls
+            if any(keyword.arg == "target" and named(keyword.value, "needle")
+                   for keyword in call.keywords)
+        ]
+        if len(scroll_ui_deadline_calls) != 1:
+            raise AssertionError("scroll initial-deadline mutation expected one initial target=needle snapshot")
         deadlines = [
-            keyword for keyword in calls[0].keywords
+            keyword for keyword in scroll_ui_deadline_calls[0].keywords
             if keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
         ]
         if len(deadlines) != 1:
             raise AssertionError("scroll initial-deadline mutation expected one first waiter menu_deadline")
-        calls[0].keywords.remove(deadlines[0])
+        scroll_ui_deadline_calls[0].keywords.remove(deadlines[0])
 
     elif kind == "scroll-poll-deadline-forwarding":
         calls = [
@@ -2374,13 +2404,26 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         ]
         if len(calls) != 2:
             raise AssertionError("scroll poll-deadline mutation expected two live transition polls")
+        # Select the final poll phase by its exact target; never by
+        # ast.walk index (breadth-first order swaps initial/final).
+        scroll_poll_deadline_calls = [
+            call for call in calls
+            if any(
+                keyword.arg == "target"
+                and ast.dump(keyword.value, include_attributes=False)
+                    == ast.dump(ast.parse('needle + ":final"', mode="eval").body, include_attributes=False)
+                for keyword in call.keywords
+            )
+        ]
+        if len(scroll_poll_deadline_calls) != 1:
+            raise AssertionError("scroll poll-deadline mutation expected one final target=needle+\":final\" poll")
         deadlines = [
-            keyword for keyword in calls[1].keywords
+            keyword for keyword in scroll_poll_deadline_calls[0].keywords
             if keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
         ]
         if len(deadlines) != 1:
             raise AssertionError("scroll poll-deadline mutation expected one final-poll menu_deadline")
-        calls[1].keywords.remove(deadlines[0])
+        scroll_poll_deadline_calls[0].keywords.remove(deadlines[0])
 
     elif kind == "duplicate-target":
         calls = [
@@ -3119,6 +3162,10 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
         "menu_title_only_transition", "menu_state_observation",
         "menu_unknown_observation_signature", "menu_closed_evidence_signature",
         "wait_for_menu_observation_until_decisive",
+        "_new_menu_fresh_nonce_retry_state", "_menu_fresh_nonce_retry_count",
+        "_menu_consume_fresh_nonce_retry",
+        "_menu_deferred_hwui_retry_context_allowed",
+        "_menu_snapshot_dispatch_recovery_allowed",
     )
     selected = [node for node in tree.body
                 if isinstance(node, ast.FunctionDef) and node.name in names]
