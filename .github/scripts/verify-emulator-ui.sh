@@ -9723,59 +9723,83 @@ def _test_ui_observation_budget_1071():
             + repr(missing_live_dock_measurements)
         )
     tap_menu_member = member(source, "def tap_menu_action(label, attempts=8):", "\ndef wait_log(")
+    # Production route: tap_menu_action owns no direct UI tree. Its first
+    # snapshot comes from the decisive waiter with observation_deadline set,
+    # and ui_tree() awaits menu layout publication before that snapshot
+    # (bound separately by ui_tree_layout_gate_violations below and by
+    # menu_state_contract_preflight). Bind that exact chain here: one waiter
+    # call forwarding the shared menu deadline as both deadlines, no direct
+    # ui_tree call that could bypass the layout gate, waiter before
+    # ensure_menu_open.
     def menu_snapshot_gate_violations(candidate):
         try:
             tree = ast.parse(candidate)
         except SyntaxError:
             return ("tap-menu-source-invalid",)
-        gate_calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "wait_for_menu_layout_before_snapshot"
-        ]
-        root_snapshots = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "root" for target in node.targets)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "ui_tree"
-        ]
+        def named_calls(name):
+            return [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == name
+            ]
+        waiter_calls = named_calls("wait_for_menu_observation_until_decisive")
+        direct_snapshots = named_calls("ui_tree")
+        ensure_calls = named_calls("ensure_menu_open")
         violations = []
-        if len(gate_calls) != 1 or len(root_snapshots) != 1:
+        waiter_keywords = {}
+        if len(waiter_calls) == 1:
+            waiter_keywords = {
+                keyword.arg: keyword.value
+                for keyword in waiter_calls[0].keywords if keyword.arg is not None
+            }
+        def keyword_is_name(keyword, name):
+            value = waiter_keywords.get(keyword)
+            return isinstance(value, ast.Name) and value.id == name
+        initial_root = waiter_keywords.get("initial_root")
+        if (
+            len(waiter_calls) != 1
+            or direct_snapshots
+            or waiter_calls[0].args
+            or not isinstance(initial_root, ast.Constant)
+            or initial_root.value is not None
+            or "target" not in waiter_keywords
+            or not keyword_is_name("absolute_deadline", "menu_deadline")
+            or not keyword_is_name("observation_deadline", "menu_deadline")
+        ):
             violations.append("exact-menu-layout-gate-and-first-snapshot")
-        elif gate_calls[0].lineno >= root_snapshots[0].lineno:
+        elif len(ensure_calls) != 1 or waiter_calls[0].lineno >= ensure_calls[0].lineno:
             violations.append("layout-publication-gate-before-first-snapshot")
         return tuple(violations)
 
     gate_violations = menu_snapshot_gate_violations(tap_menu_member)
     if gate_violations:
         raise AssertionError("Menu action must await layout publication before its first UI tree: " + repr(gate_violations))
+    # Mutation 1: dropping observation_deadline forwarding removes the
+    # layout-publication gate from the first snapshot route.
     removed_menu_gate_tree = ast.parse(tap_menu_member)
-    removed_menu_gate_functions = [
-        node for node in removed_menu_gate_tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "tap_menu_action"
+    removed_menu_gate_waiters = [
+        node for node in ast.walk(removed_menu_gate_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "wait_for_menu_observation_until_decisive"
     ]
-    if len(removed_menu_gate_functions) != 1:
+    if len(removed_menu_gate_waiters) != 1:
         raise AssertionError(
-            "Menu layout publication mutation expected exactly one parsed tap_menu_action; "
-            + repr(len(removed_menu_gate_functions))
+            "Menu layout publication mutation expected exactly one live waiter call; "
+            + repr(len(removed_menu_gate_waiters))
         )
-    removed_menu_gate_body = removed_menu_gate_functions[0].body
-    removed_menu_gate_calls = [
-        node for node in removed_menu_gate_body
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "wait_for_menu_layout_before_snapshot"
+    removed_menu_gate_waiter = removed_menu_gate_waiters[0]
+    removed_menu_gate_keywords = [
+        keyword for keyword in removed_menu_gate_waiter.keywords
+        if keyword.arg == "observation_deadline"
     ]
-    if len(removed_menu_gate_calls) != 1:
+    if len(removed_menu_gate_keywords) != 1:
         raise AssertionError(
-            "Menu layout publication mutation expected exactly one live gate call; "
-            + repr(len(removed_menu_gate_calls))
+            "Menu layout publication mutation expected exactly one observation_deadline keyword; "
+            + repr(len(removed_menu_gate_keywords))
         )
-    removed_menu_gate_body.remove(removed_menu_gate_calls[0])
+    removed_menu_gate_waiter.keywords.remove(removed_menu_gate_keywords[0])
     removed_menu_gate = ast.unparse(ast.fix_missing_locations(removed_menu_gate_tree))
     if removed_menu_gate == tap_menu_member:
         raise AssertionError("Removing the menu layout publication gate did not mutate the live AST")
@@ -9783,6 +9807,30 @@ def _test_ui_observation_budget_1071():
         raise AssertionError(
             "Removing the menu layout publication gate escaped its AST-scoped mutation: "
             + repr(menu_snapshot_gate_violations(removed_menu_gate))
+        )
+    # Mutation 2: a direct ui_tree snapshot in tap_menu_action bypasses the
+    # gated waiter route and must be rejected even with the waiter intact.
+    bypass_menu_gate_tree = ast.parse(tap_menu_member)
+    bypass_menu_gate_functions = [
+        node for node in bypass_menu_gate_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "tap_menu_action"
+    ]
+    if len(bypass_menu_gate_functions) != 1:
+        raise AssertionError(
+            "Menu layout publication mutation expected exactly one parsed tap_menu_action; "
+            + repr(len(bypass_menu_gate_functions))
+        )
+    bypass_menu_gate_functions[0].body.insert(
+        0,
+        ast.Expr(value=ast.Call(
+            func=ast.Name(id="ui_tree", ctx=ast.Load()), args=[], keywords=[]
+        )),
+    )
+    bypass_menu_gate = ast.unparse(ast.fix_missing_locations(bypass_menu_gate_tree))
+    if "exact-menu-layout-gate-and-first-snapshot" not in menu_snapshot_gate_violations(bypass_menu_gate):
+        raise AssertionError(
+            "A direct ui_tree snapshot bypassing the menu layout gate escaped its AST-scoped mutation: "
+            + repr(menu_snapshot_gate_violations(bypass_menu_gate))
         )
 
     ui_tree_gate_token = "wait_for_menu_layout_before_snapshot(observation_deadline)"
