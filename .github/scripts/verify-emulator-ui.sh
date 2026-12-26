@@ -6718,9 +6718,10 @@ def application_ui_tree_snapshot(
                 and warm_candidate
                 and previous_identity is not None
                 and deferred_remaining + 0.000001 >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-                and _app_view_snapshot_identity_matches_readiness(
-                    previous_identity, owner_kind, readiness
-                )
+                # warm_snapshot is the exact current readiness-identity verdict above.
+                # The waiter re-enters this function and re-resolves Activity/receiver
+                # readiness before it reserves the one fresh retry nonce.
+                and warm_snapshot
             ):
                 raise UiObservationUnavailableError(
                     "verified warm menu snapshot encountered the exact foreground HWUI start stall; "
