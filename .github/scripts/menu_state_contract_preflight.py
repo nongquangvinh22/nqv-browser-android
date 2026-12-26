@@ -341,7 +341,8 @@ def contract(source: str) -> tuple[str, ...]:
         "ui_tree(observation_chain_item=target, "
         "observation_deadline=min(deadline, float(observation_deadline)), "
         "previous_snapshot_root=last_verified_root, "
-        "seen_request_ids=seen_request_ids)",
+        "seen_request_ids=seen_request_ids, "
+        "defer_start_stall_retry=observation_deadline is not None)",
         mode="eval",
     ).body
     observer_route_shape_valid = (
