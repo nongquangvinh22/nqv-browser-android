@@ -472,7 +472,11 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if (
         len(success_continues) != 1 or success_sleeps
-        or len(exception_sleeps) != 1 or len(sample_sleeps) != 1
+        or len(exception_sleeps) != 2 or len(sample_sleeps) != 1
+        or sorted(
+            node.args[0].id if node.args and isinstance(node.args[0], ast.Name) else ""
+            for node in exception_sleeps
+        ) != ["cooldown", "hwui_quiescence_seconds"]
     ):
         return ("menu-snapshot-result-not-classified-before-deadline",)
     if (
@@ -2007,6 +2011,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "_new_menu_fresh_nonce_retry_state",
         "_menu_fresh_nonce_retry_count",
         "_menu_consume_fresh_nonce_retry",
+        "_menu_hwui_stall_context_valid",
         "_menu_deferred_hwui_retry_context_allowed",
     )
     missing = [name for name in required if name not in defs]
@@ -2189,6 +2194,29 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
     waiter_source = ast.get_source_segment(source, waiter) or ""
     if "menu_hwui_retry_count" in waiter_source or "dispatch_command_recovery_count" in waiter_source:
         return ("menu-shared-fresh-nonce-retry-retains-independent-counters",)
+    # #1553: only a proven non-observation recovery may preserve the closed
+    # streak; the preservation branch, bounded second-stall cooldown and
+    # slack-only quiescence must all stay bound to their proofs.
+    required_waiter_tokens = (
+        "proven_nonobservation_recovery = False",
+        "proven_nonobservation_recovery = True",
+        "proven_nonobservation_recovery = deferred_hwui_granted",
+        "if proven_nonobservation_recovery:",
+        '"app_view_snapshot_start_stall_cooldown"',
+        "_menu_hwui_stall_context_valid(",
+        "hwui_quiescence_seconds = min(",
+        "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "time.sleep(hwui_quiescence_seconds)",
+    )
+    if any(token not in waiter_source for token in required_waiter_tokens):
+        return ("menu-proven-nonobservation-streak-preservation-missing",)
+    snapshot_source = ast.get_source_segment(source, snapshot) or ""
+    if (
+        '"app_view_snapshot_start_stall_cooldown"' not in snapshot_source
+        or "next_allowed_at=time.monotonic() + 0.45" not in snapshot_source
+        or "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45" not in snapshot_source
+    ):
+        return ("menu-second-hwui-stall-cooldown-not-bounded-by-reserve",)
     helper_source = ast.get_source_segment(source, defs["_menu_consume_fresh_nonce_retry"]) or ""
     required_retry_guards = (
         "count != 0",
@@ -2231,8 +2259,8 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "snapshot-error-does-not-reset-closed-streak",
-            '            tracker.observe("unknown")\n            last_state = "unknown"',
-            '            pass\n            last_state = "unknown"',
+            '                tracker.observe("unknown")\n                last_state = "unknown"',
+            '                pass\n                last_state = "unknown"',
             "menu-error-must-reset-consecutive-closed-samples",
         ),
         (
@@ -2240,6 +2268,24 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             '        last_error = repr(error)\n        tracker.observe("unknown")',
             '        last_error = repr(error)\n        pass',
             "menu-error-must-reset-consecutive-closed-samples",
+        ),
+        (
+            "streak-preservation-unconditional",
+            "            if proven_nonobservation_recovery:",
+            "            if True:",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
+            "hwui-quiescence-removed",
+            "                        time.sleep(hwui_quiescence_seconds)",
+            "                        pass",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
+            "second-stall-cooldown-unbounded",
+            'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic() + 0.45,',
+            'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic(),',
+            "menu-second-hwui-stall-cooldown-not-bounded-by-reserve",
         ),
     )
     for label, before, after, expected_reason in checks:
@@ -2253,7 +2299,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset=6/6",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown=9/9",
         flush=True,
     )
 
@@ -3164,6 +3210,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
         "wait_for_menu_observation_until_decisive",
         "_new_menu_fresh_nonce_retry_state", "_menu_fresh_nonce_retry_count",
         "_menu_consume_fresh_nonce_retry",
+        "_menu_hwui_stall_context_valid",
         "_menu_deferred_hwui_retry_context_allowed",
         "_menu_snapshot_dispatch_recovery_allowed",
     )

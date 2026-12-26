@@ -6751,6 +6751,42 @@ def application_ui_tree_snapshot(
                         "request_id": request_id,
                     },
                 )
+            if (
+                retry_allowed
+                and warm_candidate
+                and previous_identity is not None
+                and warm_snapshot
+                and menu_retry_state is not None
+                and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
+                and deferred_remaining + 0.000001
+                    >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45
+            ):
+                # Second consecutive proven stall: the one fresh-nonce claim
+                # is already spent, so make no new claim. Hand the waiter a
+                # bounded cooldown; it re-dispatches only if the original
+                # deadline still funds cooldown + the full 4.40s reserve.
+                raise UiObservationUnavailableError(
+                    "verified warm menu snapshot hit a second consecutive foreground "
+                    "HWUI start stall after the sole fresh-nonce claim; bounded "
+                    "cooldown before one final same-deadline dispatch; "
+                    f"requestId={request_id}; remainingMs={max(0, int(deferred_remaining * 1000))}; "
+                    f"warmReserveMs={int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000)}",
+                    code="app_view_snapshot_start_stall_cooldown",
+                    request_id=request_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic() + 0.45,
+                    remaining_ms=max(0, int(deferred_remaining * 1000)),
+                    min_required_ms=int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000),
+                    recovery_context={
+                        "progress": first_progress_wait.get("progress"),
+                        "readiness": readiness,
+                        "expected_activity": expected_activity,
+                        "expected_process": expected_process,
+                        "owner_kind": owner_kind,
+                        "previous_identity": dict(previous_identity),
+                        "request_id": request_id,
+                    },
+                )
             # Menu transitions must not consume a hidden retry here. An initial
             # cold observation has no prior verified sample to anchor a warm retry.
             retry_allowed = False
@@ -19386,17 +19422,20 @@ def _menu_consume_fresh_nonce_retry(
     return True
 
 
-def _menu_deferred_hwui_retry_context_allowed(
+def _menu_hwui_stall_context_valid(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
-    menu_retry_state, absolute_deadline,
+    max_next_allowed_delay_seconds,
 ):
-    """Allow one fresh-nonce retry only for a verified same-owner HWUI start stall."""
+    """Prove a same-owner foreground HWUI start stall produced no observation.
+
+    The snapshot callback never started (callbackEvent=none, write-failed),
+    so this is a non-observation: it neither confirms nor contradicts the
+    previous sample. Budget/claim decisions stay with the callers.
+    """
     if not isinstance(error, UiObservationUnavailableError):
         return False
     if (
-        error.code != "app_view_snapshot_start_stall_retry_deferred"
-        or error.terminal is not False
-        or _menu_fresh_nonce_retry_count(menu_retry_state, absolute_deadline) != 0
+        error.terminal is not False
         or not isinstance(seen_request_ids, set)
         or previous_snapshot_root is None
     ):
@@ -19404,13 +19443,16 @@ def _menu_deferred_hwui_retry_context_allowed(
     try:
         remaining = float(remaining_seconds)
         next_allowed_at = float(error.next_allowed_at)
+        max_delay = float(max_next_allowed_delay_seconds)
     except (TypeError, ValueError):
         return False
     if (
         not math.isfinite(remaining)
         or remaining + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
         or not math.isfinite(next_allowed_at)
-        or next_allowed_at > time.monotonic() + 0.05
+        or not math.isfinite(max_delay)
+        or max_delay < 0.0
+        or next_allowed_at > time.monotonic() + max_delay
     ):
         return False
     context = error.recovery_context
@@ -19440,10 +19482,29 @@ def _menu_deferred_hwui_retry_context_allowed(
         )
     ):
         return False
+    # retry_count=0 proves only the exact stall shape here; the shared
+    # fresh-nonce budget is claimed/checked separately by each caller.
     return app_view_snapshot_start_stall_retry_allowed(
         context.get("progress"), readiness, expected_activity, expected_process,
         remaining,
-        retry_count=_menu_fresh_nonce_retry_count(menu_retry_state, absolute_deadline),
+        retry_count=0,
+    )
+
+
+def _menu_deferred_hwui_retry_context_allowed(
+    error, previous_snapshot_root, seen_request_ids, remaining_seconds,
+    menu_retry_state, absolute_deadline,
+):
+    """Allow one fresh-nonce retry only for a verified same-owner HWUI start stall."""
+    if not isinstance(error, UiObservationUnavailableError):
+        return False
+    if (
+        error.code != "app_view_snapshot_start_stall_retry_deferred"
+        or _menu_fresh_nonce_retry_count(menu_retry_state, absolute_deadline) != 0
+    ):
+        return False
+    return _menu_hwui_stall_context_valid(
+        error, previous_snapshot_root, seen_request_ids, remaining_seconds, 0.05,
     )
 
 
@@ -19782,6 +19843,7 @@ def wait_for_menu_observation_until_decisive(
             continue
         except UiObservationUnavailableError as error:
             attempt_completed_at = time.monotonic()
+            proven_nonobservation_recovery = False
             if error.code == "snapshot_dispatch_command_usage_rejected":
                 retry_remaining = deadline - time.monotonic()
                 retry_count = _menu_fresh_nonce_retry_count(menu_retry_state, deadline)
@@ -19793,6 +19855,7 @@ def wait_for_menu_observation_until_decisive(
                     )
                 ):
                     retry_count = _menu_fresh_nonce_retry_count(menu_retry_state, deadline)
+                    proven_nonobservation_recovery = True
                     print(
                         "[acceptance][menu-snapshot-dispatch-recovery] "
                         f"attempt={retry_count}/{MAX_MENU_SNAPSHOT_DISPATCH_COMMAND_RECOVERIES} "
@@ -19829,32 +19892,74 @@ def wait_for_menu_observation_until_decisive(
                 "error": last_error,
             })
             root = None
-            # A failed observation breaks a consecutive closed-state proof.
-            # Keep owner/nonce/retry state, but require two new positive samples.
-            tracker.observe("unknown")
-            last_state = "unknown"
-            stable_state = "unknown"
+            # Evaluate the deferred HWUI grant before touching the streak: a
+            # proven start stall is a non-observation (callback never started,
+            # same owner/foreground), so the two required closed samples stay
+            # consecutive observations and the 4.40s reserve funds exactly the
+            # one remaining sample. Every other error still resets the streak.
+            deferred_hwui_granted = False
+            deferred_hwui_retry_remaining = None
             if error.code == "app_view_snapshot_start_stall_retry_deferred":
-                retry_remaining = deadline - time.monotonic()
-                if _menu_deferred_hwui_retry_context_allowed(
-                    error, last_verified_root, seen_request_ids,
-                    retry_remaining, menu_retry_state, deadline,
-                ) and _menu_consume_fresh_nonce_retry(
+                deferred_hwui_retry_remaining = deadline - time.monotonic()
+                deferred_hwui_granted = (
+                    _menu_deferred_hwui_retry_context_allowed(
+                        error, last_verified_root, seen_request_ids,
+                        deferred_hwui_retry_remaining, menu_retry_state, deadline,
+                    ) and _menu_consume_fresh_nonce_retry(
                     menu_retry_state, "hwui-start-stall", error.request_id,
-                    seen_request_ids, retry_remaining, deadline,
-                ):
+                    seen_request_ids, deferred_hwui_retry_remaining, deadline,
+                    )
+                )
+                proven_nonobservation_recovery = deferred_hwui_granted
+            elif error.code == "app_view_snapshot_start_stall_cooldown":
+                # Second consecutive proven stall after the one fresh-nonce
+                # claim: still a non-observation, but no new claim is made;
+                # the generic cooldown path below re-dispatches only if the
+                # original deadline still funds cooldown + full reserve.
+                proven_nonobservation_recovery = (
+                    _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
+                    and _menu_hwui_stall_context_valid(
+                        error, last_verified_root, seen_request_ids,
+                        deadline - time.monotonic(), 0.50,
+                    )
+                )
+            if proven_nonobservation_recovery:
+                stable_state = "unknown"
+            else:
+                # A failed observation breaks a consecutive closed-state proof.
+                # Keep owner/nonce/retry state, but require two new samples.
+                tracker.observe("unknown")
+                last_state = "unknown"
+                stable_state = "unknown"
+            if error.code == "app_view_snapshot_start_stall_retry_deferred":
+                retry_remaining = deferred_hwui_retry_remaining
+                if deferred_hwui_granted:
                     retry_count = _menu_fresh_nonce_retry_count(menu_retry_state, deadline)
+                    # The stall proves Main-Looper/HWUI congestion; spend only
+                    # slack above the untouched 4.40s reserve on quiescence so
+                    # the one fresh nonce is not dispatched straight back into
+                    # the same draw frame that just stalled for 2.2s+.
+                    hwui_quiescence_seconds = min(
+                        0.90,
+                        max(
+                            0.0,
+                            retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+                        ),
+                    )
                     print(
                         "[acceptance][menu-deferred-hwui-retry] "
                         f"attempt={retry_count}/1 proof=foreground-HWUI-write-failed "
                         "freshNonce=true sharedRetryBudget=true sameOwner=true originalDeadline=true "
                         f"warmReserveMs={int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000)} "
-                        f"remainingMs={max(0, int(retry_remaining * 1000))}",
+                        f"remainingMs={max(0, int(retry_remaining * 1000))} "
+                        f"quiescenceMs={int(hwui_quiescence_seconds * 1000)}",
                         flush=True,
                     )
-                    # Re-enter the normal menu UI-tree path immediately. The shared
-                    # state blocks a second command/HWUI nonce; ui_tree re-resolves
-                    # Activity/receiver readiness before the one fresh nonce dispatch.
+                    if hwui_quiescence_seconds > 0.0:
+                        time.sleep(hwui_quiescence_seconds)
+                    # Re-enter the normal menu UI-tree path. The shared state
+                    # blocks a second command/HWUI claim; ui_tree re-resolves
+                    # Activity/receiver readiness before the fresh dispatch.
                     continue
                 terminal_error = UiObservationUnavailableError(
                     "deferred menu HWUI retry rejected: retry already used, owner/nonce/readiness "
@@ -19867,6 +19972,12 @@ def wait_for_menu_observation_until_decisive(
                     remaining_ms=max(0, int(retry_remaining * 1000)),
                     min_required_ms=int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000),
                 )
+                break
+            if (
+                error.code == "app_view_snapshot_start_stall_cooldown"
+                and not proven_nonobservation_recovery
+            ):
+                terminal_error = error
                 break
             next_allowed_at = getattr(error, "next_allowed_at", None)
             remaining = deadline - time.monotonic()
@@ -20904,13 +21015,143 @@ def _test_menu_deferred_hwui_retry_fixtures():
     finally:
         globals()["ui_tree"] = live_ui_tree
 
+    # Regression #1553: menu-closed sample1, then a proven deferred HWUI
+    # start stall, then the one fresh-nonce retry sample. The stall is a
+    # non-observation, so sample1+retry-sample2 are the two consecutive
+    # closed observations and the 4.40s reserve funds exactly that sample.
+    # Resetting the streak on the stall demanded a third sample the reserve
+    # never funded. A second consecutive stall takes the bounded cooldown
+    # path with no new claim; a generic error still resets the streak.
+    def stall_sequence_waiter(actions):
+        dispatches = []
+
+        def sequence_ui_tree_stub(**kwargs):
+            action = actions[len(dispatches)]
+            dispatches.append(action)
+            seen = kwargs.get("seen_request_ids")
+            if action == "sample1":
+                seen.add(previous_identity["requestId"])
+                return closed_root(previous_identity["requestId"])
+            if action == "deferred-stall":
+                seen.add(failed_request_id)
+                raise UiObservationUnavailableError(
+                    "fixture: verified foreground HWUI start stall",
+                    code="app_view_snapshot_start_stall_retry_deferred",
+                    request_id=failed_request_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic(),
+                    recovery_context=context,
+                )
+            if action in ("cooldown-stall", "invalid-cooldown-stall"):
+                cooldown_id = "nqv-view-1553002"
+                seen.add(cooldown_id)
+                cooldown_context = dict(
+                    context,
+                    progress=dict(progress, requestId=cooldown_id),
+                    request_id=cooldown_id,
+                )
+                if action == "invalid-cooldown-stall":
+                    cooldown_context["readiness"] = dict(readiness, pid=pid + 1)
+                raise UiObservationUnavailableError(
+                    "fixture: second consecutive foreground HWUI start stall",
+                    code="app_view_snapshot_start_stall_cooldown",
+                    request_id=cooldown_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic() + 0.45,
+                    recovery_context=cooldown_context,
+                )
+            if action == "generic-error":
+                raise UiObservationUnavailableError(
+                    "fixture: generic observation failure",
+                    code="ui_observation_unavailable",
+                    terminal=False,
+                    next_allowed_at=time.monotonic(),
+                )
+            sample_id = "nqv-view-1553" + str(len(dispatches) + 10)
+            seen.add(sample_id)
+            return closed_root(sample_id)
+
+        globals()["ui_tree"] = sequence_ui_tree_stub
+        try:
+            waiter_deadline = time.monotonic() + 10.0
+            outcome = wait_for_menu_observation_until_decisive(
+                initial_root=None,
+                target="menu-state:closed",
+                absolute_deadline=waiter_deadline,
+                observation_deadline=waiter_deadline,
+                expected_state="closed",
+            )
+            return outcome, dispatches
+        finally:
+            globals()["ui_tree"] = live_ui_tree
+
+    (stall_state, _, stall_samples), stall_dispatches = stall_sequence_waiter(
+        ["sample1", "deferred-stall", "sample2"]
+    )
+    if (
+        stall_state != "closed"
+        or len(stall_samples) != 2
+        or stall_dispatches != ["sample1", "deferred-stall", "sample2"]
+    ):
+        raise AssertionError(
+            "#1553 sample1+deferred-stall+retry-sample2 did not prove stable "
+            "closure inside the one-sample reserve: "
+            + repr((stall_state, len(stall_samples), stall_dispatches))
+        )
+    (cooldown_state, _, cooldown_samples), cooldown_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "cooldown-stall", "sample2"]
+        )
+    )
+    if (
+        cooldown_state != "closed"
+        or len(cooldown_samples) != 2
+        or cooldown_dispatches
+            != ["sample1", "deferred-stall", "cooldown-stall", "sample2"]
+    ):
+        raise AssertionError(
+            "#1553 second consecutive HWUI stall did not recover through the "
+            "bounded cooldown inside the original deadline: "
+            + repr((cooldown_state, len(cooldown_samples), cooldown_dispatches))
+        )
+    (generic_state, _, generic_samples), generic_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "generic-error", "sample2", "sample3"]
+        )
+    )
+    if (
+        generic_state != "closed"
+        or len(generic_samples) != 3
+        or generic_dispatches
+            != ["sample1", "generic-error", "sample2", "sample3"]
+    ):
+        raise AssertionError(
+            "generic observation error must still reset the closed streak and "
+            "require two new positive samples: "
+            + repr((generic_state, len(generic_samples), generic_dispatches))
+        )
+    try:
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "invalid-cooldown-stall", "sample2"]
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "HWUI cooldown with a changed owner must fail closed, not preserve "
+            "the closed streak"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
         "same-owner=required same-closed-signature=required warm-reserve=4400ms "
         "shared-command+HWUI-budget=one; cross-order-denial=2/2; "
         "reserve/absolute-deadline/seen-ledger/fresh-nonce-unique=required; "
-        "negative-mutations=owner/activity/process/progress-nonce/receipt-nonce/HWUI/callback/budget/duplicate-state/forwarding/internal-claim",
+        "negative-mutations=owner/activity/process/progress-nonce/receipt-nonce/HWUI/callback/budget/duplicate-state/forwarding/internal-claim; "
+        "#1553 sample1+deferred-stall+retry-sample2=stable-closed/2-samples "
+        "second-stall=bounded-cooldown/no-new-claim generic-error=streak-reset "
+        "invalid-cooldown-owner=fail-closed quiescence=slack-above-4400ms-reserve",
         flush=True,
     )
 
