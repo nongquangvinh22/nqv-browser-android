@@ -6242,7 +6242,8 @@ def application_ui_tree_snapshot(
         owner_probe_started = time.monotonic()
         owner_probe_deadline = app_view_owner_probe_deadline(
             owner_probe_started,
-            deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+            deadline,
+            result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
         )
         owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
@@ -6252,9 +6253,7 @@ def application_ui_tree_snapshot(
         ):
             owner_remaining = min(
                 owner_probe_deadline - time.monotonic(),
-                deadline - time.monotonic()
-                - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
-                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+                deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
             )
             owner_timeout = app_view_owner_probe_attempt_timeout(
                 owner_remaining,
@@ -10727,9 +10726,14 @@ def _test_ui_observation_budget_1071():
                 raise AssertionError(attempt_reason)
 
             normalized = " ".join(route_source.split())
+            reserve_token = (
+                "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS"
+                if route_name == "warm"
+                else "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
+            )
             required = (
                 "owner_probe_deadline - time.monotonic()",
-                "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+                reserve_token,
                 "timeout=owner_timeout",
                 "owner_sleep_budget = owner_probe_deadline - time.monotonic()",
                 "owner_probe_attempts = 0",
@@ -10749,10 +10753,10 @@ def _test_ui_observation_budget_1071():
         validate_route(
             "warm",
             "app_view_owner_probe_deadline("
-            "owner_probe_started, deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "owner_probe_started, deadline, "
+            "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
             "min(owner_probe_deadline - time.monotonic(), "
-            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS "
-            "- APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
         )
         validate_route(
             "cold",
@@ -10773,15 +10777,22 @@ def _test_ui_observation_budget_1071():
             raise AssertionError("owner-probe deadline policy must have one live definition")
         function = functions[0]
         arguments = [argument.arg for argument in function.args.args]
-        if arguments != ["started_at", "fallback_deadline"]:
-            raise AssertionError("owner-probe deadline policy must bind both monotonic endpoints")
+        if arguments != ["started_at", "fallback_deadline", "result_read_reserve_seconds"]:
+            raise AssertionError("owner-probe deadline policy must bind start, deadline, and caller reserve")
+        defaults = function.args.defaults
+        expected_default = ast.parse("APP_VIEW_MARKER_READ_MINIMUM_SECONDS", mode="eval").body
+        if (
+            len(defaults) != 1
+            or ast.dump(defaults[0], include_attributes=False)
+                != ast.dump(expected_default, include_attributes=False)
+        ):
+            raise AssertionError("cold owner probe must retain its 2.75s marker reserve by default")
         returns = [
             node.value for node in ast.walk(function)
             if isinstance(node, ast.Return) and node.value is not None
         ]
         expected = ast.parse(
-            "max(started, min(started + APP_VIEW_OWNER_PROBE_MAX_SECONDS, "
-            "deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS))",
+            "max(started, min(started + APP_VIEW_OWNER_PROBE_MAX_SECONDS, deadline - reserve))",
             mode="eval",
         ).body
         if (
@@ -10790,13 +10801,17 @@ def _test_ui_observation_budget_1071():
                 != ast.dump(expected, include_attributes=False)
         ):
             raise AssertionError(
-                "owner-probe deadline policy must cap cumulative probing at 2.00s and reserve 2.75s for marker reads"
+                "owner-probe deadline policy must cap cumulative probing at 2.00s and preserve the caller's exact read reserve"
             )
         required_validation = (
             "started = float(started_at)",
             "deadline = float(fallback_deadline)",
-            "if not math.isfinite(started) or not math.isfinite(deadline):",
-            "if started < 0 or deadline < 0:",
+            "reserve = float(result_read_reserve_seconds)",
+            "not math.isfinite(started)",
+            "not math.isfinite(deadline)",
+            "not math.isfinite(reserve)",
+            "reserve < 0",
+            "if started < 0 or deadline < 0 or reserve < 0:",
         )
         missing = [token for token in required_validation if token not in actual]
         if missing:
@@ -13023,7 +13038,9 @@ def _test_ui_observation_budget_1071():
         lambda route: mutate_owner_probe_assignment(
             route,
             "owner_probe_deadline",
-            "app_view_owner_probe_deadline(owner_probe_started, deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "app_view_owner_probe_deadline("
+            "owner_probe_started, deadline, "
+            "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
             "Owner probe cold hard deadline",
         ),
         "Owner probe cold hard deadline",

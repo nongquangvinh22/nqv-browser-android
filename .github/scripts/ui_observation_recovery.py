@@ -268,19 +268,28 @@ def app_view_owner_probe_attempt_timeout(
     return min(APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS, attempt_budget)
 
 
-def app_view_owner_probe_deadline(started_at: float, fallback_deadline: float) -> float:
-    """Bound the entire owner-discovery phase before the independent marker reads."""
+def app_view_owner_probe_deadline(
+    started_at: float,
+    fallback_deadline: float,
+    result_read_reserve_seconds: float = APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+) -> float:
+    """Cap owner discovery while reserving the caller's exact post-owner read window."""
     started = float(started_at)
     deadline = float(fallback_deadline)
-    if not math.isfinite(started) or not math.isfinite(deadline):
-        raise ValueError("app-view owner probe deadlines must be finite")
-    if started < 0 or deadline < 0:
-        raise ValueError("app-view owner probe timestamps cannot be negative")
+    reserve = float(result_read_reserve_seconds)
+    if (
+        not math.isfinite(started)
+        or not math.isfinite(deadline)
+        or not math.isfinite(reserve)
+    ):
+        raise ValueError("app-view owner probe deadlines and reserves must be finite")
+    if started < 0 or deadline < 0 or reserve < 0:
+        raise ValueError("app-view owner probe timestamps and reserves cannot be negative")
     return max(
         started,
         min(
             started + APP_VIEW_OWNER_PROBE_MAX_SECONDS,
-            deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+            deadline - reserve,
         ),
     )
 
@@ -3545,6 +3554,49 @@ def run_fixtures() -> int:
     else:
         raise AssertionError("owner poll count above 12 must be rejected")
 
+    # Warm-menu regression from Emulator #1519: reserve the 4.40s second-snapshot
+    # window once. The old call subtracted 4.40s before entering a helper that
+    # independently subtracted 2.75s, starving the first owner read to 0.103s.
+    warm_owner_start = 1680.546
+    warm_operation_deadline = 1687.899
+    old_warm_owner_deadline = app_view_owner_probe_deadline(
+        warm_owner_start,
+        warm_operation_deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+    )
+    old_warm_owner_remaining = min(
+        old_warm_owner_deadline - warm_owner_start,
+        warm_operation_deadline - warm_owner_start
+        - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+        - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+    )
+    assert abs(
+        app_view_owner_probe_attempt_timeout(old_warm_owner_remaining, 12) - 0.103
+    ) < 0.001
+
+    warm_owner_deadline = app_view_owner_probe_deadline(
+        warm_owner_start,
+        warm_operation_deadline,
+        result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+    )
+    warm_owner_remaining = min(
+        warm_owner_deadline - warm_owner_start,
+        warm_operation_deadline - warm_owner_start - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+    )
+    assert abs(warm_owner_deadline - (warm_owner_start + APP_VIEW_OWNER_PROBE_MAX_SECONDS)) < 0.001
+    assert abs(warm_owner_remaining - APP_VIEW_OWNER_PROBE_MAX_SECONDS) < 0.001
+    assert abs(app_view_owner_probe_attempt_timeout(warm_owner_remaining, 12) - 0.90) < 0.001
+    warm_first_read_elapsed = 0.15
+    warm_second_read_remaining = min(
+        warm_owner_deadline - warm_owner_start - warm_first_read_elapsed,
+        warm_operation_deadline - warm_owner_start - warm_first_read_elapsed
+        - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+    )
+    assert abs(app_view_owner_probe_attempt_timeout(warm_second_read_remaining, 11) - 0.90) < 0.001
+    assert warm_operation_deadline - warm_owner_deadline >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    assert app_view_owner_probe_deadline(
+        warm_owner_start, warm_operation_deadline
+    ) >= warm_owner_deadline  # cold default keeps its smaller 2.75s marker reserve
+
     # Model the #1298 Activity handoff: dumpsys is fast while PrivateActivity
     # remains in mStartingProcessActivities, so 10 observations have no resumed
     # owner and the 11th obtains the exact resumed owner. Polls remain one-shot.
@@ -4769,7 +4821,14 @@ def run_fixtures() -> int:
 
     owner_started = 100.0
     if abs(app_view_owner_probe_deadline(owner_started, 106.0) - 102.0) > 0.001:
-        raise AssertionError("owner discovery must be capped at two cumulative seconds")
+        raise AssertionError("cold owner discovery must retain its two-second cap and marker reserve")
+    if abs(
+        app_view_owner_probe_deadline(
+            owner_started, 107.35,
+            result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+        ) - 102.0
+    ) > 0.001:
+        raise AssertionError("warm owner discovery must preserve the exact 4.40s follow-up reserve")
     if abs(app_view_owner_probe_deadline(owner_started, 104.0) - 101.25) > 0.001:
         raise AssertionError("owner discovery must stop before the independent 2.75s marker window")
     if abs(app_view_owner_probe_deadline(owner_started, 102.0) - owner_started) > 0.001:
@@ -4796,18 +4855,24 @@ def run_fixtures() -> int:
         else:
             raise AssertionError("snapshot progress budgets must reject non-finite or negative values")
 
-    for invalid_started, invalid_deadline in (
-        (float("nan"), 106.0),
-        (100.0, float("inf")),
-        (-1.0, 106.0),
-        (100.0, -1.0),
+    for invalid_started, invalid_deadline, invalid_reserve in (
+        (float("nan"), 106.0, APP_VIEW_MARKER_READ_MINIMUM_SECONDS),
+        (100.0, float("inf"), APP_VIEW_MARKER_READ_MINIMUM_SECONDS),
+        (-1.0, 106.0, APP_VIEW_MARKER_READ_MINIMUM_SECONDS),
+        (100.0, -1.0, APP_VIEW_MARKER_READ_MINIMUM_SECONDS),
+        (100.0, 106.0, float("nan")),
+        (100.0, 106.0, float("inf")),
+        (100.0, 106.0, -0.1),
     ):
         try:
-            app_view_owner_probe_deadline(invalid_started, invalid_deadline)
+            app_view_owner_probe_deadline(
+                invalid_started, invalid_deadline,
+                result_read_reserve_seconds=invalid_reserve,
+            )
         except ValueError:
             pass
         else:
-            raise AssertionError("owner probe deadlines must reject non-finite or negative timestamps")
+            raise AssertionError("owner probe deadlines/reserves must reject non-finite or negative values")
 
     def unbounded_owner_probe_mutation(started_at, fallback_deadline):
         return max(
