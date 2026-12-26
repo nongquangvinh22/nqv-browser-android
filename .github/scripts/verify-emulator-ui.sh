@@ -23115,9 +23115,7 @@ def _menu_action_center_in_viewport(
         raise RuntimeError("menu-target-ambiguous-or-invalid: " + repr(label) + "; " + str(error)) from error
 
 
-def scroll_menu_until_visible(
-    needle, max_swipes=16, exact_only=True, return_observation=False,
-):
+def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):
     """Scroll the live menu with a non-clickable gutter and measured scrollY/maxScrollY."""
     if type(max_swipes) is not int or max_swipes < 0:
         raise ValueError("menu max_swipes must be a non-negative integer")
