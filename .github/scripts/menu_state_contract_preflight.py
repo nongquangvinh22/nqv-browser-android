@@ -898,8 +898,56 @@ def contract(source: str) -> tuple[str, ...]:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
         and node.func.attr == "observe" and named(node.func.value, "tracker")
     ]
+    sample_observer_calls = [
+        node for node in observer_calls
+        if len(node.args) == 2
+        and named(node.args[0], "last_state")
+        and named(node.args[1], "signature")
+    ]
+    unknown_reset_calls = [
+        node for node in observer_calls
+        if len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "unknown"
+    ]
+    terminate_sample_functions = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.FunctionDef) and node.name == "terminate_sample"
+    ]
+    terminate_reset_calls = [
+        node for function in terminate_sample_functions for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and named(node.func, "observe")
+        and named(node.func.value, "tracker")
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "unknown"
+    ]
+    snapshot_error_handlers = [
+        handler for node in ast.walk(observer) if isinstance(node, ast.Try)
+        for handler in node.handlers
+        if isinstance(handler.type, ast.Name)
+        and handler.type.id == "UiObservationUnavailableError"
+    ]
+    snapshot_error_reset_calls = [
+        node for handler in snapshot_error_handlers for node in ast.walk(handler)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and named(node.func, "observe")
+        and named(node.func.value, "tracker")
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "unknown"
+    ]
     if (
-        len(observer_calls) != 1
+        len(observer_calls) != 3
+        or len(sample_observer_calls) != 1
+        or len(unknown_reset_calls) != 2
+        or len(terminate_sample_functions) != 1
+        or len(terminate_reset_calls) != 1
+        or len(snapshot_error_handlers) != 1
+        or len(snapshot_error_reset_calls) != 1
         or "MenuStateObservationTracker()" not in wait_source
         or "wait_for_menu_observation_until_decisive(" not in wait_source
         or "expected_state=expected_state" not in wait_source
