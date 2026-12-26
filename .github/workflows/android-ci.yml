@@ -1749,6 +1749,11 @@ jobs:
               "read_navigation_attempt_files",
               "_navigation_attempt_file_paths",
               "_navigation_attempt_file_cat_args",
+              "_navigation_attempt_file_batch_args",
+              "_classify_navigation_attempt_missing_probe_result",
+              "navigation-reader-mksh-probe",
+              "perCommandCapMs=350",
+              "totalCapMs=1500",
               "_classify_navigation_attempt_cat_result",
               "_parse_navigation_attempt_file_results",
               "_read_navigation_cat_with_retry",
@@ -2068,9 +2073,14 @@ jobs:
               'return bounded_adb_command(',
               "return_result=True",
               '("shell", "run-as", package, "cat", path)',
+              '("shell", "run-as", package, "ls", "-d", *paths.values())',
+              '("shell", "run-as", package, "cat", *paths.values())',
+              "_classify_navigation_attempt_missing_probe_result",
               "_classify_navigation_attempt_cat_result",
               "_parse_navigation_attempt_file_results",
               "navigation-reader-mksh-preflight",
+              "perCommandCapMs=350",
+              "totalCapMs=1500",
           ):
               if contract not in harness:
                   raise SystemExit("Standalone navigation cat reader contract mismatch: " + contract)
@@ -2080,6 +2090,20 @@ jobs:
               raise SystemExit("Navigation lifecycle cat retries are not bounded and deadline-aware")
           if "reader_deadline = min(limits)" not in harness or "remainingMs" not in reader_source:
               raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
+          mksh_probe_start = harness.find("if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:")
+          mksh_probe_end = harness.find("readiness = wait_for_acceptance_channel_ready", mksh_probe_start)
+          if mksh_probe_start < 0 or mksh_probe_end <= mksh_probe_start:
+              raise SystemExit("Navigation mksh probe branch could not be bound")
+          mksh_probe_source = harness[mksh_probe_start:mksh_probe_end]
+          if (
+              'for command in ("ls", "cat"):' not in mksh_probe_source
+              or "_navigation_attempt_file_batch_args(package, probe_nonce, command)" not in mksh_probe_source
+              or "probe_timeout = min(0.35, probe_remaining)" not in mksh_probe_source
+              or "probe_started + 1.5" not in mksh_probe_source
+              or "read_navigation_attempt_files(" in mksh_probe_source
+              or "probe_deadline" not in mksh_probe_source
+          ):
+              raise SystemExit("Navigation mksh probe regressed to sequential cats, shell source, or widened deadline")
           if "read_snapshot_file(" in harness:
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
           print('PASS: Debug UI snapshot publishes process-bound HandlerThread receiver readiness and preserves UI-thread WebView snapshot behavior')

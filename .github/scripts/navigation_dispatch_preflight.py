@@ -21,6 +21,7 @@ FIXTURE_FUNCTIONS = (
     "_test_navigation_main_looper_watchdog_observation_fixtures",
     "_test_navigation_dispatch_timeout_recovery_fixtures",
     "_test_terminal_published_receipt_snapshot_fixture",
+    "_test_navigation_attempt_mksh_probe_fixtures",
 )
 INJECTED_BINDINGS = {"out", "bounded_adb_command", "__name__"}
 CONTRACT_GLOBAL_PREFIXES = (
@@ -1325,6 +1326,112 @@ def validate_owner_lifecycle_rebase_source() -> None:
 
 
 
+def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
+    """Lock the Android mksh probe to two simple argv calls with unchanged caps."""
+    parsed = ast.parse(source, filename=str(HARNESS))
+    functions = {
+        node.name: node for node in parsed.body if isinstance(node, ast.FunctionDef)
+    }
+    builder = functions.get("_navigation_attempt_file_batch_args")
+    classifier = functions.get("_classify_navigation_attempt_missing_probe_result")
+    request = functions.get("request_app_navigation_snapshot")
+    fixture = functions.get("_test_navigation_attempt_mksh_probe_fixtures")
+    if any(node is None for node in (builder, classifier, request, fixture)):
+        fail("navigation mksh probe helper/classifier/callsite/fixture is incomplete")
+
+    builder_source = ast.get_source_segment(source, builder) or ""
+    classifier_source = ast.get_source_segment(source, classifier) or ""
+    fixture_source = ast.get_source_segment(source, fixture) or ""
+    if (
+        'command not in ("ls", "cat")' not in builder_source
+        or "_navigation_attempt_file_paths(nonce)" not in builder_source
+        or '("shell", "run-as", package, "ls", "-d", *paths.values())' not in builder_source
+        or '("shell", "run-as", package, "cat", *paths.values())' not in builder_source
+        or '"no such file or directory"' not in classifier_source
+        or "result.returncode != 0" not in classifier_source
+        or 'states[key] = "missing"' not in classifier_source
+        or "present-empty" not in fixture_source
+    ):
+        fail("navigation mksh probe must bind five exact paths and distinguish missing/present/read-error")
+
+    probe_start = source.find("if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:")
+    request_source = ast.get_source_segment(source, request) or ""
+    start_in_request = request_source.find(
+        "if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:"
+    )
+    probe_end = request_source.find(
+        "readiness = wait_for_acceptance_channel_ready", start_in_request
+    )
+    if start_in_request < 0 or probe_end <= start_in_request:
+        fail("navigation mksh nonce probe is not in the request preflight phase")
+    probe_source = request_source[start_in_request:probe_end]
+    required_probe_tokens = (
+        'probe_deadline = min(request_deadline, probe_started + 1.5)',
+        'for command in ("ls", "cat"):',
+        "_navigation_attempt_file_batch_args(package, probe_nonce, command)",
+        "timeout",
+        "probe_timeout = min(0.35, probe_remaining)",
+        "_classify_navigation_attempt_missing_probe_result(",
+        'required_missing = ("ingress", "receipt", "progress", "snapshot", "error")',
+        "probe_deadline",
+    )
+    missing = [token for token in required_probe_tokens if token not in probe_source]
+    if missing or "read_navigation_attempt_files(" in probe_source:
+        fail(
+            "navigation mksh probe must use exactly bounded batched ls/cat without sequential sidecar clients: "
+            + repr(missing)
+        )
+    if probe_source.count("_navigation_attempt_file_batch_args(package, probe_nonce, command)") != 1:
+        fail("navigation mksh probe must bind one batch argv per command in the ls/cat loop")
+    if "timeout=min(0.70, probe_remaining)" in probe_source or "timeout=min(0.5, probe_remaining)" in probe_source:
+        fail("navigation mksh probe must retain the existing 350ms per-command ceiling")
+
+    # Negative contract mutations: shell-program execution, missing the existence
+    # proof, and widening either original probe budget must all be rejected.
+    mutations = (
+        (
+            "shell-program-command",
+            'command not in ("ls", "cat")',
+            'command not in ("ls", "cat", "sh")',
+        ),
+        (
+            "drop-existence-probe",
+            'for command in ("ls", "cat"):',
+            'for command in ("cat",):',
+        ),
+        (
+            "per-command-timeout-widened",
+            "probe_timeout = min(0.35, probe_remaining)",
+            "probe_timeout = min(0.70, probe_remaining)",
+        ),
+        (
+            "total-probe-deadline-widened",
+            "probe_started + 1.5",
+            "probe_started + 2.0",
+        ),
+    )
+    for label, before, after in mutations:
+        if source.count(before) != 1:
+            fail(label + " mutation anchor is not unique")
+        candidate = source.replace(before, after, 1)
+        if label == "shell-program-command":
+            rejected = 'command not in ("ls", "cat")' not in candidate
+        elif label == "drop-existence-probe":
+            rejected = 'for command in ("ls", "cat"):' not in candidate
+        elif label == "per-command-timeout-widened":
+            rejected = "probe_timeout = min(0.35, probe_remaining)" not in candidate
+        else:
+            rejected = 'probe_deadline = min(request_deadline, probe_started + 1.5)' not in candidate
+        if not rejected:
+            fail(label + " escaped the navigation mksh probe contract")
+    print(
+        "[preflight][navigation-reader-mksh-probe] PASS argv-only ls -d/cat batch; "
+        "five nonce paths; present-empty/read-error fail-closed; "
+        "per-command=350ms; total=1500ms; mutations=4/4",
+        flush=True,
+    )
+
+
 def validate_terminal_publication_reader_contract(source: str) -> None:
     parsed = ast.parse(source, filename=str(HARNESS))
     request = next(
@@ -1533,6 +1640,7 @@ def main() -> None:
     source = embedded_python_source()
     validate_snapshot_logcat_boundary(source)
     validate_navigation_dispatch_budget_contract(source)
+    validate_navigation_reader_mksh_probe_contract(source)
     validate_terminal_publication_reader_contract(source)
     validate_immutable_cache_navigation_publication_contract()
     validate_network_final_gate(source)

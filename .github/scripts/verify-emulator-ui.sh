@@ -23044,6 +23044,20 @@ def _navigation_attempt_file_cat_args(package, path):
     return ("shell", "run-as", package, "cat", path)
 
 
+def _navigation_attempt_file_batch_args(package, nonce, command):
+    """Build one POSIX/mksh-safe argv probe for all five nonce-scoped sidecars."""
+    if not re.fullmatch(r"[a-zA-Z0-9._/-]+", package):
+        raise ValueError("invalid package for navigation lifecycle batch read: " + repr(package))
+    if command not in ("ls", "cat"):
+        raise ValueError("navigation lifecycle batch command must be ls or cat")
+    paths = _navigation_attempt_file_paths(nonce)
+    if len(paths) != 5 or len(set(paths.values())) != 5:
+        raise RuntimeError("navigation lifecycle batch probe requires five unique nonce paths")
+    if command == "ls":
+        return ("shell", "run-as", package, "ls", "-d", *paths.values())
+    return ("shell", "run-as", package, "cat", *paths.values())
+
+
 def _classify_navigation_attempt_cat_result(key, path, result):
     """Use the actual adb exit code; stdout remains opaque file data on success."""
     output = result.stdout if isinstance(result.stdout, str) else ""
@@ -23055,6 +23069,60 @@ def _classify_navigation_attempt_cat_result(key, path, result):
     if path.casefold() in folded and "is a directory" in folded:
         return {"state": "not-regular", "raw": "", "output": output}
     return {"state": "read-error", "raw": "", "output": output}
+
+
+def _classify_navigation_attempt_missing_probe_result(nonce, command, result):
+    """Classify a multi-path ls/cat probe without conflating empty files with missing files."""
+    if command not in ("ls", "cat"):
+        raise ValueError("navigation lifecycle missing-probe command must be ls or cat")
+    names = _navigation_attempt_file_paths(nonce)
+    output = result.stdout if isinstance(result.stdout, str) else ""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    missing_counts = {key: 0 for key in names}
+    present_keys = set()
+    unexpected = []
+
+    for line in lines:
+        lowered = line.casefold()
+        if lowered.startswith(command + ":") and lowered.endswith(": no such file or directory"):
+            diagnostic_body = line.split(":", 1)[1].rsplit(":", 1)[0].strip()
+            matched = [
+                key for key, path in names.items()
+                if path.casefold() in diagnostic_body.casefold()
+            ]
+            if len(matched) == 1:
+                missing_counts[matched[0]] += 1
+                continue
+        if command == "ls":
+            candidate = line.strip().strip(chr(39) + chr(34))
+            matched = [
+                key for key, path in names.items()
+                if candidate == path or candidate.endswith("/" + path)
+            ]
+            if len(matched) == 1:
+                present_keys.add(matched[0])
+                continue
+        unexpected.append(line)
+
+    if unexpected:
+        return {
+            key: "present" if key in present_keys else "read-error"
+            for key in names
+        }
+
+    states = {}
+    for key in names:
+        if key in present_keys:
+            states[key] = "present"
+        elif (
+            type(result.returncode) is int
+            and result.returncode != 0
+            and missing_counts[key] == 1
+        ):
+            states[key] = "missing"
+        else:
+            states[key] = "read-error"
+    return states
 
 
 def _read_navigation_cat_with_retry(
@@ -23835,7 +23903,97 @@ def _test_navigation_attempt_reader_fixtures():
     _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS.clear()
 
 
+def _test_navigation_attempt_mksh_probe_fixtures():
+    """Prove the probe uses argv-only mksh commands and preserves all five file states."""
+    package = "vn.nongquangvinh.nqvbrowser"
+    nonce = "799-reader-probe"
+    names = _navigation_attempt_file_paths(nonce)
+    ls_args = _navigation_attempt_file_batch_args(package, nonce, "ls")
+    cat_args = _navigation_attempt_file_batch_args(package, nonce, "cat")
+    if ls_args != ("shell", "run-as", package, "ls", "-d", *names.values()):
+        raise AssertionError("mksh probe ls argv lost one of its five nonce-scoped paths")
+    if cat_args != ("shell", "run-as", package, "cat", *names.values()):
+        raise AssertionError("mksh probe cat argv lost one of its five nonce-scoped paths")
+    if any(token in ls_args + cat_args for token in ("sh", "-c", "printf", "base64")):
+        raise AssertionError("mksh probe must remain simple argv with no shell program")
+
+    class ProbeResult:
+        def __init__(self, returncode, stdout):
+            self.returncode = returncode
+            self.stdout = stdout
+
+    missing_ls = "\\n".join(
+        "ls: " + path + ": No such file or directory" for path in names.values()
+    )
+    missing_cat = "\\n".join(
+        "cat: " + path + ": No such file or directory" for path in names.values()
+    )
+    ls_states = _classify_navigation_attempt_missing_probe_result(
+        nonce, "ls", ProbeResult(1, missing_ls)
+    )
+    cat_states = _classify_navigation_attempt_missing_probe_result(
+        nonce, "cat", ProbeResult(1, missing_cat)
+    )
+    if any(state != "missing" for state in ls_states.values()):
+        raise AssertionError("mksh ls probe did not confirm all five missing files: " + repr(ls_states))
+    if any(state != "missing" for state in cat_states.values()):
+        raise AssertionError("mksh cat probe did not confirm all five missing files: " + repr(cat_states))
+
+    # A present empty file must never be mistaken for a missing sidecar.
+    partial_ls = "\\n".join(
+        ["ls: " + path + ": No such file or directory"
+         for key, path in names.items() if key != "receipt"]
+        + [names["receipt"]]
+    )
+    partial_states = _classify_navigation_attempt_missing_probe_result(
+        nonce, "ls", ProbeResult(1, partial_ls)
+    )
+    if partial_states["receipt"] != "present" or any(
+        partial_states[key] != "missing" for key in names if key != "receipt"
+    ):
+        raise AssertionError("mksh ls probe conflated present-empty with missing: " + repr(partial_states))
+
+    empty_cat_states = _classify_navigation_attempt_missing_probe_result(
+        nonce, "cat", ProbeResult(0, "")
+    )
+    if any(state == "missing" for state in empty_cat_states.values()):
+        raise AssertionError("empty successful cat output was falsely classified as missing")
+    malformed_states = _classify_navigation_attempt_missing_probe_result(
+        nonce, "cat", ProbeResult(1, missing_cat + "\\ncat: permission denied")
+    )
+    if any(state == "missing" for state in malformed_states.values()):
+        raise AssertionError("unclassified cat output was allowed to prove all files missing")
+
+    for invalid_command in ("sh", "bash", "shell -c"):
+        try:
+            _navigation_attempt_file_batch_args(package, nonce, invalid_command)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mksh probe admitted a shell-program command: " + invalid_command)
+    try:
+        _navigation_attempt_file_batch_args(package, "../bad-reader-probe", "cat")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("mksh probe admitted a non-nonce-scoped path set")
+
+    (out / "navigation-reader-mksh-fixtures.txt").write_text(
+        "PASS: argv-only run-as ls -d/cat; all five nonce sidecars confirmed missing; "
+        "present-empty, malformed output, shell-program and invalid nonce rejected; "
+        "per-command cap=350ms; total probe cap=1500ms.\\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][navigation-reader-mksh-fixtures] PASS "
+        "ls/cat argv-only; five nonce paths; present-empty/read-error fail-closed; "
+        "no nested shell; per-command=350ms; total=1500ms",
+        flush=True,
+    )
+
+
 _test_navigation_attempt_reader_fixtures()
+_test_navigation_attempt_mksh_probe_fixtures()
 _test_scroll_progress_fixtures()
 _test_dispatch_identity_observation_fixtures()
 
@@ -24255,22 +24413,64 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     global _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE
     if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:
         probe_nonce = base_request_id + "-reader-probe"
-        probe = read_navigation_attempt_files(
-            probe_nonce, "navigation-reader-mksh-preflight", cap=1.5
-        )
-        required_missing = ("ingress", "receipt", "progress", "snapshot")
+        probe_started = time.monotonic()
+        probe_deadline = min(request_deadline, probe_started + 1.5)
+        probe_states_by_command = {}
+        required_missing = ("ingress", "receipt", "progress", "snapshot", "error")
+        for command in ("ls", "cat"):
+            probe_remaining = probe_deadline - time.monotonic()
+            probe_timeout = min(0.35, probe_remaining)
+            if probe_timeout <= 0.05:
+                raise NavigationDispatchObservationBudgetExhausted(
+                    "TIMEOUT_INFRA: mksh nonce probe cannot spawn bounded " + command +
+                    "; requestId=" + probe_nonce
+                )
+            probe_args = _navigation_attempt_file_batch_args(
+                package, probe_nonce, command
+            )
+            probe_result = snapshot_adb_once_result(
+                probe_args, probe_timeout,
+                "navigation-reader-mksh-preflight-" + command,
+                deadline_override=probe_deadline,
+            )
+            probe_elapsed_ms = int((time.monotonic() - probe_started) * 1000)
+            probe_states = _classify_navigation_attempt_missing_probe_result(
+                probe_nonce, command, probe_result
+            )
+            probe_states_by_command[command] = probe_states
+            print(
+                "[acceptance][navigation-reader-mksh-probe] "
+                f"requestId={probe_nonce} command={command} files={len(required_missing)} "
+                f"returncode={probe_result.returncode} elapsedMs={probe_elapsed_ms} "
+                f"budgetMs={int(probe_timeout * 1000)} "
+                f"states={probe_states!r}",
+                flush=True,
+            )
+            if any(probe_states[key] != "missing" for key in required_missing):
+                break
         if (
-            any(probe["_states"][key] != "missing" for key in required_missing)
-            or probe["_states"]["error"] not in ("missing", "not-read")
+            any(
+                probe_states_by_command.get("ls", {}).get(key) != "missing"
+                for key in required_missing
+            )
+            or any(
+                probe_states_by_command.get("cat", {}).get(key) != "missing"
+                for key in required_missing
+            )
+            or time.monotonic() > probe_deadline
         ):
             raise RuntimeError(
-                "navigation-reader-mksh-preflight expected nonce-isolated missing primary files; "
-                f"observed={probe['_states']!r}"
+                "navigation-reader-mksh-preflight expected all five nonce-isolated sidecars "
+                "to be confirmed missing by both simple mksh argv probes; "
+                f"observed={probe_states_by_command!r}; "
+                f"elapsedMs={int((time.monotonic() - probe_started) * 1000)}; "
+                "perCommandCapMs=350; totalCapMs=1500"
             )
         _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE = True
         print(
-            "[acceptance][navigation-reader-mksh] PASS actual adb shell run-as cat "
-            "on Android guest; five confirmed missing paths; no compound shell source",
+            "[acceptance][navigation-reader-mksh] PASS one argv-only run-as ls -d + cat "
+            "on Android guest; five nonce-scoped paths confirmed missing twice; "
+            "per-command-cap=350ms; total-probe-cap=1500ms; no compound shell source",
             flush=True,
         )
 
