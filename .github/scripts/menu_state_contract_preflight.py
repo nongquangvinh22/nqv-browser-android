@@ -2038,11 +2038,32 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Call) and named(node.func, "application_ui_tree_snapshot")
     ]
-    snapshot_state_forwards = [
-        keyword for call in ui_snapshot_calls for keyword in call.keywords
-        if keyword.arg == "menu_retry_state" and named(keyword.value, "menu_retry_state")
+    # ui_tree also contains independent YouTube/Google-Suggest snapshot callsites.
+    # Only the menu app-view route owns this retry state; prove exactly one call
+    # forwards it, together with its nonce ledger, original deadline and deferred
+    # HWUI handoff flag, instead of requiring unrelated routes to receive it.
+    snapshot_state_calls = [
+        call for call in ui_snapshot_calls
+        if any(
+            keyword.arg == "menu_retry_state" and named(keyword.value, "menu_retry_state")
+            for keyword in call.keywords
+        )
     ]
-    if len(ui_snapshot_calls) != 1 or len(snapshot_state_forwards) != 1:
+    if len(snapshot_state_calls) != 1:
+        return ("menu-shared-fresh-nonce-retry-ui-tree-snapshot-forwarding-missing",)
+    menu_snapshot_forwarding = {
+        keyword.arg: keyword.value for keyword in snapshot_state_calls[0].keywords
+    }
+    required_menu_snapshot_forwarding = {
+        "menu_retry_state": "menu_retry_state",
+        "seen_request_ids": "seen_request_ids",
+        "absolute_deadline": "observation_deadline",
+        "defer_start_stall_retry": "defer_start_stall_retry",
+    }
+    if any(
+        not named(menu_snapshot_forwarding.get(argument), expected_name)
+        for argument, expected_name in required_menu_snapshot_forwarding.items()
+    ):
         return ("menu-shared-fresh-nonce-retry-ui-tree-snapshot-forwarding-missing",)
 
     def retry_claims(member):
