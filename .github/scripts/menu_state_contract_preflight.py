@@ -363,14 +363,18 @@ def contract(source: str) -> tuple[str, ...]:
         if isinstance(node, ast.Call) and named(node.func, "ui_tree")
     ] if len(observer_route_guards) == 1 else []
     expected_observer_cold_route_call = ast.parse(
-        "ui_tree(observation_chain_item=target)", mode="eval"
+        "ui_tree(observation_chain_item=target, "
+        "seen_request_ids=seen_request_ids, "
+        "menu_retry_state=menu_retry_state)",
+        mode="eval",
     ).body
     expected_observer_warm_route_call = ast.parse(
         "ui_tree(observation_chain_item=target, "
         "observation_deadline=min(deadline, float(observation_deadline)), "
         "previous_snapshot_root=last_verified_root, "
         "seen_request_ids=seen_request_ids, "
-        "defer_start_stall_retry=observation_deadline is not None)",
+        "defer_start_stall_retry=observation_deadline is not None, "
+        "menu_retry_state=menu_retry_state)",
         mode="eval",
     ).body
     observer_route_shape_valid = (
@@ -1861,12 +1865,280 @@ def contract(source: str) -> tuple[str, ...]:
         )
         and any(isinstance(statement, ast.Break) for statement in node.body)
     ]
+    retry_reserve_assignments = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "retry_reserve")
+        and isinstance(node.value, ast.IfExp)
+        and ast.dump(node.value.test, include_attributes=False)
+            == ast.dump(ast.parse(
+                "_menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1",
+                mode="eval",
+            ).body, include_attributes=False)
+        and named(node.value.body, "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS")
+        and named(node.value.orelse, "APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS")
+    ]
+    required_reserve_guards = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ast.parse(
+                "not math.isfinite(next_allowed_at) or next_allowed_at + retry_reserve > deadline",
+                mode="eval",
+            ).body, include_attributes=False)
+        and any(isinstance(statement, ast.Break) for statement in node.body)
+    ]
     if (
         len(terminal_break_guards) != 1
-        or "next_allowed_at + APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS > deadline" not in poller_source
+        or len(retry_reserve_assignments) != 1
+        or len(required_reserve_guards) != 1
+        or retry_reserve_assignments[0].lineno >= required_reserve_guards[0].lineno
     ):
         return ("menu-confirmation-terminal-error-must-break-poller",)
     return ()
+
+
+def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str, ...]:
+    """Require one original-deadline retry state across menu waiter, ui_tree and app-view."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return ("menu-shared-fresh-nonce-retry-syntax:" + str(error),)
+    defs = definitions(source)
+    required = (
+        "wait_for_menu_observation_until_decisive",
+        "ui_tree",
+        "application_ui_tree_snapshot",
+        "_new_menu_fresh_nonce_retry_state",
+        "_menu_fresh_nonce_retry_count",
+        "_menu_consume_fresh_nonce_retry",
+        "_menu_deferred_hwui_retry_context_allowed",
+    )
+    missing = [name for name in required if name not in defs]
+    if missing:
+        return ("menu-shared-fresh-nonce-retry-functions-missing:" + repr(missing),)
+    waiter = defs["wait_for_menu_observation_until_decisive"]
+    ui_tree = defs["ui_tree"]
+    snapshot = defs["application_ui_tree_snapshot"]
+
+    state_initializers = [
+        node for node in ast.walk(waiter)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "menu_retry_state")
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "_new_menu_fresh_nonce_retry_state")
+        and len(node.value.args) == 1
+        and named(node.value.args[0], "deadline")
+    ]
+    state_parameters = {
+        "waiter": {arg.arg for arg in waiter.args.args + waiter.args.kwonlyargs},
+        "ui_tree": {arg.arg for arg in ui_tree.args.args + ui_tree.args.kwonlyargs},
+        "snapshot": {arg.arg for arg in snapshot.args.args + snapshot.args.kwonlyargs},
+    }
+    waiter_ui_calls = [
+        node for node in ast.walk(waiter)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ]
+    if len(waiter_ui_calls) != 2:
+        return ("menu-shared-fresh-nonce-retry-waiter-must-have-two-routes",)
+    shared_route_calls = [
+        call for call in waiter_ui_calls
+        if any(keyword.arg == "menu_retry_state" and named(keyword.value, "menu_retry_state")
+               for keyword in call.keywords)
+        and any(keyword.arg == "seen_request_ids" and named(keyword.value, "seen_request_ids")
+                for keyword in call.keywords)
+    ]
+    if (
+        len(state_initializers) != 1
+        or "menu_retry_state" not in state_parameters["waiter"]
+        or "seen_request_ids" not in state_parameters["waiter"]
+        or "menu_retry_state" not in state_parameters["ui_tree"]
+        or "menu_retry_state" not in state_parameters["snapshot"]
+        or len(shared_route_calls) != 2
+    ):
+        return ("menu-shared-fresh-nonce-retry-state-not-forwarded-through-both-routes",)
+
+    ui_snapshot_calls = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Call) and named(node.func, "application_ui_tree_snapshot")
+    ]
+    snapshot_state_forwards = [
+        keyword for call in ui_snapshot_calls for keyword in call.keywords
+        if keyword.arg == "menu_retry_state" and named(keyword.value, "menu_retry_state")
+    ]
+    if len(ui_snapshot_calls) != 1 or len(snapshot_state_forwards) != 1:
+        return ("menu-shared-fresh-nonce-retry-ui-tree-snapshot-forwarding-missing",)
+
+    def retry_claims(member):
+        return [
+            node for node in ast.walk(member)
+            if isinstance(node, ast.Call) and named(node.func, "_menu_consume_fresh_nonce_retry")
+        ]
+
+    waiter_claims = retry_claims(waiter)
+    waiter_claim_kinds = [
+        node.args[1].value for node in waiter_claims
+        if len(node.args) == 6 and isinstance(node.args[1], ast.Constant)
+    ]
+    waiter_claims_shared = all(
+        len(node.args) == 6
+        and named(node.args[0], "menu_retry_state")
+        and named(node.args[3], "seen_request_ids")
+        and named(node.args[5], "deadline")
+        for node in waiter_claims
+    )
+    if len(waiter_claims) != 2 or sorted(waiter_claim_kinds) != [
+        "dispatch-command", "hwui-start-stall"
+    ] or not waiter_claims_shared:
+        return ("menu-command-and-deferred-hwui-do-not-claim-one-shared-state",)
+
+    snapshot_claims = retry_claims(snapshot)
+    if not (
+        len(snapshot_claims) == 1
+        and len(snapshot_claims[0].args) == 6
+        and named(snapshot_claims[0].args[0], "menu_retry_state")
+        and isinstance(snapshot_claims[0].args[1], ast.Constant)
+        and snapshot_claims[0].args[1].value == "hwui-start-stall"
+        and named(snapshot_claims[0].args[2], "request_id")
+        and named(snapshot_claims[0].args[3], "seen_request_ids")
+        and named(snapshot_claims[0].args[5], "deadline")
+    ):
+        return ("menu-app-view-internal-hwui-retry-does-not-claim-the-shared-state",)
+
+    deferred_gates = [
+        node for node in ast.walk(waiter)
+        if isinstance(node, ast.Call) and named(node.func, "_menu_deferred_hwui_retry_context_allowed")
+    ]
+    if not (
+        len(deferred_gates) == 1
+        and len(deferred_gates[0].args) == 6
+        and named(deferred_gates[0].args[4], "menu_retry_state")
+        and named(deferred_gates[0].args[5], "deadline")
+    ):
+        return ("menu-deferred-hwui-gate-does-not-use-the-shared-state",)
+
+    error_handlers = [
+        handler for node in ast.walk(waiter) if isinstance(node, ast.Try)
+        for handler in node.handlers
+        if isinstance(handler.type, ast.Name)
+        and handler.type.id == "UiObservationUnavailableError"
+    ]
+    error_reset_calls = [
+        node for handler in error_handlers for node in ast.walk(handler)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and named(node.func, "observe")
+        and named(node.func.value, "tracker")
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "unknown"
+    ]
+    error_reset_assignments = {
+        target.id: node.value.value
+        for handler in error_handlers for node in ast.walk(handler)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+        for target in node.targets
+    }
+    if (
+        len(error_handlers) != 1
+        or len(error_reset_calls) != 1
+        or error_reset_assignments.get("last_state") != "unknown"
+        or error_reset_assignments.get("stable_state") != "unknown"
+    ):
+        return ("menu-error-must-reset-consecutive-closed-samples",)
+
+    terminate_functions = [
+        node for node in ast.walk(waiter)
+        if isinstance(node, ast.FunctionDef) and node.name == "terminate_sample"
+    ]
+    terminate_reset_calls = [
+        node for function in terminate_functions for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and named(node.func, "observe")
+        and named(node.func.value, "tracker")
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "unknown"
+    ]
+    if len(terminate_functions) != 1 or len(terminate_reset_calls) != 1:
+        return ("menu-error-must-reset-consecutive-closed-samples",)
+
+    waiter_source = ast.get_source_segment(source, waiter) or ""
+    if "menu_hwui_retry_count" in waiter_source or "dispatch_command_recovery_count" in waiter_source:
+        return ("menu-shared-fresh-nonce-retry-retains-independent-counters",)
+    helper_source = ast.get_source_segment(source, defs["_menu_consume_fresh_nonce_retry"]) or ""
+    required_retry_guards = (
+        "count != 0",
+        "failed_request_id not in seen_request_ids",
+        "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "deadline - time.monotonic()",
+        'retry_state["fresh_nonce_retry_count"] = 1',
+    )
+    if any(token not in helper_source for token in required_retry_guards):
+        return ("menu-shared-fresh-nonce-retry-cap-ledger-deadline-or-reserve-guard-missing",)
+    return ()
+
+
+def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
+    """Prove the preflight rejects split state at command, waiter-HWUI and app-view."""
+    checks = (
+        (
+            "command-claim-state-split",
+            '_menu_consume_fresh_nonce_retry(\n                        menu_retry_state, "dispatch-command"',
+            '_menu_consume_fresh_nonce_retry(\n                        different_retry_state, "dispatch-command"',
+            "menu-command-and-deferred-hwui-do-not-claim-one-shared-state",
+        ),
+        (
+            "waiter-HWUI-claim-state-split",
+            '_menu_consume_fresh_nonce_retry(\n                    menu_retry_state, "hwui-start-stall", error.request_id',
+            '_menu_consume_fresh_nonce_retry(\n                    different_retry_state, "hwui-start-stall", error.request_id',
+            "menu-command-and-deferred-hwui-do-not-claim-one-shared-state",
+        ),
+        (
+            "internal-app-view-claim-state-split",
+            '_menu_consume_fresh_nonce_retry(\n                    menu_retry_state, "hwui-start-stall", request_id',
+            '_menu_consume_fresh_nonce_retry(\n                    different_retry_state, "hwui-start-stall", request_id',
+            "menu-app-view-internal-hwui-retry-does-not-claim-the-shared-state",
+        ),
+        (
+            "ui-tree-state-forwarding-removed",
+            "menu_retry_state=menu_retry_state,\n        )",
+            "menu_retry_state=None,\n        )",
+            "menu-shared-fresh-nonce-retry-ui-tree-snapshot-forwarding-missing",
+        ),
+        (
+            "snapshot-error-does-not-reset-closed-streak",
+            '            tracker.observe("unknown")\n            last_state = "unknown"',
+            '            pass\n            last_state = "unknown"',
+            "menu-error-must-reset-consecutive-closed-samples",
+        ),
+        (
+            "sample-error-termination-does-not-reset-closed-streak",
+            '        last_error = repr(error)\n        tracker.observe("unknown")',
+            '        last_error = repr(error)\n        pass',
+            "menu-error-must-reset-consecutive-closed-samples",
+        ),
+    )
+    for label, before, after, expected_reason in checks:
+        if source.count(before) != 1:
+            raise AssertionError(label + " mutation anchor must match exactly once")
+        mutated = source.replace(before, after, 1)
+        violations = menu_shared_fresh_nonce_retry_contract_violations(mutated)
+        if violations != (expected_reason,):
+            raise AssertionError(
+                label + " escaped or failed the shared retry-state contract for the wrong reason: "
+                + repr(violations)
+            )
+    print(
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset=6/6",
+        flush=True,
+    )
 
 
 def direct_call_binding_violations(
@@ -1983,16 +2255,16 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
     elif kind == "scroll-initial-deadline-forwarding":
         calls = [
             node for node in ast.walk(function)
-            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+            if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
         ]
         if len(calls) != 2:
-            raise AssertionError("scroll initial-deadline mutation expected two live ui_tree calls")
+            raise AssertionError("scroll initial-deadline mutation expected two waiter-owned snapshots")
         deadlines = [
             keyword for keyword in calls[0].keywords
             if keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
         ]
         if len(deadlines) != 1:
-            raise AssertionError("scroll initial-deadline mutation expected one first-read menu_deadline")
+            raise AssertionError("scroll initial-deadline mutation expected one first waiter menu_deadline")
         calls[0].keywords.remove(deadlines[0])
 
     elif kind == "scroll-poll-deadline-forwarding":
@@ -2003,12 +2275,12 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         if len(calls) != 2:
             raise AssertionError("scroll poll-deadline mutation expected two live transition polls")
         deadlines = [
-            keyword for keyword in calls[0].keywords
+            keyword for keyword in calls[1].keywords
             if keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
         ]
         if len(deadlines) != 1:
-            raise AssertionError("scroll poll-deadline mutation expected one first-poll menu_deadline")
-        calls[0].keywords.remove(deadlines[0])
+            raise AssertionError("scroll poll-deadline mutation expected one final-poll menu_deadline")
+        calls[1].keywords.remove(deadlines[0])
 
     elif kind == "duplicate-target":
         calls = [
@@ -2942,6 +3214,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             previous_snapshot_root=None,
             seen_request_ids=None,
             defer_start_stall_retry=False,
+            menu_retry_state=None,
         ):
             nonlocal snapshot_number
             if defer_start_stall_retry and observation_deadline is None:
@@ -3528,6 +3801,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
     stamp_function = _function(tree, "_stamp_menu_snapshot_timing")
     function = _function(tree, "scroll_menu_until_visible")
     root = ET.fromstring("<hierarchy><node text='Cài đặt' /></hierarchy>")
+    root.attrib["snapshot-request-id"] = "nqv-view-scroll-fixture"
 
     class FakeScrollView:
         attrib = {"bounds": "[40,100][1040,2120]"}
@@ -3557,6 +3831,9 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         observation_deadline=None,
         expected_state=None,
         initial_error=None,
+        menu_retry_state=None,
+        seen_request_ids=None,
+        previous_snapshot_root=None,
     ):
         wait_calls.append({
             "initial_root": initial_root,
@@ -3564,8 +3841,25 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
             "absolute_deadline": absolute_deadline,
             "observation_deadline": observation_deadline,
             "expected_state": expected_state,
+            "menu_retry_state": menu_retry_state,
+            "seen_request_ids": seen_request_ids,
+            "previous_snapshot_root": previous_snapshot_root,
         })
-        return "open", initial_root, []
+        observed = ui_tree_stub(
+            observation_chain_item=target,
+            observation_deadline=observation_deadline,
+            previous_snapshot_root=previous_snapshot_root,
+            seen_request_ids=seen_request_ids,
+            defer_start_stall_retry=observation_deadline is not None,
+            menu_retry_state=menu_retry_state,
+        )
+        if seen_request_ids is not None:
+            seen_request_ids.add(observed.attrib["snapshot-request-id"])
+        namespace["_stamp_menu_snapshot_timing"](
+            observed, time.monotonic(), int(time.time() * 1000), time.monotonic()
+        )
+        observed.attrib["snapshot-observed-at-monotonic"] = repr(time.monotonic())
+        return "open", observed, []
 
     def ui_tree_stub(
         attempts=10,
@@ -3578,6 +3872,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         previous_snapshot_root=None,
         seen_request_ids=None,
         defer_start_stall_retry=False,
+        menu_retry_state=None,
     ):
         if defer_start_stall_retry and observation_deadline is None:
             raise AssertionError("scroll fixture enabled deferred HWUI retry without an observation deadline")
@@ -3589,6 +3884,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
             "previous_snapshot_root": previous_snapshot_root,
             "seen_request_ids": seen_request_ids,
             "defer_start_stall_retry": defer_start_stall_retry,
+            "menu_retry_state": menu_retry_state,
         })
         return root
 
@@ -3601,6 +3897,13 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         "time": time,
         "ET": ET,
         "MenuStateObservationTracker": FakeTracker,
+        "_new_menu_fresh_nonce_retry_state": lambda deadline: {
+            "fresh_nonce_retry_count": 0,
+            "retry_kind": None,
+            "failed_request_id": None,
+            "absolute_deadline": deadline,
+        },
+        "_verified_app_owned_snapshot_identity": lambda observed_root: None,
         "_menu_state_absolute_deadline": lambda: 123.0,
         "ui_tree": ui_tree_stub,
         "wait_for_menu_observation_until_decisive": wait_stub,
@@ -3614,8 +3917,8 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         "record_ui_observation_progress": progress_calls.append,
         "out": output,
     })
-    # Compile both production functions from this same AST: the live scroll
-    # path calls the real timing stamper before passing its snapshot to policy.
+    # Compile the live scroller and stamp helper. The waiter stub deliberately
+    # calls the live-signature ui_tree double with the exact same retry state.
     module = ast.Module(body=[stamp_function, function], type_ignores=[])
     ast.fix_missing_locations(module)
     exec(compile(module, "<live-scroll-menu-target-fixture>", "exec"), namespace, namespace)
@@ -3635,6 +3938,8 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         "menu-snapshot-duration-ms",
         "menu-snapshot-started-unix-ms",
         "menu-snapshot-completed-unix-ms",
+        "snapshot-request-id",
+        "snapshot-observed-at-monotonic",
     }
     if not required_timing_attributes.issubset(root.attrib):
         raise AssertionError(
@@ -3642,18 +3947,24 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
             + repr(root.attrib)
         )
     if (
-        wait_calls[0]["initial_root"] is not root
+        wait_calls[0]["initial_root"] is not None
         or wait_calls[0]["target"] != "Cài đặt"
         or wait_calls[0]["absolute_deadline"] != 123.0
         or wait_calls[0]["observation_deadline"] != 123.0
         or wait_calls[0]["expected_state"] != "open"
+        or wait_calls[0]["previous_snapshot_root"] is not None
+        or wait_calls[0]["menu_retry_state"] is not tree_calls[0]["menu_retry_state"]
+        or wait_calls[0]["seen_request_ids"] is not tree_calls[0]["seen_request_ids"]
         or tree_calls != [{
             "observation_chain_item": "Cài đặt",
             "observation_deadline": 123.0,
             "previous_snapshot_root": None,
-            "seen_request_ids": None,
-            "defer_start_stall_retry": False,
+            "seen_request_ids": wait_calls[0]["seen_request_ids"],
+            "defer_start_stall_retry": True,
+            "menu_retry_state": wait_calls[0]["menu_retry_state"],
         }]
+        or wait_calls[0]["menu_retry_state"]["absolute_deadline"] != 123.0
+        or wait_calls[0]["seen_request_ids"] != {"nqv-view-scroll-fixture"}
         or progress_calls != ["menu-target-visible:Cài đặt"]
     ):
         raise AssertionError(
@@ -3661,8 +3972,8 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
             + "; progress=" + repr(progress_calls)
         )
     print(
-        "[preflight][menu-scroll-live-call-fixture] actual=one fresh Cài đặt target binding "
-        "same-provider initial/poll deadline=123.0 result=PASS",
+        "[preflight][menu-scroll-live-call-fixture] actual=waiter-owned first snapshot; "
+        "ui_tree/waiter share one retry-state object+nonce ledger; original deadline=123.0 result=PASS",
         flush=True,
     )
 
@@ -5969,6 +6280,12 @@ def main() -> None:
     reasons = contract(embedded)
     if reasons:
         raise AssertionError("live menu state contract is incomplete: " + repr(reasons))
+    shared_retry_violations = menu_shared_fresh_nonce_retry_contract_violations(embedded)
+    if shared_retry_violations:
+        raise AssertionError(
+            "menu command/deferred-HWUI retry budget is split: " + repr(shared_retry_violations)
+        )
+    run_menu_shared_fresh_nonce_retry_mutations(embedded)
     target_lookup_violations = menu_action_accessibility_target_violations(embedded)
     if target_lookup_violations:
         raise AssertionError(
@@ -6012,6 +6329,7 @@ def main() -> None:
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
         "startup-settings-flow-mutations=3/3; settings-back-home-mutations=11/11; normal-profile-home-restore-mutations=4/4; startup-settings-snapshot-handoff-mutations=4/4; "
         "menu-destination-snapshot-handoff=PASS; "
+        "shared-command+HWUI-fresh-nonce-budget=one; shared-state-mutations=4/4; "
         "warm-timeout-receipt-reconciliation=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
