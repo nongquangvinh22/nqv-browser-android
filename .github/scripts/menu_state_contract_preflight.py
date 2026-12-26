@@ -5717,16 +5717,48 @@ def run_warm_snapshot_receipt_reconciliation_mutations(source: str) -> None:
         raise AssertionError(
             "warm receipt reconciliation baseline contract failed: " + repr(baseline)
         )
+
+    # The embedded runtime repeats the same argv in positive fixtures and
+    # diagnostic checks. Bind the mutation to the one adb_reader call inside
+    # the production receipt-reader function, not to a global text occurrence.
+    def mutate_receipt_reader_to_broadcast() -> str:
+        mutation_tree = ast.parse(source)
+        receipt_reader = _function(
+            mutation_tree, "_read_warm_snapshot_receipt_after_transport_timeout"
+        )
+        reader_calls = [
+            node for node in ast.walk(receipt_reader)
+            if isinstance(node, ast.Call) and named(node.func, "adb_reader")
+        ]
+        if len(reader_calls) != 1:
+            raise AssertionError(
+                "receipt reader AST mutation expected exactly one adb_reader call; "
+                "found=" + str(len(reader_calls))
+            )
+        expected_reader_argv = ast.parse(
+            '["shell", "run-as", package, "cat", receipt_path]', mode="eval"
+        ).body
+        reader_call = reader_calls[0]
+        if (
+            len(reader_call.args) != 1
+            or ast.dump(reader_call.args[0], include_attributes=False)
+                != ast.dump(expected_reader_argv, include_attributes=False)
+        ):
+            raise AssertionError(
+                "unique receipt reader must retain the exact read-only nonce-scoped argv"
+            )
+        reader_call.args[0] = ast.parse(
+            '["shell", "am", "broadcast", "-a", package, receipt_path]',
+            mode="eval",
+        ).body
+        ast.fix_missing_locations(mutation_tree)
+        return ast.unparse(mutation_tree)
+
     mutations = (
         (
             "receipt path remains same nonce",
             "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, receipt_path, deadline\n                )",
             "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, cache_path, deadline\n                )",
-        ),
-        (
-            "receipt reader remains read-only",
-            '["shell", "run-as", package, "cat", receipt_path]',
-            '["shell", "am", "broadcast", "-a", package, receipt_path]',
         ),
         (
             "receipt timeout derives from original deadline",
@@ -5748,9 +5780,17 @@ def run_warm_snapshot_receipt_reconciliation_mutations(source: str) -> None:
             raise AssertionError(
                 label + " mutation rejected for the wrong reason: " + repr(violations)
             )
+
+    read_only_violations = contract(mutate_receipt_reader_to_broadcast())
+    if read_only_violations != ("menu-warm-snapshot-receipt-reconciliation-missing",):
+        raise AssertionError(
+            "AST-bound read-only receipt-reader mutation escaped or failed for the wrong reason: "
+            + repr(read_only_violations)
+        )
     print(
         "[preflight][warm-snapshot-receipt-reconcile-mutations] PASS "
-        "same-nonce/read-only/original-deadline/transport-gate mutations=4/4",
+        "same-nonce/original-deadline/transport-gate=3/3; "
+        "AST-bound read-only receipt-reader=1/1",
         flush=True,
     )
 
