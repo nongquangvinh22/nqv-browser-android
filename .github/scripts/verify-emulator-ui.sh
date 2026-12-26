@@ -25672,20 +25672,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         f"imeAccepting={snapshot.get('imeAcceptingText')} popup={snapshot.get('homeSuggestionsPopupShowing')}",
         flush=True
     )
-    if request_deadline - time.monotonic() > 0.20:
-        try:
-            snapshot_adb(
-                ("shell", "run-as", package, "rm", "-f",
-                 cache_path, "cache/nqv-navigation-dispatch-" + request_id + ".json",
-                 "cache/nqv-navigation-ingress-" + request_id + ".json",
-                 progress_path),
-                0.45, "cleanup-navigation-snapshot",
-            )
-        except Exception as cleanup_error:
-            print(
-                "[acceptance][navigation-snapshot] cleanup deferred: " + repr(cleanup_error),
-                flush=True
-            )
+    # Navigation sidecars are immutable and unique per request_id. Keep them as
+    # diagnostic evidence; do not run run-as rm because the reader policy permits
+    # only direct run-as cat/ls argv and later requests never reuse these paths.
     return snapshot
 
 def _snapshot_rect(value):
