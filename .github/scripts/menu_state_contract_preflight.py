@@ -472,11 +472,11 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if (
         len(success_continues) != 1 or success_sleeps
-        or len(exception_sleeps) != 2 or len(sample_sleeps) != 1
+        or len(exception_sleeps) != 3 or len(sample_sleeps) != 1
         or sorted(
             node.args[0].id if node.args and isinstance(node.args[0], ast.Name) else ""
             for node in exception_sleeps
-        ) != ["cooldown", "hwui_quiescence_seconds"]
+        ) != ["cooldown", "hwui_quiescence_seconds", "transport_quiescence_seconds"]
     ):
         return ("menu-snapshot-result-not-classified-before-deadline",)
     if (
@@ -2013,6 +2013,8 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "_menu_consume_fresh_nonce_retry",
         "_menu_hwui_stall_context_valid",
         "_menu_deferred_hwui_retry_context_allowed",
+        "_menu_dispatch_transport_context_valid",
+        "_menu_deferred_dispatch_transport_retry_context_allowed",
     )
     missing = [name for name in required if name not in defs]
     if missing:
@@ -2109,8 +2111,8 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         and named(node.args[5], "deadline")
         for node in waiter_claims
     )
-    if len(waiter_claims) != 2 or sorted(waiter_claim_kinds) != [
-        "dispatch-command", "hwui-start-stall"
+    if len(waiter_claims) != 3 or sorted(waiter_claim_kinds) != [
+        "dispatch-command", "dispatch-transport", "hwui-start-stall"
     ] or not waiter_claims_shared:
         return ("menu-command-and-deferred-hwui-do-not-claim-one-shared-state",)
 
@@ -2131,11 +2133,19 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         node for node in ast.walk(waiter)
         if isinstance(node, ast.Call) and named(node.func, "_menu_deferred_hwui_retry_context_allowed")
     ]
+    transport_gates = [
+        node for node in ast.walk(waiter)
+        if isinstance(node, ast.Call) and named(node.func, "_menu_deferred_dispatch_transport_retry_context_allowed")
+    ]
     if not (
         len(deferred_gates) == 1
         and len(deferred_gates[0].args) == 6
         and named(deferred_gates[0].args[4], "menu_retry_state")
         and named(deferred_gates[0].args[5], "deadline")
+        and len(transport_gates) == 1
+        and len(transport_gates[0].args) == 6
+        and named(transport_gates[0].args[4], "menu_retry_state")
+        and named(transport_gates[0].args[5], "deadline")
     ):
         return ("menu-deferred-hwui-gate-does-not-use-the-shared-state",)
 
@@ -2207,8 +2217,17 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "hwui_quiescence_seconds = min(",
         "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45",
         # #1555: cold-stall quiescence also preserves the 5.50s cold floor.
-        "- APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45",
+        "hwui_quiescence_seconds = min(\n                            hwui_quiescence_seconds,\n                            max(\n                                0.0,\n                                retry_remaining\n                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,",
         "time.sleep(hwui_quiescence_seconds)",
+        # #1556: receipt/owner transport non-observation preserves the
+        # streak only through the shared claim or bounded cooldown.
+        '"snapshot_dispatch_receipt_unavailable"',
+        '"snapshot_owner_probe_unavailable"',
+        "deferred_transport_granted",
+        "deferred_transport_cooldown",
+        "_menu_dispatch_transport_context_valid(",
+        "transport_quiescence_seconds = min(",
+        "time.sleep(transport_quiescence_seconds)",
     )
     if any(token not in waiter_source for token in required_waiter_tokens):
         return ("menu-proven-nonobservation-streak-preservation-missing",)
@@ -2234,6 +2253,20 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
     # stall must defer to the waiter under the 5.50s cold-route floor
     # instead of falling through to a plain terminal error; a genuinely
     # terminal progress failure keeps its typed code.
+    # #1556: warm receipt unavailable, missing receipt with no identity
+    # evidence, cold receipt-read timeout and owner-probe unavailable all
+    # defer through one helper; present rejected receipts stay terminal.
+    required_transport_snapshot_tokens = (
+        "def _dispatch_transport_error(",
+        '"warm-receipt-unavailable", request_id,',
+        '"warm-receipt-missing" if warm_snapshot else "cold-receipt-missing"',
+        '"owner-probe-unavailable"',
+        "receipt_missing_transport = (",
+        "result_code in (None, 100)",
+        "outcome=receipt-read-timeout",
+    )
+    if any(token not in snapshot_source for token in required_transport_snapshot_tokens):
+        return ("menu-dispatch-transport-not-deferred-to-waiter",)
     required_cold_snapshot_tokens = (
         "and not warm_candidate",
         ">= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
@@ -2338,8 +2371,8 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "cold-quiescence-floor-removed",
-            "                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,\n",
-            "                                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,\n",
+            "hwui_quiescence_seconds = min(\n                            hwui_quiescence_seconds,\n                            max(\n                                0.0,\n                                retry_remaining\n                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,\n",
+            "hwui_quiescence_seconds = min(\n                            hwui_quiescence_seconds,\n                            max(\n                                0.0,\n                                retry_remaining\n                                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,\n",
             "menu-proven-nonobservation-streak-preservation-missing",
         ),
         (
@@ -2347,6 +2380,30 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic() + 0.45,',
             'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic(),',
             "menu-second-hwui-stall-cooldown-not-bounded-by-reserve",
+        ),
+        (
+            "transport-claim-state-split",
+            '_menu_consume_fresh_nonce_retry(\n                        menu_retry_state, "dispatch-transport"',
+            '_menu_consume_fresh_nonce_retry(\n                        different_retry_state, "dispatch-transport"',
+            "menu-command-and-deferred-hwui-do-not-claim-one-shared-state",
+        ),
+        (
+            "transport-quiescence-removed",
+            "                        time.sleep(transport_quiescence_seconds)",
+            "                        pass",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
+            "warm-receipt-transport-grant-removed",
+            '"warm-receipt-unavailable", request_id,',
+            '"warm-receipt-terminal", request_id,',
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "receipt-missing-result-guard-removed",
+            "result_code in (None, 100)",
+            "result_code in (None, 0, 100)",
+            "menu-dispatch-transport-not-deferred-to-waiter",
         ),
     )
     for label, before, after, expected_reason in checks:
@@ -2360,7 +2417,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant=15/15",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport=19/19",
         flush=True,
     )
 

@@ -6320,6 +6320,79 @@ def application_ui_tree_snapshot(
     owner_observations = []
     readiness = None
 
+    def _dispatch_transport_error(
+        message, transport_kind, failed_request_id,
+        expected_activity_value, expected_process_value,
+    ):
+        """Defer a proven non-observation transport failure to the menu waiter.
+
+        Only the bounded menu waiter (defer_start_stall_retry) may recover:
+        it claims the one shared fresh-nonce budget, or a bounded cooldown
+        when that claim is already spent, and re-dispatches inside the
+        original deadline. Every other caller keeps the terminal error.
+        """
+        code = (
+            "snapshot_owner_probe_unavailable"
+            if transport_kind == "owner-probe-unavailable"
+            else "snapshot_dispatch_receipt_unavailable"
+        )
+        remaining = deadline - time.monotonic()
+        floor = (
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            if previous_identity is not None
+            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        )
+        retry_count = (
+            _menu_fresh_nonce_retry_count(menu_retry_state)
+            if menu_retry_state is not None else None
+        )
+        required = floor if retry_count == 0 else floor + 0.45
+        if (
+            defer_start_stall_retry
+            and menu_retry_state is not None
+            and seen_request_ids is not None
+            and retry_count in (0, 1)
+            and remaining + 0.000001 >= required
+        ):
+            if not failed_request_id:
+                # Owner probe failed before dispatch: reserve (never send)
+                # one ledger nonce so the shared claim binds a unique id.
+                failed_request_id = _new_app_view_request_id(seen_request_ids)
+                seen_request_ids.add(failed_request_id)
+            return UiObservationUnavailableError(
+                message
+                + "; defer the bounded fresh-nonce transport recovery to "
+                "the menu observation waiter"
+                + f"; requestId={failed_request_id}"
+                + f"; remainingMs={max(0, int(remaining * 1000))}",
+                code=code,
+                request_id=failed_request_id,
+                terminal=False,
+                next_allowed_at=time.monotonic(),
+                remaining_ms=max(0, int(remaining * 1000)),
+                min_required_ms=int(floor * 1000),
+                recovery_context={
+                    "transport_kind": transport_kind,
+                    "readiness": readiness,
+                    "expected_activity": expected_activity_value,
+                    "expected_process": expected_process_value,
+                    "owner_kind": owner_kind,
+                    "previous_identity": (
+                        dict(previous_identity)
+                        if previous_identity is not None else None
+                    ),
+                    "request_id": failed_request_id,
+                },
+            )
+        return UiObservationUnavailableError(
+            message,
+            code=code,
+            request_id=failed_request_id or "",
+            terminal=True,
+            remaining_ms=max(0, int(remaining * 1000)),
+            min_required_ms=int(floor * 1000),
+        )
+
     if warm_candidate:
         owner_probe_started = time.monotonic()
         # The 4.40s warm reserve already contains the 0.20s owner-revalidation
@@ -6368,10 +6441,12 @@ def application_ui_tree_snapshot(
             if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
                 time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
         if owner_kind is None:
-            raise UiObservationUnavailableError(
+            raise _dispatch_transport_error(
                 "uiautomator-app-snapshot-foreground-owner-unavailable: "
                 f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
-                f"activityDump={owner_dump[-1800:]}"
+                f"activityDump={owner_dump[-1800:]}",
+                "owner-probe-unavailable", "",
+                previous_identity["activity"], previous_identity["processName"],
             )
         if owner_kind != previous_identity["ownerKind"]:
             raise UiObservationUnavailableError(
@@ -6392,7 +6467,9 @@ def application_ui_tree_snapshot(
                 "warm app-view owner revalidation has no bounded marker window "
                 "inside the 4.40s reserve; "
                 f"remaining={max(0.0, marker_remaining):.3f}s "
-                f"dispatchFloor={APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:.3f}s"
+                f"dispatchFloor={APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:.3f}s",
+                code="snapshot_marker_window_unavailable",
+                request_id="", terminal=True,
             )
         if owner_kind == previous_identity["ownerKind"]:
             readiness = wait_for_acceptance_channel_ready(
@@ -6452,10 +6529,11 @@ def application_ui_tree_snapshot(
             if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
                 time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
         if owner_kind is None:
-            raise UiObservationUnavailableError(
+            raise _dispatch_transport_error(
                 "uiautomator-app-snapshot-foreground-owner-unavailable: "
                 f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
-                f"activityDump={owner_dump[-1800:]}"
+                f"activityDump={owner_dump[-1800:]}",
+                "owner-probe-unavailable", "", None, None,
             )
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
@@ -6470,7 +6548,9 @@ def application_ui_tree_snapshot(
             raise UiObservationUnavailableError(
                 "app-view fallback marker window unavailable before receiver/Activity reads; "
                 f"remaining={max(0.0, marker_remaining):.3f}s "
-                f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s"
+                f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s",
+                code="snapshot_marker_window_unavailable",
+                request_id="", terminal=True,
             )
         readiness = wait_for_acceptance_channel_ready(
             owner_kind, expected_activity, expected_process,
@@ -6555,21 +6635,29 @@ def application_ui_tree_snapshot(
                 retryable_command_failure = _is_retryable_warm_snapshot_command_failure(
                     warm_dispatch_returncode, None, None, combined_output,
                 )
-                raise UiObservationUnavailableError(
+                dispatch_message = (
                     "warm app-view snapshot broadcast/receipt separator was not published; "
                     f"requestId={request_id}; returncode={warm_dispatch_returncode!r}; "
                     f"transportTimedOut={warm_dispatch_timed_out}; "
                     f"sameNonceReceiptReconciled={reconciled_receipt_after_timeout}; "
-                    f"retryableCommandFailure={retryable_command_failure}",
-                    code=(
-                        "snapshot_dispatch_command_usage_rejected"
-                        if retryable_command_failure else "snapshot_dispatch_receipt_unavailable"
-                    ),
-                    request_id=request_id,
-                    terminal=not retryable_command_failure,
-                    next_allowed_at=(
-                        time.monotonic() + 0.12 if retryable_command_failure else None
-                    ),
+                    f"retryableCommandFailure={retryable_command_failure}"
+                )
+                if retryable_command_failure:
+                    raise UiObservationUnavailableError(
+                        dispatch_message,
+                        code="snapshot_dispatch_command_usage_rejected",
+                        request_id=request_id,
+                        terminal=False,
+                        next_allowed_at=time.monotonic() + 0.12,
+                    )
+                # #1556: transport timeout + failed same-nonce receipt
+                # reconciliation is a proven non-observation, not a
+                # receiver rejection. The read-only nonce is never resent;
+                # the waiter recovers with one fresh nonce in-deadline.
+                raise _dispatch_transport_error(
+                    dispatch_message,
+                    "warm-receipt-unavailable", request_id,
+                    expected_activity, expected_process,
                 )
         if not reconciled_receipt_after_timeout:
             broadcast_output = combined_output[:separator_position]
@@ -6604,15 +6692,28 @@ def application_ui_tree_snapshot(
                 f"requestId={request_id} error={error!r}",
                 flush=True,
             )
-        receipt_result = bounded_adb_command(
-            ["shell", "run-as", package, "cat", receipt_path],
-            timeout=_deadline_step_timeout(1.5, "cold-receipt-read"),
-            check=False,
-            return_result=True,
-        )
-        receipt_output = (
-            receipt_result.stdout if isinstance(receipt_result.stdout, str) else ""
-        )
+        receipt_read_timed_out = False
+        try:
+            receipt_result = bounded_adb_command(
+                ["shell", "run-as", package, "cat", receipt_path],
+                timeout=_deadline_step_timeout(1.5, "cold-receipt-read"),
+                check=False,
+                return_result=True,
+            )
+            receipt_output = (
+                receipt_result.stdout if isinstance(receipt_result.stdout, str) else ""
+            )
+        except BoundedAdbCommandTimeout as error:
+            # Receipt read itself timed out: delivery stays unproven, the
+            # nonce is never resent, and the missing-receipt classification
+            # below decides terminal vs bounded fresh-nonce recovery.
+            receipt_read_timed_out = True
+            receipt_output = ""
+            print(
+                "[acceptance][app-view-dispatch] outcome=receipt-read-timeout "
+                f"requestId={request_id} error={error!r}",
+                flush=True,
+            )
     result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast_output)
     result_code = int(result_match.group(1)) if result_match else None
     receipt = None
@@ -6646,7 +6747,7 @@ def application_ui_tree_snapshot(
             "snapshot_dispatch_command_usage_rejected"
             if retryable_command_failure else "snapshot_dispatch_rejected"
         )
-        raise UiObservationUnavailableError(
+        dispatch_rejected_message = (
             "uiautomator-app-snapshot-dispatch-rejected: "
             f"delivery={delivery_kind}; "
             f"request={request_id}; action={action}; readiness={readiness!r}; resultCode={result_code}; "
@@ -6654,7 +6755,31 @@ def application_ui_tree_snapshot(
             f"validation={receipt_validation!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
             f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}; "
             f"warmDispatchReturncode={warm_dispatch_returncode!r}; "
-            f"retryableCommandFailure={retryable_command_failure}",
+            f"retryableCommandFailure={retryable_command_failure}"
+        )
+        # Missing receipt with no identity evidence (delivery uncertain
+        # after a transport timeout, or receiver acknowledged result=100
+        # but its sidecar never appeared) is a non-observation. A present
+        # rejected receipt, a non-100 result, permission denial, or an
+        # unregistered receiver stays terminal below.
+        receipt_missing_transport = (
+            receipt is None
+            and not retryable_command_failure
+            and delivery_kind != "receiver-not-registered"
+            and result_code in (None, 100)
+            and not any(marker in broadcast_output.casefold() for marker in (
+                "permission denial", "not allowed to send broadcast",
+                "securityexception",
+            ))
+        )
+        if receipt_missing_transport:
+            raise _dispatch_transport_error(
+                dispatch_rejected_message,
+                "warm-receipt-missing" if warm_snapshot else "cold-receipt-missing",
+                request_id, expected_activity, expected_process,
+            )
+        raise UiObservationUnavailableError(
+            dispatch_rejected_message,
             code=failure_code,
             request_id=request_id,
             terminal=not retryable_command_failure,
@@ -6681,7 +6806,9 @@ def application_ui_tree_snapshot(
             "uiautomator-app-snapshot-progress-budget-unavailable: "
             f"remaining={max(0.0, deadline - progress_started):.3f}s "
             f"requiredProgress={APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS:.3f}s "
-            f"resultReadReserve={progress_result_read_reserve_seconds:.3f}s"
+            f"resultReadReserve={progress_result_read_reserve_seconds:.3f}s",
+            code="snapshot_progress_budget_unavailable",
+            request_id=request_id, terminal=True,
         )
     progress_deadline = progress_started + progress_timeout
 
@@ -19446,7 +19573,7 @@ def _menu_fresh_nonce_retry_count(retry_state, absolute_deadline=None):
     if count == 0 and (kind is not None or failed_request_id is not None):
         raise ValueError("unused menu retry state cannot contain a consumed retry receipt")
     if count == 1 and (
-        kind not in ("dispatch-command", "hwui-start-stall")
+        kind not in ("dispatch-command", "hwui-start-stall", "dispatch-transport")
         or not isinstance(failed_request_id, str)
         or not failed_request_id.startswith("nqv-view-")
     ):
@@ -19464,7 +19591,7 @@ def _menu_consume_fresh_nonce_retry(
 ):
     """Claim the sole fresh-nonce retry only if the original 4.40s reserve still fits."""
     count = _menu_fresh_nonce_retry_count(retry_state, absolute_deadline)
-    if count != 0 or retry_kind not in ("dispatch-command", "hwui-start-stall"):
+    if count != 0 or retry_kind not in ("dispatch-command", "hwui-start-stall", "dispatch-transport"):
         return False
     if not isinstance(seen_request_ids, set) or not isinstance(failed_request_id, str):
         return False
@@ -19606,6 +19733,138 @@ def _menu_deferred_hwui_retry_context_allowed(
         ):
             return False
     return _menu_hwui_stall_context_valid(
+        error, previous_snapshot_root, seen_request_ids, remaining_seconds, 0.05,
+    )
+
+
+def _menu_dispatch_transport_context_valid(
+    error, previous_snapshot_root, seen_request_ids, remaining_seconds,
+    max_next_allowed_delay_seconds,
+):
+    """Prove a dispatch/owner transport failure produced no observation.
+
+    Snapshot broadcasts are read-only and nonce-scoped: a warm receipt that
+    never reconciles after a transport timeout (#1556), a missing receipt
+    with no identity evidence, or an owner probe that found no foreground
+    owner before dispatch neither confirms nor contradicts the previous
+    sample. The retry dispatch re-proves owner/readiness from scratch and
+    its sample must still match the active owner, so preserving the streak
+    cannot manufacture evidence. A present-but-rejected receipt, a changed
+    owner, or a wrong Activity never reaches this shape.
+    """
+    if not isinstance(error, UiObservationUnavailableError):
+        return False
+    if error.code not in (
+        "snapshot_dispatch_receipt_unavailable",
+        "snapshot_owner_probe_unavailable",
+    ):
+        return False
+    if error.terminal is not False or not isinstance(seen_request_ids, set):
+        return False
+    try:
+        remaining = float(remaining_seconds)
+        next_allowed_at = float(error.next_allowed_at)
+        max_delay = float(max_next_allowed_delay_seconds)
+    except (TypeError, ValueError):
+        return False
+    if (
+        not math.isfinite(remaining)
+        or remaining + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        or not math.isfinite(next_allowed_at)
+        or not math.isfinite(max_delay)
+        or max_delay < 0.0
+        or next_allowed_at > time.monotonic() + max_delay
+    ):
+        return False
+    context = error.recovery_context
+    if not isinstance(context, dict):
+        return False
+    previous_identity = (
+        _verified_app_owned_snapshot_identity(previous_snapshot_root)
+        if previous_snapshot_root is not None else None
+    )
+    if previous_snapshot_root is not None and previous_identity is None:
+        return False
+    if context.get("previous_identity") != previous_identity:
+        return False
+    if previous_identity is None and (
+        remaining + 0.000001 < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+    ):
+        return False
+    transport_kind = context.get("transport_kind")
+    if transport_kind not in (
+        "warm-receipt-unavailable",
+        "warm-receipt-missing",
+        "cold-receipt-missing",
+        "owner-probe-unavailable",
+    ):
+        return False
+    if error.code == "snapshot_owner_probe_unavailable" and (
+        transport_kind != "owner-probe-unavailable"
+    ):
+        return False
+    if error.code == "snapshot_dispatch_receipt_unavailable" and (
+        transport_kind == "owner-probe-unavailable"
+    ):
+        return False
+    readiness = context.get("readiness")
+    owner_kind = context.get("owner_kind")
+    expected_activity = context.get("expected_activity")
+    expected_process = context.get("expected_process")
+    request_id = str(context.get("request_id") or "")
+    if (
+        not request_id
+        or request_id != error.request_id
+        or request_id not in seen_request_ids
+        or (
+            previous_identity is not None
+            and request_id == previous_identity.get("requestId")
+        )
+    ):
+        return False
+    if transport_kind == "owner-probe-unavailable":
+        # No dispatch happened: no readiness/owner may be claimed, and a
+        # warm retry must still target the previous sample's exact owner.
+        if readiness is not None or owner_kind is not None:
+            return False
+        if previous_identity is not None:
+            return (
+                expected_activity == previous_identity.get("activity")
+                and expected_process == previous_identity.get("processName")
+            )
+        return expected_activity is None and expected_process is None
+    if previous_identity is not None:
+        return (
+            transport_kind in ("warm-receipt-unavailable", "warm-receipt-missing")
+            and request_id != previous_identity.get("requestId")
+            and expected_activity == previous_identity.get("activity")
+            and expected_process == previous_identity.get("processName")
+            and owner_kind == previous_identity.get("ownerKind")
+            and _app_view_snapshot_identity_matches_readiness(
+                previous_identity, owner_kind, readiness
+            )
+        )
+    return (
+        transport_kind == "cold-receipt-missing"
+        and (owner_kind, expected_activity, expected_process) in (
+            ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+            ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
+        )
+        and isinstance(readiness, dict)
+        and readiness.get("accepted") is True
+    )
+
+
+def _menu_deferred_dispatch_transport_retry_context_allowed(
+    error, previous_snapshot_root, seen_request_ids, remaining_seconds,
+    menu_retry_state, absolute_deadline,
+):
+    """Allow the one shared fresh-nonce claim for a proven transport failure."""
+    if not isinstance(error, UiObservationUnavailableError):
+        return False
+    if _menu_fresh_nonce_retry_count(menu_retry_state, absolute_deadline) != 0:
+        return False
+    return _menu_dispatch_transport_context_valid(
         error, previous_snapshot_root, seen_request_ids, remaining_seconds, 0.05,
     )
 
@@ -20026,6 +20285,44 @@ def wait_for_menu_observation_until_decisive(
                         deadline - time.monotonic(), 0.50,
                     )
                 )
+            deferred_transport_granted = False
+            deferred_transport_cooldown = False
+            deferred_transport_retry_remaining = None
+            if error.code in (
+                "snapshot_dispatch_receipt_unavailable",
+                "snapshot_owner_probe_unavailable",
+            ):
+                deferred_transport_retry_remaining = deadline - time.monotonic()
+                if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 0:
+                    deferred_transport_granted = (
+                        _menu_deferred_dispatch_transport_retry_context_allowed(
+                            error, last_verified_root, seen_request_ids,
+                            deferred_transport_retry_remaining,
+                            menu_retry_state, deadline,
+                        ) and _menu_consume_fresh_nonce_retry(
+                        menu_retry_state, "dispatch-transport", error.request_id,
+                        seen_request_ids, deferred_transport_retry_remaining, deadline,
+                        )
+                    )
+                    proven_nonobservation_recovery = deferred_transport_granted
+                else:
+                    # Claim already spent: a further proven transport
+                    # non-observation takes a bounded cooldown, no new
+                    # claim, only while cooldown + reserve still fit.
+                    transport_floor = (
+                        APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                        if last_verified_root is not None
+                        else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+                    )
+                    deferred_transport_cooldown = (
+                        deferred_transport_retry_remaining + 0.000001
+                            >= transport_floor + 0.45
+                        and _menu_dispatch_transport_context_valid(
+                            error, last_verified_root, seen_request_ids,
+                            deferred_transport_retry_remaining, 0.50,
+                        )
+                    )
+                    proven_nonobservation_recovery = deferred_transport_cooldown
             if proven_nonobservation_recovery:
                 stable_state = "unknown"
             else:
@@ -20083,6 +20380,64 @@ def wait_for_menu_observation_until_decisive(
                     f"remainingMs={max(0, int(retry_remaining * 1000))}; "
                     f"priorRetryCount={_menu_fresh_nonce_retry_count(menu_retry_state, deadline)}",
                     code="menu_deferred_hwui_retry_rejected",
+                    request_id=error.request_id,
+                    terminal=True,
+                    remaining_ms=max(0, int(retry_remaining * 1000)),
+                    min_required_ms=int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000),
+                )
+                break
+            if error.code in (
+                "snapshot_dispatch_receipt_unavailable",
+                "snapshot_owner_probe_unavailable",
+            ):
+                retry_remaining = deferred_transport_retry_remaining
+                if deferred_transport_granted or deferred_transport_cooldown:
+                    # Spend only slack above the untouched reserve (warm
+                    # 4.40s, cold 5.50s) plus the 0.45s revalidation
+                    # margin on quiescence; a spent-claim cooldown is the
+                    # same bounded 0.45s. The fresh dispatch re-proves
+                    # owner/readiness and its sample must match the owner.
+                    transport_quiescence_seconds = min(
+                        0.90,
+                        max(
+                            0.0,
+                            retry_remaining
+                            - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
+                        ),
+                    )
+                    if not samples:
+                        transport_quiescence_seconds = min(
+                            transport_quiescence_seconds,
+                            max(
+                                0.0,
+                                retry_remaining
+                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,
+                            ),
+                        )
+                    if deferred_transport_cooldown:
+                        transport_quiescence_seconds = min(
+                            transport_quiescence_seconds, 0.45,
+                        )
+                    print(
+                        "[acceptance][menu-deferred-transport-retry] "
+                        f"code={error.code} "
+                        f"claim={'fresh-nonce' if deferred_transport_granted else 'cooldown-no-new-claim'} "
+                        "sharedRetryBudget=true sameOwner=true originalDeadline=true "
+                        f"warmReserveMs={int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000)} "
+                        f"remainingMs={max(0, int(retry_remaining * 1000))} "
+                        f"quiescenceMs={int(transport_quiescence_seconds * 1000)}",
+                        flush=True,
+                    )
+                    if transport_quiescence_seconds > 0.0:
+                        time.sleep(transport_quiescence_seconds)
+                    continue
+                terminal_error = UiObservationUnavailableError(
+                    "deferred menu dispatch-transport recovery rejected: owner/nonce/"
+                    "readiness proof changed or the original deadline cannot fund "
+                    "the reserve/cold route; "
+                    f"remainingMs={max(0, int(retry_remaining * 1000))}; "
+                    f"priorRetryCount={_menu_fresh_nonce_retry_count(menu_retry_state, deadline)}",
+                    code="menu_deferred_transport_retry_rejected",
                     request_id=error.request_id,
                     terminal=True,
                     remaining_ms=max(0, int(retry_remaining * 1000)),
@@ -21032,8 +21387,8 @@ def _test_menu_deferred_hwui_retry_fixtures():
             len(state_initializers) == 1
             and len(waiter_ui_tree_calls) == 2
             and len(same_state_ui_tree_calls) == 2
-            and len(retry_claims) == 2
-            and sorted(claim_kinds) == ["dispatch-command", "hwui-start-stall"]
+            and len(retry_claims) == 3
+            and sorted(claim_kinds) == ["dispatch-command", "dispatch-transport", "hwui-start-stall"]
             and claims_share_same_state
             and shared_deferred_gate
             and ui_tree_accepts_state
@@ -21195,6 +21550,44 @@ def _test_menu_deferred_hwui_retry_fixtures():
                     terminal=False,
                     next_allowed_at=time.monotonic() + 0.45,
                     recovery_context=cooldown_context,
+                )
+            if action in (
+                "receipt-transport", "receipt-transport-2",
+                "invalid-receipt-transport", "owner-transport",
+                "cold-receipt-transport",
+            ):
+                transport_id = "nqv-view-1556" + str(len(dispatches) + 20)
+                seen.add(transport_id)
+                transport_context = {
+                    "transport_kind": "warm-receipt-unavailable",
+                    "readiness": readiness,
+                    "expected_activity": "MainActivity",
+                    "expected_process": package,
+                    "owner_kind": "normal",
+                    "previous_identity": dict(previous_identity),
+                    "request_id": transport_id,
+                }
+                transport_code = "snapshot_dispatch_receipt_unavailable"
+                if action == "invalid-receipt-transport":
+                    transport_context["readiness"] = dict(readiness, pid=pid + 1)
+                elif action == "owner-transport":
+                    transport_code = "snapshot_owner_probe_unavailable"
+                    transport_context.update(
+                        transport_kind="owner-probe-unavailable",
+                        readiness=None, owner_kind=None,
+                    )
+                elif action == "cold-receipt-transport":
+                    transport_context.update(
+                        transport_kind="cold-receipt-missing",
+                        previous_identity=None,
+                    )
+                raise UiObservationUnavailableError(
+                    "fixture: proven dispatch transport non-observation",
+                    code=transport_code,
+                    request_id=transport_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic(),
+                    recovery_context=transport_context,
                 )
             if action == "generic-error":
                 raise UiObservationUnavailableError(
@@ -21417,6 +21810,153 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "mutations were not fail-closed"
         )
 
+    # Regression #1556 live numbers on the original 10s deadline:
+    # sample1=1312.931ms closed, poll=200ms, attempt2 warm dispatch
+    # transport-timeout with unreconciled receipt=860.224ms, samples=1.
+    # Receipt unavailable is a proven non-observation: quiescence spends
+    # only slack above the 4.40s reserve + 0.45s margin, then the one
+    # fresh-nonce sample2 proves stable closure with sample1.
+    live1556_clock = {}
+    (live1556_state, _, live1556_samples), live1556_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "receipt-transport", "sample2"],
+            durations={
+                "sample1": 1.312931,
+                "receipt-transport": 0.860224,
+                "sample2": 1.312931,
+            },
+            clock_log=live1556_clock,
+        )
+    )
+    live1556_remaining_at_retry = 10.0 - (1.312931 + 0.200 + 0.860224)
+    if (
+        live1556_state != "closed"
+        or len(live1556_samples) != 2
+        or live1556_dispatches != ["sample1", "receipt-transport", "sample2"]
+        or len(live1556_clock.get("sleeps", [])) != 2
+        or abs(live1556_clock["sleeps"][0] - 0.200) > 0.000001
+        or abs(live1556_clock["sleeps"][1] - 0.900) > 0.000001
+        or abs(live1556_clock["elapsed"] - 4.586086) > 0.000001
+        or live1556_clock["elapsed"] >= live1556_clock["deadline"]
+        or live1556_remaining_at_retry
+            < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45
+    ):
+        raise AssertionError(
+            "#1556 sample1+receipt-transport+fresh-sample2 did not prove "
+            "stable closure inside the original deadline: "
+            + repr((live1556_state, len(live1556_samples),
+                    live1556_dispatches, live1556_clock))
+        )
+    # Second proven transport failure after the claim: bounded cooldown,
+    # no new claim, streak still preserved to sample2.
+    (transport2_state, _, transport2_samples), transport2_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "receipt-transport", "receipt-transport-2", "sample2"]
+        )
+    )
+    if (
+        transport2_state != "closed"
+        or len(transport2_samples) != 2
+        or transport2_dispatches != [
+            "sample1", "receipt-transport", "receipt-transport-2", "sample2",
+        ]
+    ):
+        raise AssertionError(
+            "second transport failure did not recover through the bounded "
+            "cooldown: "
+            + repr((transport2_state, len(transport2_samples), transport2_dispatches))
+        )
+    # Owner-probe unavailable before dispatch and cold missing receipt
+    # recover through the same shared claim; changed readiness fails closed.
+    (owner_state, _, owner_samples), owner_dispatches = stall_sequence_waiter(
+        ["sample1", "owner-transport", "sample2"]
+    )
+    (cold_receipt_state, _, cold_receipt_samples), cold_receipt_dispatches = (
+        stall_sequence_waiter(
+            ["cold-receipt-transport", "sample1", "sample2"]
+        )
+    )
+    if (
+        owner_state != "closed" or len(owner_samples) != 2
+        or owner_dispatches != ["sample1", "owner-transport", "sample2"]
+        or cold_receipt_state != "closed" or len(cold_receipt_samples) != 2
+        or cold_receipt_dispatches
+            != ["cold-receipt-transport", "sample1", "sample2"]
+    ):
+        raise AssertionError(
+            "owner-probe/cold-receipt transport recovery did not prove "
+            "stable closure: "
+            + repr((owner_dispatches, cold_receipt_dispatches))
+        )
+    try:
+        stall_sequence_waiter(
+            ["sample1", "invalid-receipt-transport", "sample2"]
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "receipt transport with changed readiness owner must fail "
+            "closed, not preserve the closed streak"
+        )
+    # Transport context negatives: wrong kind, spent claim for the grant,
+    # and remaining below the warm reserve all fail closed.
+    transport_id = "nqv-view-1556001"
+    transport_context = {
+        "transport_kind": "warm-receipt-unavailable",
+        "readiness": readiness,
+        "expected_activity": "MainActivity",
+        "expected_process": package,
+        "owner_kind": "normal",
+        "previous_identity": dict(previous_identity),
+        "request_id": transport_id,
+    }
+    def transport_denied(candidate_context, remaining=7.626845, state=None, state_deadline=None):
+        probe = UiObservationUnavailableError(
+            "fixture: candidate transport retry",
+            code="snapshot_dispatch_receipt_unavailable",
+            request_id=transport_id,
+            terminal=False,
+            next_allowed_at=time.monotonic(),
+            recovery_context=candidate_context,
+        )
+        return not _menu_deferred_dispatch_transport_retry_context_allowed(
+            probe, previous_root,
+            {previous_identity["requestId"], transport_id},
+            remaining,
+            state or _new_menu_fresh_nonce_retry_state(retry_state_deadline),
+            state_deadline or retry_state_deadline,
+        )
+    spent_transport_deadline = time.monotonic() + 10.0
+    spent_transport_state = _new_menu_fresh_nonce_retry_state(spent_transport_deadline)
+    if not _menu_consume_fresh_nonce_retry(
+        spent_transport_state, "dispatch-transport", transport_id,
+        {previous_identity["requestId"], transport_id},
+        7.626845, spent_transport_deadline,
+    ):
+        raise AssertionError("dispatch-transport claim did not consume shared budget")
+    if (
+        transport_denied(transport_context)
+        or not transport_denied(
+            dict(transport_context, transport_kind="receiver-rejected")
+        )
+        or not transport_denied(
+            dict(transport_context, expected_activity="PrivateActivity")
+        )
+        or not transport_denied(
+            transport_context,
+            remaining=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.001,
+        )
+        or not transport_denied(
+            transport_context, state=spent_transport_state,
+            state_deadline=spent_transport_deadline,
+        )
+    ):
+        raise AssertionError(
+            "transport retry kind/activity/reserve/spent-claim mutations "
+            "were not fail-closed"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -21427,7 +21967,9 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "#1553 sample1+deferred-stall+retry-sample2=stable-closed/2-samples "
         "second-stall=bounded-cooldown/no-new-claim generic-error=streak-reset "
         "invalid-cooldown-owner=fail-closed quiescence=slack-above-4400ms-reserve+450ms-revalidation-margin "
-        "#1554-live sample1=1083.908ms stall=2485.687ms attempt3=26.126ms bounded-in-reserve-marker-gate",
+        "#1554-live sample1=1083.908ms stall=2485.687ms attempt3=26.126ms bounded-in-reserve-marker-gate "
+        "#1556-live sample1=1312.931ms receipt-transport=860.224ms fresh-nonce-sample2=stable-closed "
+        "transport-second=bounded-cooldown owner-probe+cold-receipt=shared-claim invalid-owner=fail-closed",
         flush=True,
     )
 
