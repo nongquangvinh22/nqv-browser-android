@@ -858,6 +858,7 @@ class UiObservationUnavailableError(RuntimeError):
     def __init__(
         self, message, code="ui_observation_unavailable", request_id="",
         terminal=False, next_allowed_at=None, remaining_ms=None, min_required_ms=None,
+        recovery_context=None,
     ):
         super().__init__(message)
         self.code = str(code or "ui_observation_unavailable")
@@ -866,6 +867,7 @@ class UiObservationUnavailableError(RuntimeError):
         self.next_allowed_at = next_allowed_at
         self.remaining_ms = remaining_ms
         self.min_required_ms = min_required_ms
+        self.recovery_context = recovery_context
 
 
 def _wrap_ui_tree_fallback_unavailable(fallback_error, message):
@@ -883,6 +885,7 @@ def _wrap_ui_tree_fallback_unavailable(fallback_error, message):
         next_allowed_at=getattr(fallback_error, "next_allowed_at", None),
         remaining_ms=getattr(fallback_error, "remaining_ms", None),
         min_required_ms=getattr(fallback_error, "min_required_ms", None),
+        recovery_context=getattr(fallback_error, "recovery_context", None),
     )
 
 
@@ -6238,6 +6241,7 @@ def application_ui_tree_snapshot(
     previous_snapshot_root=None,
     absolute_deadline=None,
     seen_request_ids=None,
+    defer_start_stall_retry=False,
 ):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     previous_identity = (
@@ -6707,6 +6711,41 @@ def application_ui_tree_snapshot(
             retry_remaining,
             retry_count=0,
         )
+        if defer_start_stall_retry:
+            deferred_remaining = deadline - time.monotonic()
+            if (
+                retry_allowed
+                and warm_candidate
+                and previous_identity is not None
+                and deferred_remaining + 0.000001 >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                and _app_view_snapshot_identity_matches_readiness(
+                    previous_identity, owner_kind, readiness
+                )
+            ):
+                raise UiObservationUnavailableError(
+                    "verified warm menu snapshot encountered the exact foreground HWUI start stall; "
+                    "defer the sole fresh-nonce retry to the menu observation waiter; "
+                    f"requestId={request_id}; remainingMs={max(0, int(deferred_remaining * 1000))}; "
+                    f"warmReserveMs={int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000)}",
+                    code="app_view_snapshot_start_stall_retry_deferred",
+                    request_id=request_id,
+                    terminal=False,
+                    next_allowed_at=time.monotonic(),
+                    remaining_ms=max(0, int(deferred_remaining * 1000)),
+                    min_required_ms=int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000),
+                    recovery_context={
+                        "progress": first_progress_wait.get("progress"),
+                        "readiness": readiness,
+                        "expected_activity": expected_activity,
+                        "expected_process": expected_process,
+                        "owner_kind": owner_kind,
+                        "previous_identity": dict(previous_identity),
+                        "request_id": request_id,
+                    },
+                )
+            # Menu transitions must not consume a hidden retry here. An initial
+            # cold observation has no prior verified sample to anchor a warm retry.
+            retry_allowed = False
         if retry_allowed:
             superseded_request_id = request_id
             retry_request_id = _new_app_view_request_id(seen_request_ids)
@@ -18102,7 +18141,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False):
     global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
@@ -18345,6 +18384,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             previous_snapshot_root=warm_snapshot_root,
             absolute_deadline=observation_deadline,
             seen_request_ids=seen_request_ids,
+            defer_start_stall_retry=defer_start_stall_retry,
         )
         app_view_node_count = sum(1 for _ in root.iter("node"))
         app_view_web_dom_node_count = sum(
@@ -19204,6 +19244,65 @@ def _menu_state_absolute_deadline(requested_deadline=None):
     return min(deadlines)
 
 
+def _menu_deferred_hwui_retry_context_allowed(
+    error, previous_snapshot_root, seen_request_ids, remaining_seconds, retry_count,
+):
+    """Allow one fresh-nonce retry only for a verified same-owner HWUI start stall."""
+    if not isinstance(error, UiObservationUnavailableError):
+        return False
+    if (
+        error.code != "app_view_snapshot_start_stall_retry_deferred"
+        or error.terminal is not False
+        or retry_count != 0
+        or not isinstance(seen_request_ids, set)
+        or previous_snapshot_root is None
+    ):
+        return False
+    try:
+        remaining = float(remaining_seconds)
+        next_allowed_at = float(error.next_allowed_at)
+    except (TypeError, ValueError):
+        return False
+    if (
+        not math.isfinite(remaining)
+        or remaining + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        or not math.isfinite(next_allowed_at)
+        or next_allowed_at > time.monotonic() + 0.05
+    ):
+        return False
+    context = error.recovery_context
+    if not isinstance(context, dict):
+        return False
+    previous_identity = _verified_app_owned_snapshot_identity(previous_snapshot_root)
+    if previous_identity is None or context.get("previous_identity") != previous_identity:
+        return False
+    readiness = context.get("readiness")
+    progress = context.get("progress")
+    owner_kind = context.get("owner_kind")
+    expected_activity = context.get("expected_activity")
+    expected_process = context.get("expected_process")
+    request_id = str(context.get("request_id") or "")
+    if (
+        not isinstance(progress, dict)
+        or progress.get("requestId") != request_id
+        or not request_id
+        or request_id != error.request_id
+        or request_id == previous_identity.get("requestId")
+        or request_id not in seen_request_ids
+        or expected_activity != previous_identity.get("activity")
+        or expected_process != previous_identity.get("processName")
+        or owner_kind != previous_identity.get("ownerKind")
+        or not _app_view_snapshot_identity_matches_readiness(
+            previous_identity, owner_kind, readiness
+        )
+    ):
+        return False
+    return app_view_snapshot_start_stall_retry_allowed(
+        context.get("progress"), readiness, expected_activity, expected_process,
+        remaining, retry_count=retry_count,
+    )
+
+
 def wait_for_menu_observation_until_decisive(
     initial_root,
     target,
@@ -19244,6 +19343,7 @@ def wait_for_menu_observation_until_decisive(
     sample_root = None
     observation_attempts = []
     dispatch_command_recovery_count = 0
+    menu_hwui_retry_count = 0
     last_snapshot_timing = None
 
     def terminate_sample(error):
@@ -19472,6 +19572,7 @@ def wait_for_menu_observation_until_decisive(
                     observation_deadline=min(deadline, float(observation_deadline)),
                     previous_snapshot_root=last_verified_root,
                     seen_request_ids=seen_request_ids,
+                    defer_start_stall_retry=observation_deadline is not None,
                 )
             attempt_completed_at = time.monotonic()
             if root.attrib.get("source") == "app-native-view-plus-webview-dom":
@@ -19508,8 +19609,11 @@ def wait_for_menu_observation_until_decisive(
         except UiObservationUnavailableError as error:
             attempt_completed_at = time.monotonic()
             if error.code == "snapshot_dispatch_command_usage_rejected":
-                if _menu_snapshot_dispatch_recovery_allowed(
-                    error.code, dispatch_command_recovery_count
+                if (
+                    menu_hwui_retry_count == 0
+                    and _menu_snapshot_dispatch_recovery_allowed(
+                        error.code, dispatch_command_recovery_count
+                    )
                 ):
                     dispatch_command_recovery_count += 1
                     print(
@@ -19549,6 +19653,38 @@ def wait_for_menu_observation_until_decisive(
                 "error": last_error,
             })
             root = None
+            if error.code == "app_view_snapshot_start_stall_retry_deferred":
+                retry_remaining = deadline - time.monotonic()
+                if _menu_deferred_hwui_retry_context_allowed(
+                    error, last_verified_root, seen_request_ids,
+                    retry_remaining,
+                    menu_hwui_retry_count + dispatch_command_recovery_count,
+                ):
+                    menu_hwui_retry_count += 1
+                    print(
+                        "[acceptance][menu-deferred-hwui-retry] "
+                        "attempt=1/1 proof=foreground-HWUI-write-failed "
+                        "freshNonce=true sameOwner=true originalDeadline=true "
+                        f"warmReserveMs={int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000)} "
+                        f"remainingMs={max(0, int(retry_remaining * 1000))}",
+                        flush=True,
+                    )
+                    # Re-enter the normal menu UI-tree path immediately. It allocates
+                    # one fresh nonce, revalidates the same owner, and reuses the
+                    # unchanged absolute menu deadline.
+                    continue
+                terminal_error = UiObservationUnavailableError(
+                    "deferred menu HWUI retry rejected: retry already used, owner/nonce/readiness "
+                    "proof changed, or the original deadline cannot fund the 4.40s warm reserve; "
+                    f"remainingMs={max(0, int(retry_remaining * 1000))}; "
+                    f"priorRetryCount={menu_hwui_retry_count + dispatch_command_recovery_count}",
+                    code="menu_deferred_hwui_retry_rejected",
+                    request_id=error.request_id,
+                    terminal=True,
+                    remaining_ms=max(0, int(retry_remaining * 1000)),
+                    min_required_ms=int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000),
+                )
+                break
             next_allowed_at = getattr(error, "next_allowed_at", None)
             remaining = deadline - time.monotonic()
             if (
@@ -20040,6 +20176,288 @@ _test_glass_backdrop_renderer_policy()
 
 
 _test_menu_state_observation_hierarchy_fixtures()
+
+
+def _test_menu_deferred_hwui_retry_fixtures():
+    package = "vn.nongquangvinh.nqvbrowser"
+    process_generation = "fixture-process-generation-menu-hwui"
+    activity_instance = 19675545
+    receiver_instance = 149742927
+    pid = 4280
+
+    def closed_root(request_id):
+        root = ET.Element("hierarchy", {
+            "source": "app-native-view-plus-webview-dom",
+            "snapshot-request-id": request_id,
+            "snapshot-receipt-request-id": request_id,
+            "activity": "MainActivity",
+            "activity-instance-id": str(activity_instance),
+            "process-id": str(pid),
+            "process-name": package,
+            "process-instance-id": process_generation,
+            "activity-resumed": "true",
+            "activity-foreground": "true",
+            "receiver-pid": str(pid),
+            "receiver-process-instance-id": process_generation,
+            "receiver-instance-id": str(receiver_instance),
+            "receiver-activity-instance-id": str(activity_instance),
+            "receiver-application-start-elapsed-realtime-ms": "100",
+            "receiver-ready-elapsed-realtime-ms": "110",
+            "receiver-activity-lifecycle-elapsed-realtime-ms": "120",
+        })
+        ET.SubElement(root, "node", {
+            "source": "native",
+            "class": "android.widget.FrameLayout",
+            "content-desc": "Menu NQV Browser",
+            "visible-to-user": "true",
+            "clickable": "true",
+            "bounds": "[904,2136][1036,2268]",
+            "scrollable": "false",
+        })
+        return root
+
+    previous_root = closed_root("nqv-view-1447194330354")
+    previous_identity = _verified_app_owned_snapshot_identity(previous_root)
+    if previous_identity is None:
+        raise AssertionError("menu HWUI fixture prior sample must carry a verified app-owned owner/receipt")
+    readiness = {
+        "accepted": True,
+        "pid": pid,
+        "processInstanceId": process_generation,
+        "activityInstanceId": activity_instance,
+        "receiverInstanceId": receiver_instance,
+        "receiverThread": "NQV-Acceptance-main",
+        "applicationOnCreateElapsedRealtimeMs": 100,
+        "receiverReadyElapsedRealtimeMs": 110,
+        "activityLifecycleElapsedRealtimeMs": 120,
+    }
+    progress = {
+        "requestId": "nqv-view-1448377771357",
+        "kind": "ui-tree",
+        "state": "write-failed",
+        "detail": (
+            "main-looper-start-deadline-exceeded; timeoutMs=2200; queuedForMs=2222; "
+            "activityResumed=true; mainThreadState=RUNNABLE; "
+            "mainThreadStack=android.graphics.HardwareRenderer.nSyncAndDrawFrame:-2 "
+            "<- android.graphics.HardwareRenderer.syncAndDrawFrame:486"
+        ),
+        "callbackEvent": "none",
+        "callbackStartedAtElapsedRealtimeMs": None,
+        "activity": "MainActivity",
+        "processName": package,
+        "activityResumed": True,
+        "activityForeground": True,
+        "activityInBackground": False,
+        "activityFinishing": False,
+        "activityDestroyed": False,
+        "processId": pid,
+        "activityInstanceId": activity_instance,
+        "activityLifecycleGeneration": 3,
+        "activityOwnerStateSequence": 7,
+        "uiStateRevision": 18,
+        "processInstanceId": process_generation,
+    }
+    failed_request_id = progress["requestId"]
+    context = {
+        "progress": progress,
+        "readiness": readiness,
+        "expected_activity": "MainActivity",
+        "expected_process": package,
+        "owner_kind": "normal",
+        "previous_identity": dict(previous_identity),
+        "request_id": failed_request_id,
+    }
+    error = UiObservationUnavailableError(
+        "fixture: verified foreground HWUI start stall",
+        code="app_view_snapshot_start_stall_retry_deferred",
+        request_id=failed_request_id,
+        terminal=False,
+        next_allowed_at=time.monotonic(),
+        remaining_ms=6518,
+        min_required_ms=4400,
+        recovery_context=context,
+    )
+    seen_request_ids = {previous_identity["requestId"], failed_request_id}
+
+    # Reproduce Emulator #1540 on the unchanged 10s menu deadline:
+    # sample 1 = 1060ms; next attempt stalls at 2222ms; one fresh nonce
+    # obtains sample 2 before the original deadline, with no timeout extension.
+    menu_deadline = 10.0
+    first_sample_completed = 1.060
+    second_attempt_started = first_sample_completed + 0.200
+    second_attempt_failed = second_attempt_started + 2.222
+    remaining_at_retry = menu_deadline - second_attempt_failed
+    retry_sample_completed = second_attempt_failed + APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    if (
+        abs(first_sample_completed - 1.060) > 0.000001
+        or abs(second_attempt_failed - 3.482) > 0.000001
+        or abs(remaining_at_retry - 6.518) > 0.000001
+        or retry_sample_completed >= menu_deadline
+        or not _menu_deferred_hwui_retry_context_allowed(
+            error, previous_root, seen_request_ids, remaining_at_retry, 0
+        )
+    ):
+        raise AssertionError("Emulator #1540 bounded fresh-nonce retry did not fit the original 10s menu deadline")
+
+    tracker = MenuStateObservationTracker()
+    first_signature = menu_closed_evidence_signature(previous_root, app_owned_verified=True)
+    second_root = closed_root("nqv-view-1449000000000")
+    second_identity = _verified_app_owned_snapshot_identity(second_root)
+    second_signature = menu_closed_evidence_signature(second_root, app_owned_verified=True)
+    if (
+        menu_state_observation(previous_root, app_owned_verified=True) != "closed"
+        or tracker.observe("closed", first_signature) != "unknown"
+        or second_identity is None
+        or {key: value for key, value in previous_identity.items() if key != "requestId"}
+            != {key: value for key, value in second_identity.items() if key != "requestId"}
+        or second_root.attrib["snapshot-request-id"] in seen_request_ids
+        or second_signature != first_signature
+        or tracker.observe("closed", second_signature) != "closed"
+    ):
+        raise AssertionError("Deferred HWUI recovery must produce two fresh closed samples from the same owner/signature")
+
+    def denied(candidate_context, remaining=6.518, retry_count=0, candidate_error=None, candidate_seen=None):
+        probe = candidate_error or UiObservationUnavailableError(
+            "fixture: candidate menu HWUI retry",
+            code="app_view_snapshot_start_stall_retry_deferred",
+            request_id=failed_request_id,
+            terminal=False,
+            next_allowed_at=time.monotonic(),
+            recovery_context=candidate_context,
+        )
+        return not _menu_deferred_hwui_retry_context_allowed(
+            probe, previous_root, seen_request_ids if candidate_seen is None else candidate_seen,
+            remaining, retry_count,
+        )
+
+    owner_mismatch = dict(context)
+    owner_mismatch["readiness"] = dict(readiness, pid=pid + 1)
+    activity_mismatch = dict(context)
+    activity_mismatch["readiness"] = dict(readiness, activityInstanceId=activity_instance + 1)
+    process_mismatch = dict(context)
+    process_mismatch["readiness"] = dict(readiness, processInstanceId="foreign-process-generation")
+    non_hwui_stall = dict(context)
+    non_hwui_stall["progress"] = dict(progress, detail="main-looper-start-deadline-exceeded; timeoutMs=2200")
+    callback_started = dict(context)
+    callback_started["progress"] = dict(progress, callbackEvent="started", callbackStartedAtElapsedRealtimeMs=490000)
+    nonce_mismatch = UiObservationUnavailableError(
+        "fixture: mismatched retry nonce",
+        code="app_view_snapshot_start_stall_retry_deferred",
+        request_id="nqv-view-wrong-nonce", terminal=False,
+        next_allowed_at=time.monotonic(), recovery_context=context,
+    )
+    progress_nonce_mismatch = dict(context)
+    progress_nonce_mismatch["progress"] = dict(progress, requestId="nqv-view-foreign-progress")
+    negatives = (
+        denied(owner_mismatch),
+        denied(activity_mismatch),
+        denied(process_mismatch),
+        denied(non_hwui_stall),
+        denied(callback_started),
+        denied(context, remaining=4.399),
+        denied(context, remaining=0.0),
+        denied(context, retry_count=1),
+        denied(context, candidate_error=nonce_mismatch),
+        denied(progress_nonce_mismatch),
+        denied(context, candidate_seen={previous_identity["requestId"]}),
+    )
+    if not all(negatives):
+        raise AssertionError("menu HWUI retry negative owner/nonce/stall/reserve mutations were not fail-closed: " + repr(negatives))
+
+    harness_source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+    embedded_start = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'\n"
+    if harness_source.count(embedded_start) != 1:
+        raise AssertionError("menu HWUI AST fixture must locate one embedded acceptance program")
+    embedded_program = harness_source.split(embedded_start, 1)[1].split("\nPY\n", 1)[0]
+    harness_tree = ast.parse(embedded_program)
+    ui_tree_member = next(
+        node for node in harness_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "ui_tree"
+    )
+    waiter_member = next(
+        node for node in harness_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "wait_for_menu_observation_until_decisive"
+    )
+    if not any(arg.arg == "defer_start_stall_retry" for arg in ui_tree_member.args.args):
+        raise AssertionError("deferred HWUI recovery must be explicit on the live ui_tree API")
+    def waiter_has_deferred_retry(source_text):
+        tree = ast.parse(source_text)
+        candidate = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "wait_for_menu_observation_until_decisive"
+        )
+        return any(
+            keyword.arg == "defer_start_stall_retry"
+            and ast.dump(keyword.value, include_attributes=False)
+                == ast.dump(ast.parse("observation_deadline is not None", mode="eval").body, include_attributes=False)
+            for call in ast.walk(candidate)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name) and call.func.id == "ui_tree"
+            for keyword in call.keywords
+        )
+    if not waiter_has_deferred_retry(embedded_program):
+        raise AssertionError("only the bounded menu observation waiter may defer the exact HWUI retry")
+    mutated_waiter = embedded_program.replace(
+        "defer_start_stall_retry=observation_deadline is not None",
+        "defer_start_stall_retry=False",
+        1,
+    )
+    if mutated_waiter == embedded_program or waiter_has_deferred_retry(mutated_waiter):
+        raise AssertionError("disabling the menu waiter deferred-HWUI path escaped its AST mutation")
+    waiter_source = ast.get_source_segment(embedded_program, waiter_member)
+    def has_one_total_menu_retry(source_text):
+        tree = ast.parse(source_text)
+        candidate = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "wait_for_menu_observation_until_decisive"
+        )
+        expected_command_guard = ast.parse("menu_hwui_retry_count == 0", mode="eval").body
+        expected_total_count = ast.parse(
+            "menu_hwui_retry_count + dispatch_command_recovery_count", mode="eval"
+        ).body
+        guards = [
+            node for node in ast.walk(candidate)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected_command_guard, include_attributes=False)
+        ]
+        total_count_calls = [
+            node for node in ast.walk(candidate)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_menu_deferred_hwui_retry_context_allowed"
+            for keyword in node.keywords
+            if keyword.arg == "retry_count"
+            and ast.dump(keyword.value, include_attributes=False)
+                == ast.dump(expected_total_count, include_attributes=False)
+        ]
+        return len(guards) == 1 and len(total_count_calls) == 1
+    if not has_one_total_menu_retry(waiter_source):
+        raise AssertionError("menu command and HWUI recovery must share a single fresh-nonce retry budget")
+    weakened_total_retry = waiter_source.replace(
+        "menu_hwui_retry_count == 0", "True", 1
+    ).replace(
+        "menu_hwui_retry_count + dispatch_command_recovery_count",
+        "menu_hwui_retry_count", 1
+    )
+    if weakened_total_retry == waiter_source or has_one_total_menu_retry(weakened_total_retry):
+        raise AssertionError("separate dispatch/HWUI retry budgets escaped their AST mutation")
+    if APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS != 4.40:
+        raise AssertionError("menu deferred HWUI recovery must preserve the exact 4.40s warm reserve")
+
+    print(
+        "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
+        "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
+        "same-owner=required same-closed-signature=required warm-reserve=4400ms "
+        "negative-mutations=11/11 owner/activity/process/progress-nonce/receipt-nonce/HWUI/callback/budget/total-retry-cap",
+        flush=True,
+    )
+
+
+_test_menu_deferred_hwui_retry_fixtures()
 
 
 
