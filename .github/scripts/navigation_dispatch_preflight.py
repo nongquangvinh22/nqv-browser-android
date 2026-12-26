@@ -1326,7 +1326,52 @@ def validate_owner_lifecycle_rebase_source() -> None:
 
 
 
-def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
+def _replace_navigation_probe_function_source(
+    source: str, function_name: str, before: str, after: str, label: str
+) -> str:
+    """Mutate one anchor inside one top-level AST function, never the whole harness."""
+    try:
+        parsed = ast.parse(source, filename=str(HARNESS))
+    except SyntaxError as error:
+        fail(f"{label} cannot parse the embedded harness before mutation: {error}")
+    matches = [
+        node for node in parsed.body
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    ]
+    if len(matches) != 1:
+        fail(
+            f"{label} requires one top-level AST function {function_name}; "
+            f"found={len(matches)}"
+        )
+    function_node = matches[0]
+    function_source = ast.get_source_segment(source, function_node) or ""
+    anchor_count = function_source.count(before)
+    if anchor_count != 1:
+        fail(
+            f"{label} mutation anchor is not unique in AST function scope "
+            f"{function_name}; found={anchor_count}"
+        )
+    mutated_function = function_source.replace(before, after, 1)
+    lines = source.splitlines(keepends=True)
+    first = function_node.lineno - 1
+    last = function_node.end_lineno
+    original_block = "".join(lines[first:last])
+    replacement_lines = mutated_function.splitlines(keepends=True)
+    if original_block.endswith(("\n", "\r")) and replacement_lines:
+        if not replacement_lines[-1].endswith(("\n", "\r")):
+            replacement_lines[-1] += "\n"
+    lines[first:last] = replacement_lines
+    candidate = "".join(lines)
+    try:
+        ast.parse(candidate, filename=str(HARNESS))
+    except SyntaxError as error:
+        fail(f"{label} produced invalid function-scoped mutation: {error}")
+    return candidate
+
+
+def validate_navigation_reader_mksh_probe_contract(
+    source: str, *, run_mutations: bool = True
+) -> None:
     """Lock the Android mksh probe to two simple argv calls with unchanged caps."""
     parsed = ast.parse(source, filename=str(HARNESS))
     functions = {
@@ -1383,7 +1428,6 @@ def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
     ):
         fail("navigation mksh probe must bind five exact paths and distinguish missing/present/read-error")
 
-    probe_start = source.find("if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:")
     request_source = ast.get_source_segment(source, request) or ""
     start_in_request = request_source.find(
         "if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:"
@@ -1415,68 +1459,80 @@ def validate_navigation_reader_mksh_probe_contract(source: str) -> None:
     if "timeout=min(0.70, probe_remaining)" in probe_source or "timeout=min(0.5, probe_remaining)" in probe_source:
         fail("navigation mksh probe must retain the existing 350ms per-command ceiling")
 
-    # Negative contract mutations: shell-program execution, missing the existence
-    # proof, and widening either original probe budget must all be rejected.
+    # Mutations are applied only inside their owning AST function. The same
+    # source anchor may legitimately occur in another helper and must not make
+    # this negative test ambiguous.
     mutations = (
         (
             "shell-program-command",
+            "_navigation_attempt_file_batch_args",
             'command not in ("ls", "cat")',
             'command not in ("ls", "cat", "sh")',
+            "navigation mksh probe must bind five exact paths and distinguish missing/present/read-error",
         ),
         (
             "drop-existence-probe",
+            "request_app_navigation_snapshot",
             'for command in ("ls", "cat"):',
             'for command in ("cat",):',
+            "navigation mksh probe must use exactly bounded batched ls/cat without sequential sidecar clients:",
         ),
         (
             "per-command-timeout-widened",
+            "request_app_navigation_snapshot",
             "probe_timeout = min(0.35, probe_remaining)",
             "probe_timeout = min(0.70, probe_remaining)",
+            "navigation mksh probe must use exactly bounded batched ls/cat without sequential sidecar clients:",
         ),
         (
             "total-probe-deadline-widened",
+            "request_app_navigation_snapshot",
             "probe_started + 1.5",
             "probe_started + 2.0",
+            "navigation mksh probe must use exactly bounded batched ls/cat without sequential sidecar clients:",
         ),
         (
             "drop-error-path-binding",
+            "_navigation_attempt_file_paths",
             '"error": "cache/nqv-navigation-error-" + nonce + ".json",',
             '"error_sidecar": "cache/nqv-navigation-error-" + nonce + ".json",',
+            "navigation mksh path map must bind exact ordered ingress/receipt/progress/snapshot/error nonce paths",
         ),
         (
             "truncate-ls-batch",
+            "_navigation_attempt_file_batch_args",
             'return ("shell", "run-as", package, "ls", "-d", *paths.values())',
             'return ("shell", "run-as", package, "ls", "-d", *tuple(paths.values())[:-1])',
+            "navigation mksh probe must bind five exact paths and distinguish missing/present/read-error",
         ),
         (
             "truncate-cat-batch",
+            "_navigation_attempt_file_batch_args",
             'return ("shell", "run-as", package, "cat", *paths.values())',
             'return ("shell", "run-as", package, "cat", *tuple(paths.values())[:-1])',
+            "navigation mksh probe must bind five exact paths and distinguish missing/present/read-error",
         ),
     )
-    for label, before, after in mutations:
-        if source.count(before) != 1:
-            fail(label + " mutation anchor is not unique")
-        candidate = source.replace(before, after, 1)
-        if label == "shell-program-command":
-            rejected = 'command not in ("ls", "cat")' not in candidate
-        elif label == "drop-existence-probe":
-            rejected = 'for command in ("ls", "cat"):' not in candidate
-        elif label == "per-command-timeout-widened":
-            rejected = "probe_timeout = min(0.35, probe_remaining)" not in candidate
-        elif label == "total-probe-deadline-widened":
-            rejected = 'probe_deadline = min(request_deadline, probe_started + 1.5)' not in candidate
-        elif label == "drop-error-path-binding":
-            rejected = '"error": "cache/nqv-navigation-error-" + nonce + ".json",' not in candidate
-        elif label == "truncate-ls-batch":
-            rejected = 'return ("shell", "run-as", package, "ls", "-d", *paths.values())' not in candidate
-        else:
-            rejected = 'return ("shell", "run-as", package, "cat", *paths.values())' not in candidate
-        if not rejected:
-            fail(label + " escaped the navigation mksh probe contract")
+    if run_mutations:
+        for label, function_name, before, after, expected_failure in mutations:
+            candidate = _replace_navigation_probe_function_source(
+                source, function_name, before, after, label
+            )
+            try:
+                validate_navigation_reader_mksh_probe_contract(
+                    candidate, run_mutations=False
+                )
+            except SystemExit as error:
+                if expected_failure not in str(error):
+                    fail(
+                        label + " mutation failed for the wrong reason; "
+                        f"expected={expected_failure!r}; actual={str(error)!r}"
+                    )
+            else:
+                fail(label + " escaped the navigation mksh probe contract")
     print(
-        "[preflight][navigation-reader-mksh-probe] PASS argv-only ls -d/cat batch; "
-        "five nonce paths; present-empty/read-error fail-closed; "
+        "[preflight][navigation-reader-mksh-probe] PASS AST-function-scoped mutations; "
+        "argv-only ls -d/cat batch; five ordered nonce paths; present-empty/read-error fail-closed; "
         "per-command=350ms; total=1500ms; mutations=7/7",
         flush=True,
     )
