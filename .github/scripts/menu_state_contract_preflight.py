@@ -1593,12 +1593,20 @@ def contract(source: str) -> tuple[str, ...]:
         "receipt_output = combined_output[separator_position + len(receipt_separator):]",
         mode="exec",
     ).body[0]
-    broadcast_slices = [
+    # Recovery initializes both output variables before the compound stdout
+    # split. Count both assignments, but validate only the two combined_output
+    # slices; the empty recovery values are not slices and must not be mistaken
+    # for missing/duplicate split operations.
+    broadcast_output_assignments = [
         node for statement in warm_body for node in ast.walk(statement)
-        if isinstance(node, ast.Assign) and any(named(target, "broadcast_output") for target in node.targets)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "broadcast_output") for target in node.targets)
     ]
-    # The timeout-recovery read and the compound-command split both assign
-    # receipt_output. Only the combined_output subscript is the original stdout split.
+    broadcast_slices = [
+        node for node in broadcast_output_assignments
+        if isinstance(node.value, ast.Subscript)
+        and named(node.value.value, "combined_output")
+    ]
     receipt_output_assignments = [
         node for statement in warm_body for node in ast.walk(statement)
         if isinstance(node, ast.Assign)
@@ -1612,6 +1620,7 @@ def contract(source: str) -> tuple[str, ...]:
     split_valid = (
         len(separator_assignments) == 1
         and len(separator_find_calls) == 1
+        and len(broadcast_output_assignments) == 2
         and len(broadcast_slices) == 1
         and len(receipt_output_assignments) == 2
         and len(receipt_slices) == 1
@@ -3362,36 +3371,39 @@ def run_embedded_mutation_fixtures(source: str) -> int:
                 "Warm dispatch/receipt contract mutation escaped: "
                 + mutation_name + "; observed=" + repr(observed)
             )
-    def mutate_warm_receipt_split_offset():
+    def mutate_warm_split_offset(output_name):
         mutation_tree = ast.parse(source)
         snapshot = _function(mutation_tree, "application_ui_tree_snapshot")
         assignments = [
             node for node in ast.walk(snapshot)
             if isinstance(node, ast.Assign)
-            and len(node.targets) == 1 and named(node.targets[0], "receipt_output")
+            and len(node.targets) == 1 and named(node.targets[0], output_name)
             and isinstance(node.value, ast.Subscript)
             and named(node.value.value, "combined_output")
         ]
         if len(assignments) != 1:
-            raise AssertionError("warm receipt-split mutation expected one combined stdout slice")
+            raise AssertionError(
+                "warm " + output_name + " split mutation expected one combined stdout slice"
+            )
         assignments[0].value.slice = ast.Name(
             id="separator_position", ctx=ast.Load()
         )
         ast.fix_missing_locations(mutation_tree)
         return ast.unparse(mutation_tree)
 
-    split_mutation_result = contract(mutate_warm_receipt_split_offset())
-    split_mutation_expected = (
-        "menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",
-    )
-    if split_mutation_result != split_mutation_expected:
-        raise AssertionError(
-            "Corrupting the combined stdout receipt offset escaped the warm split contract: "
-            + repr(split_mutation_result)
+    for output_name in ("broadcast_output", "receipt_output"):
+        split_mutation_result = contract(mutate_warm_split_offset(output_name))
+        split_mutation_expected = (
+            "menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",
         )
+        if split_mutation_result != split_mutation_expected:
+            raise AssertionError(
+                "Corrupting the combined stdout " + output_name
+                + " offset escaped the warm split contract: " + repr(split_mutation_result)
+            )
     print(
-        "[preflight][warm-dispatch-receipt-split-mutation] PASS "
-        "timeout-reconciliation assignment separated; wrong stdout receipt offset rejected=1/1",
+        "[preflight][warm-dispatch-receipt-split-mutations] PASS "
+        "empty recovery outputs separated; wrong broadcast/receipt stdout offsets rejected=2/2",
         flush=True,
     )
     print(
@@ -3448,7 +3460,7 @@ def run_embedded_mutation_fixtures(source: str) -> int:
     print(
         "[menu-embedded-mutations] PASS AST-mutations="
         + str(len(mutations)) + "/32 compound-dispatch=500ms; "
-        "same-nonce-receipt-read<=200ms; progress+result-reserve=3.70s",
+        "same-nonce-receipt-read<=200ms; progress+result-reserve=3.70s; split-offset-mutations=2/2",
         flush=True,
     )
     return len(mutations)
