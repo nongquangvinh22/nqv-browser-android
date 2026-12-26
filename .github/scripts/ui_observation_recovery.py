@@ -87,6 +87,22 @@ APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS = (
 )
 
 
+def app_view_warm_snapshot_receipt_reconcile_timeout(remaining_seconds: float) -> float | None:
+    """Reserve the complete 3.70s snapshot progress/read window before a receipt-only read."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("warm receipt reconciliation budget must be finite and non-negative")
+    progress_and_result_reserve = (
+        APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+        + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
+        + APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
+    )
+    receipt_budget = remaining - progress_and_result_reserve
+    if receipt_budget <= 0.05:
+        return None
+    return min(APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS, receipt_budget)
+
+
 def ui_observation_app_view_progress_eligible(
     node_count: int,
     web_dom_node_count: int | None = None,
@@ -3596,6 +3612,26 @@ def run_fixtures() -> int:
     assert app_view_owner_probe_deadline(
         warm_owner_start, warm_operation_deadline
     ) >= warm_owner_deadline  # cold default keeps its smaller 2.75s marker reserve
+
+    # An ambiguous warm compound-command timeout can reconcile only the same nonce's receipt.
+    # The reconciliation must leave the complete 2.20s + 250ms + 1.25s read window intact.
+    assert abs(app_view_warm_snapshot_receipt_reconcile_timeout(4.0) - 0.20) < 0.001
+    assert abs(app_view_warm_snapshot_receipt_reconcile_timeout(3.76) - 0.06) < 0.001
+    assert app_view_warm_snapshot_receipt_reconcile_timeout(3.75) is None
+    assert app_view_warm_snapshot_receipt_reconcile_timeout(3.70) is None
+    for invalid_receipt_budget in (float("nan"), float("inf"), -0.01):
+        try:
+            app_view_warm_snapshot_receipt_reconcile_timeout(invalid_receipt_budget)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("warm receipt reconciliation must reject invalid budgets")
+    assert (
+        4.0 - app_view_warm_snapshot_receipt_reconcile_timeout(4.0)
+        >= APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+        + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
+        + APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
+    )
 
     # Model the #1298 Activity handoff: dumpsys is fast while PrivateActivity
     # remains in mStartingProcessActivities, so 10 observations have no resumed

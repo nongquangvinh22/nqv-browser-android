@@ -367,6 +367,7 @@ from ui_observation_recovery import (
     app_view_fallback_budget_ready,
     app_view_marker_budget_ready,
     app_view_warm_snapshot_budget_ready,
+    app_view_warm_snapshot_receipt_reconcile_timeout,
     APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
     APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
     app_view_owner_probe_timeout,
@@ -1993,6 +1994,36 @@ def _warm_app_view_snapshot_command_args(action, request_id, package, receipt_pa
     return ("shell", command)
 
 
+def _read_warm_snapshot_receipt_after_transport_timeout(
+    package, receipt_path, deadline, adb_reader=bounded_adb_command
+):
+    """Read only the already-issued nonce receipt; never replay a timed-out broadcast."""
+    if not re.fullmatch(r"vn\.nongquangvinh\.nqvbrowser(?::private)?", str(package)):
+        raise ValueError("warm receipt reconciliation package is not a registered NQV process")
+    if not re.fullmatch(
+        r"cache/nqv-ui-tree-dispatch-nqv-view-[0-9]+\.json", str(receipt_path)
+    ):
+        raise ValueError("warm receipt reconciliation path must bind one requestId")
+    receipt_timeout = app_view_warm_snapshot_receipt_reconcile_timeout(
+        deadline - time.monotonic()
+    )
+    if receipt_timeout is None:
+        return None
+    try:
+        result = adb_reader(
+            ["shell", "run-as", package, "cat", receipt_path],
+            timeout=receipt_timeout,
+            check=False,
+            return_result=True,
+        )
+    except BoundedAdbCommandTimeout:
+        return None
+    if result.returncode != 0:
+        return None
+    output = result.stdout if isinstance(result.stdout, str) else ""
+    return output if output.strip() else None
+
+
 def _is_retryable_warm_snapshot_command_failure(
     returncode, result_code, receipt, broadcast_output
 ):
@@ -2048,6 +2079,49 @@ def _test_warm_app_view_dispatch_recovery_contract():
         1, 100, {"accepted": True}, usage_output
     ):
         raise AssertionError("A receiver-acknowledged dispatch must not be retried")
+
+    class ReceiptReadResult:
+        def __init__(self, returncode, stdout):
+            self.returncode = returncode
+            self.stdout = stdout
+
+    receipt_json = json.dumps({
+        "accepted": True, "kind": "ui-tree", "outcome": "queued",
+        "queued": True, "published": False, "requestId": request_id,
+        "processInstanceId": "fixture-process-generation",
+        "receiverInstanceId": 123, "receiverPid": 456,
+        "receiverProcess": package,
+        "detail": "queued|activity=MainActivity|instance=789|pid=456|process=" + package,
+    })
+    receipt_reads = []
+
+    def fake_receipt_reader(args, timeout, check, return_result):
+        receipt_reads.append((list(args), float(timeout), check, return_result))
+        return ReceiptReadResult(0, receipt_json)
+
+    reconciled = _read_warm_snapshot_receipt_after_transport_timeout(
+        package, receipt_path, time.monotonic() + 4.0,
+        adb_reader=fake_receipt_reader,
+    )
+    if reconciled != receipt_json or len(receipt_reads) != 1:
+        raise AssertionError("Warm timeout did not reconcile exactly one same-nonce receipt")
+    if (
+        receipt_reads[0][0] != ["shell", "run-as", package, "cat", receipt_path]
+        or not (0.05 < receipt_reads[0][1] <= 0.20)
+        or receipt_reads[0][2:] != (False, True)
+    ):
+        raise AssertionError("Warm reconciliation must be a <=200ms receipt-only read")
+    if _read_warm_snapshot_receipt_after_transport_timeout(
+        package, receipt_path, time.monotonic() + 3.7,
+        adb_reader=lambda *args, **kwargs: ReceiptReadResult(0, receipt_json),
+    ) is not None:
+        raise AssertionError("Warm reconciliation consumed the required 3.70s progress/read reserve")
+    if _read_warm_snapshot_receipt_after_transport_timeout(
+        package, receipt_path, time.monotonic() + 4.0,
+        adb_reader=lambda *args, **kwargs: ReceiptReadResult(1, ""),
+    ) is not None:
+        raise AssertionError("Missing same-nonce receipt must remain unavailable")
+
     retry_error = UiObservationUnavailableError(
         "pre-dispatch command usage failure",
         code="snapshot_dispatch_command_usage_rejected",
@@ -2075,6 +2149,7 @@ def _test_warm_app_view_dispatch_recovery_contract():
     print(
         "[preflight][warm-app-view-dispatch-recovery] PASS direct-adb-shell/no-nested-sh; "
         "am-usage-only-pre-entry-retry; permission/ambiguous/receiver-rejection-fail-closed; "
+        "same-nonce-receipt-only-reconcile<=200ms; progress+result-reserve=3.70s; "
         "wrapper-preserves-retry-metadata; one-fresh-nonce-retry-cap",
         flush=True,
     )
@@ -6444,29 +6519,46 @@ def application_ui_tree_snapshot(
                 flush=True,
             )
         separator_position = combined_output.find(receipt_separator)
+        reconciled_receipt_after_timeout = False
         if separator_position < 0:
-            retryable_command_failure = _is_retryable_warm_snapshot_command_failure(
-                warm_dispatch_returncode, None, None, combined_output,
-            )
-            raise UiObservationUnavailableError(
-                "warm app-view snapshot broadcast/receipt separator was not published; "
-                f"requestId={request_id}; returncode={warm_dispatch_returncode!r}; "
-                f"transportTimedOut={warm_dispatch_timed_out}; "
-                f"retryableCommandFailure={retryable_command_failure}",
-                code=(
-                    "snapshot_dispatch_command_usage_rejected"
-                    if retryable_command_failure else "snapshot_dispatch_receipt_unavailable"
-                ),
-                request_id=request_id,
-                terminal=not retryable_command_failure,
-                next_allowed_at=(
-                    time.monotonic() + 0.12 if retryable_command_failure else None
-                ),
-            )
-        broadcast_output = combined_output[:separator_position]
-        receipt_output = combined_output[
-            separator_position + len(receipt_separator):
-        ]
+            if warm_dispatch_timed_out:
+                receipt_output = _read_warm_snapshot_receipt_after_transport_timeout(
+                    package, receipt_path, deadline
+                )
+                if receipt_output:
+                    # This is the exact already-issued requestId; never rebroadcast it.
+                    broadcast_output = ""
+                    reconciled_receipt_after_timeout = True
+                    print(
+                        "[acceptance][app-view-dispatch] outcome=same-nonce-receipt-reconciled "
+                        f"requestId={request_id}; next=wait-for-same-nonce-publication",
+                        flush=True,
+                    )
+            if not reconciled_receipt_after_timeout:
+                retryable_command_failure = _is_retryable_warm_snapshot_command_failure(
+                    warm_dispatch_returncode, None, None, combined_output,
+                )
+                raise UiObservationUnavailableError(
+                    "warm app-view snapshot broadcast/receipt separator was not published; "
+                    f"requestId={request_id}; returncode={warm_dispatch_returncode!r}; "
+                    f"transportTimedOut={warm_dispatch_timed_out}; "
+                    f"sameNonceReceiptReconciled={reconciled_receipt_after_timeout}; "
+                    f"retryableCommandFailure={retryable_command_failure}",
+                    code=(
+                        "snapshot_dispatch_command_usage_rejected"
+                        if retryable_command_failure else "snapshot_dispatch_receipt_unavailable"
+                    ),
+                    request_id=request_id,
+                    terminal=not retryable_command_failure,
+                    next_allowed_at=(
+                        time.monotonic() + 0.12 if retryable_command_failure else None
+                    ),
+                )
+        if not reconciled_receipt_after_timeout:
+            broadcast_output = combined_output[:separator_position]
+            receipt_output = combined_output[
+                separator_position + len(receipt_separator):
+            ]
     else:
         dispatch_timeout = _deadline_step_timeout(3.0, "cold-broadcast")
         if seen_request_ids is not None:

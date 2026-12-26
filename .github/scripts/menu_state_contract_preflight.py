@@ -139,6 +139,7 @@ def contract(source: str) -> tuple[str, ...]:
         "wait_for_menu_state", "ensure_menu_open", "scroll_menu_until_visible",
         "wait_for_menu_destination", "latest_menu_action_dispatch_id",
         "wait_for_menu_action_dispatch",
+        "_read_warm_snapshot_receipt_after_transport_timeout",
     )
     missing = [name for name in required if name not in defs]
     if missing:
@@ -1620,6 +1621,133 @@ def contract(source: str) -> tuple[str, ...]:
         and split_valid and not warm_hidden_adb_calls
     ):
         return ("menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",)
+
+    # A timed-out warm compound shell command may have delivered its nonce.
+    # Reconcile only that receipt, under the original deadline, before giving up.
+    receipt_reconcile_fn = defs.get("_read_warm_snapshot_receipt_after_transport_timeout")
+    receipt_reconcile_source = (
+        ast.get_source_segment(source, receipt_reconcile_fn)
+        if receipt_reconcile_fn is not None else ""
+    ) or ""
+    reconcile_parameters = [
+        argument.arg for argument in (
+            list(receipt_reconcile_fn.args.posonlyargs)
+            + list(receipt_reconcile_fn.args.args)
+        )
+    ] if receipt_reconcile_fn is not None else []
+    expected_reconcile_parameters = ["package", "receipt_path", "deadline", "adb_reader"]
+    reconcile_timeout_calls = [
+        node for node in ast.walk(receipt_reconcile_fn)
+        if isinstance(node, ast.Call)
+        and named(node.func, "app_view_warm_snapshot_receipt_reconcile_timeout")
+    ] if receipt_reconcile_fn is not None else []
+    expected_reconcile_timeout = ast.parse(
+        "app_view_warm_snapshot_receipt_reconcile_timeout(deadline - time.monotonic())",
+        mode="eval",
+    ).body
+    reconcile_reader_calls = [
+        node for node in ast.walk(receipt_reconcile_fn)
+        if isinstance(node, ast.Call) and named(node.func, "adb_reader")
+    ] if receipt_reconcile_fn is not None else []
+    expected_reconcile_reader = ast.parse(
+        'adb_reader(["shell", "run-as", package, "cat", receipt_path], '
+        "timeout=receipt_timeout, check=False, return_result=True)",
+        mode="eval",
+    ).body
+    reconcile_forbidden_calls = [
+        node for node in ast.walk(receipt_reconcile_fn)
+        if isinstance(node, ast.Call) and (
+            named(node.func, "_debug_broadcast_args")
+            or named(node.func, "_warm_app_view_snapshot_command_args")
+        )
+    ] if receipt_reconcile_fn is not None else []
+    reconcile_timeout_assignments = [
+        node for node in ast.walk(receipt_reconcile_fn)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "receipt_timeout") for target in node.targets)
+    ] if receipt_reconcile_fn is not None else []
+    reconcile_none_guards = [
+        node for node in ast.walk(receipt_reconcile_fn)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ast.parse("receipt_timeout is None", mode="eval").body, include_attributes=False)
+        and any(
+            isinstance(statement, ast.Return)
+            and isinstance(statement.value, ast.Constant)
+            and statement.value.value is None
+            for statement in node.body
+        )
+    ] if receipt_reconcile_fn is not None else []
+    reconcile_timeout_handlers = [
+        handler for node in ast.walk(receipt_reconcile_fn)
+        if isinstance(node, ast.Try)
+        for handler in node.handlers
+        if handler.type is not None and named(handler.type, "BoundedAdbCommandTimeout")
+        and any(
+            isinstance(statement, ast.Return)
+            and isinstance(statement.value, ast.Constant)
+            and statement.value.value is None
+            for statement in handler.body
+        )
+    ] if receipt_reconcile_fn is not None else []
+    reconcile_caller_sites = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and named(node.targets[0], "receipt_output")
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "_read_warm_snapshot_receipt_after_transport_timeout")
+    ] if snapshot_fn is not None else []
+    expected_reconcile_caller = ast.parse(
+        "receipt_output = _read_warm_snapshot_receipt_after_transport_timeout("
+        "package, receipt_path, deadline)",
+        mode="exec",
+    ).body[0]
+    reconcile_timeout_guards = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.If)
+        and named(node.test, "warm_dispatch_timed_out")
+        and len(reconcile_caller_sites) == 1
+        and any(
+            child is reconcile_caller_sites[0]
+            for statement in node.body for child in ast.walk(statement)
+        )
+    ] if snapshot_fn is not None else []
+    reconcile_separator_guards = [
+        node for node in ast.walk(snapshot_fn)
+        if isinstance(node, ast.If)
+        and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ast.parse("separator_position < 0", mode="eval").body, include_attributes=False)
+        and len(reconcile_timeout_guards) == 1
+        and any(
+            child is reconcile_timeout_guards[0]
+            for statement in node.body for child in ast.walk(statement)
+        )
+    ] if snapshot_fn is not None else []
+    if (
+        receipt_reconcile_fn is None
+        or reconcile_parameters != expected_reconcile_parameters
+        or len(reconcile_timeout_calls) != 1
+        or ast.dump(reconcile_timeout_calls[0], include_attributes=False)
+            != ast.dump(expected_reconcile_timeout, include_attributes=False)
+        or len(reconcile_reader_calls) != 1
+        or ast.dump(reconcile_reader_calls[0], include_attributes=False)
+            != ast.dump(expected_reconcile_reader, include_attributes=False)
+        or reconcile_forbidden_calls
+        or len(reconcile_timeout_assignments) != 1
+        or len(reconcile_none_guards) != 1
+        or len(reconcile_timeout_handlers) != 1
+        or len(reconcile_caller_sites) != 1
+        or ast.dump(reconcile_caller_sites[0], include_attributes=False)
+            != ast.dump(expected_reconcile_caller, include_attributes=False)
+        or len(reconcile_timeout_guards) != 1
+        or len(reconcile_separator_guards) != 1
+        or "vn\\.nongquangvinh\\.nqvbrowser(?::private)?" not in receipt_reconcile_source
+        or "cache/nqv-ui-tree-dispatch-nqv-view-[0-9]+\\.json" not in receipt_reconcile_source
+        or "if result.returncode != 0:" not in receipt_reconcile_source
+        or "return output if output.strip() else None" not in receipt_reconcile_source
+        or "same-nonce-receipt-reconciled" not in (ast.get_source_segment(source, snapshot_fn) or "")
+    ):
+        return ("menu-warm-snapshot-receipt-reconciliation-missing",)
 
     ui_tree_source = ast.get_source_segment(source, defs["ui_tree"]) or ""
     app_snapshot_source = ast.get_source_segment(source, defs.get("application_ui_tree_snapshot")) or ""
@@ -5529,6 +5657,50 @@ def run_startup_settings_pointer_flow_mutations(source: str) -> None:
         raise AssertionError("Dropping the app-owned Settings snapshot escaped mutation: " + repr(violations))
 
 
+def run_warm_snapshot_receipt_reconciliation_mutations(source: str) -> None:
+    baseline = contract(source)
+    if baseline:
+        raise AssertionError(
+            "warm receipt reconciliation baseline contract failed: " + repr(baseline)
+        )
+    mutations = (
+        (
+            "receipt path remains same nonce",
+            "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, receipt_path, deadline\n                )",
+            "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, cache_path, deadline\n                )",
+        ),
+        (
+            "receipt reader remains read-only",
+            '["shell", "run-as", package, "cat", receipt_path]',
+            '["shell", "am", "broadcast", "-a", package, receipt_path]',
+        ),
+        (
+            "receipt timeout derives from original deadline",
+            "app_view_warm_snapshot_receipt_reconcile_timeout(\n        deadline - time.monotonic()\n    )",
+            "app_view_warm_snapshot_receipt_reconcile_timeout(4.0)",
+        ),
+        (
+            "reconciliation is restricted to timed-out dispatch",
+            "if warm_dispatch_timed_out:\n                receipt_output = _read_warm_snapshot_receipt_after_transport_timeout(",
+            "if False:\n                receipt_output = _read_warm_snapshot_receipt_after_transport_timeout(",
+        ),
+    )
+    for label, before, after in mutations:
+        if source.count(before) != 1:
+            raise AssertionError(label + " mutation anchor must match exactly once")
+        mutated = source.replace(before, after, 1)
+        violations = contract(mutated)
+        if violations != ("menu-warm-snapshot-receipt-reconciliation-missing",):
+            raise AssertionError(
+                label + " mutation rejected for the wrong reason: " + repr(violations)
+            )
+    print(
+        "[preflight][warm-snapshot-receipt-reconcile-mutations] PASS "
+        "same-nonce/read-only/original-deadline/transport-gate mutations=4/4",
+        flush=True,
+    )
+
+
 def main() -> None:
     if (not HARNESS.is_file() or not POLICY.is_file() or
             not MENU_SCROLL_POLICY.is_file() or not MAIN_ACTIVITY.is_file()):
@@ -5632,6 +5804,7 @@ def main() -> None:
     run_menu_action_accessibility_target_fixtures(embedded)
     run_destination_dispatch_contract_mutations(embedded)
     embedded_mutation_count = run_embedded_mutation_fixtures(embedded)
+    run_warm_snapshot_receipt_reconciliation_mutations(embedded)
     run_menu_confirmation_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
     run_menu_snapshot_source_transition_fixture(embedded)
@@ -5664,7 +5837,8 @@ def main() -> None:
         "live-scroll-menu-target-call=PASS; scroll-provider-deadline-forwarding=PASS; "
         "scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "
         "startup-settings-flow-mutations=3/3; settings-back-home-mutations=11/11; normal-profile-home-restore-mutations=4/4; startup-settings-snapshot-handoff-mutations=4/4; "
-        "menu-destination-snapshot-handoff=PASS; #1333-provider-fixture=PASS",
+        "menu-destination-snapshot-handoff=PASS; "
+        "warm-timeout-receipt-reconciliation=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
 
