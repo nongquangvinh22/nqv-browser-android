@@ -110,6 +110,7 @@ jobs:
           python3 .github/scripts/validate_debug_ui_snapshot_contract.py
           python3 .github/scripts/menu_window_layout_contract.py
           python3 - <<'PY'
+          import ast
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
           menu_layout_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt").read_text(encoding="utf-8")
@@ -2057,7 +2058,6 @@ jobs:
           missing_policy_contract = [item for item in policy_contract if item not in policy]
           if missing_policy_contract:
               raise SystemExit("Menu observation policy/mutation contract is incomplete: " + repr(missing_policy_contract))
-          import ast
           harness_lines = harness.splitlines()
           fixture_starts = [
               index for index, line in enumerate(harness_lines)
