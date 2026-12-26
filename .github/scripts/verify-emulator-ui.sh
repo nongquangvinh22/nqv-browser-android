@@ -6322,10 +6322,15 @@ def application_ui_tree_snapshot(
 
     if warm_candidate:
         owner_probe_started = time.monotonic()
+        # The 4.40s warm reserve already contains the 0.20s owner-revalidation
+        # cushion above the 4.20s dispatch floor. Reserving the full 4.40s
+        # again after owner/marker reads double-charged the reserve and made
+        # the deferred-HWUI retry fail its marker gate with ~5.3s remaining
+        # (Emulator #1554 attempt3, 26ms, generic unavailable).
         owner_probe_deadline = app_view_owner_probe_deadline(
             owner_probe_started,
             deadline,
-            result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+            result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
         )
         owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
@@ -6335,7 +6340,7 @@ def application_ui_tree_snapshot(
         ):
             owner_remaining = min(
                 owner_probe_deadline - time.monotonic(),
-                deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+                deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
             )
             owner_timeout = app_view_owner_probe_attempt_timeout(
                 owner_remaining,
@@ -6376,13 +6381,18 @@ def application_ui_tree_snapshot(
                 code="warm_owner_identity_revalidation_failed",
                 request_id="", terminal=True,
             )
-        readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
         marker_remaining = readiness_deadline - time.monotonic()
-        if not app_view_marker_budget_ready(marker_remaining):
+        # Warm same-owner revalidation is bounded by the cushion plus slack
+        # above the dispatch floor; the cold 2.75s marker window is not
+        # charged again here. Identity equality below is unchanged and the
+        # readiness poll still fails closed at readiness_deadline.
+        if marker_remaining <= 0.0:
             raise UiObservationUnavailableError(
-                "warm app-view owner revalidation lost its independent marker window; "
+                "warm app-view owner revalidation has no bounded marker window "
+                "inside the 4.40s reserve; "
                 f"remaining={max(0.0, marker_remaining):.3f}s "
-                f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s"
+                f"dispatchFloor={APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:.3f}s"
             )
         if owner_kind == previous_identity["ownerKind"]:
             readiness = wait_for_acceptance_channel_ready(
@@ -10085,7 +10095,7 @@ def _test_ui_observation_budget_1071():
             )
 
     def require_app_view_marker_gate_contract(actual):
-        reason = "app-view snapshot must preserve independent warm and cold 2.75s marker gates before receiver/Activity reads"
+        reason = "app-view snapshot must preserve the warm bounded-in-reserve marker gate and cold 2.75s marker gate before receiver/Activity reads"
         tree = parse_live_member(actual, "app-view warm/cold marker-gate routes")
         functions = [
             node for node in tree.body
@@ -10106,6 +10116,9 @@ def _test_ui_observation_budget_1071():
         marker_condition = ast.parse(
             "not app_view_marker_budget_ready(marker_remaining)", mode="eval"
         ).body
+        warm_marker_condition = ast.parse(
+            "marker_remaining <= 0.0", mode="eval"
+        ).body
         warm_routes = [
             node for node in ast.walk(function)
             if isinstance(node, ast.If)
@@ -10122,17 +10135,20 @@ def _test_ui_observation_budget_1071():
             node for node in ast.walk(function)
             if isinstance(node, ast.If)
             and ast.dump(node.test, include_attributes=False)
-                == ast.dump(marker_condition, include_attributes=False)
+                in (
+                    ast.dump(marker_condition, include_attributes=False),
+                    ast.dump(warm_marker_condition, include_attributes=False),
+                )
         ]
         if len(warm_routes) != 1 or len(cold_routes) != 1 or len(all_marker_gates) != 2:
             raise AssertionError(reason)
 
-        def validate_route(route, marker_expression):
+        def validate_route(route, marker_expression, gate_condition):
             gates = [
                 node for node in route.body
                 if isinstance(node, ast.If)
                 and ast.dump(node.test, include_attributes=False)
-                    == ast.dump(marker_condition, include_attributes=False)
+                    == ast.dump(gate_condition, include_attributes=False)
             ]
             marker_assignments = [
                 node for node in route.body
@@ -10169,9 +10185,12 @@ def _test_ui_observation_budget_1071():
             return gates[0], readiness_calls[0], marker_assignments[0]
 
         warm_gate, warm_readiness_call, warm_marker_assignment = validate_route(
-            warm_routes[0], "readiness_deadline - time.monotonic()"
+            warm_routes[0], "readiness_deadline - time.monotonic()",
+            warm_marker_condition,
         )
-        validate_route(cold_routes[0], "deadline - time.monotonic()")
+        validate_route(
+            cold_routes[0], "deadline - time.monotonic()", marker_condition,
+        )
 
         # Warm marker gate must precede unchanged-owner receiver revalidation.
         # A changed owner must fail closed before the marker/receiver path.
@@ -10794,7 +10813,7 @@ def _test_ui_observation_budget_1071():
             "app-view owner probe must preserve a hard cumulative deadline on both warm and cold routes"
         )
         warm_reserve_reason = (
-            "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget"
+            "warm app-view owner probe must stay inside the cushion above the dispatch floor"
         )
 
         def validate_route(route_name, expected_deadline, expected_remaining):
@@ -10962,7 +10981,7 @@ def _test_ui_observation_budget_1071():
 
             normalized = " ".join(route_source.split())
             reserve_token = (
-                "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS"
+                "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS"
                 if route_name == "warm"
                 else "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
             )
@@ -10989,9 +11008,9 @@ def _test_ui_observation_budget_1071():
             "warm",
             "app_view_owner_probe_deadline("
             "owner_probe_started, deadline, "
-            "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS)",
             "min(owner_probe_deadline - time.monotonic(), "
-            "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)",
+            "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS)",
         )
         validate_route(
             "cold",
@@ -11792,7 +11811,9 @@ def _test_ui_observation_budget_1071():
     def mutate_app_view_marker_gate_route(actual, route_name):
         route = app_view_marker_gate_mutation_route(actual, route_name)
         marker_condition = ast.parse(
-            "not app_view_marker_budget_ready(marker_remaining)", mode="eval"
+            "marker_remaining <= 0.0" if route_name == "warm"
+            else "not app_view_marker_budget_ready(marker_remaining)",
+            mode="eval",
         ).body
         gates = [
             node for node in route.body
@@ -12359,7 +12380,7 @@ def _test_ui_observation_budget_1071():
     reserve_after_contract = require_ui_automator_reserve_contract(ui_tree_member)
     require_ui_automator_attempt_contract(ui_tree_member)
     require_fallback_budget_dispatch_contract(ui_tree_member)
-    marker_gate_reason = "app-view snapshot must preserve independent warm and cold 2.75s marker gates before receiver/Activity reads"
+    marker_gate_reason = "app-view snapshot must preserve the warm bounded-in-reserve marker gate and cold 2.75s marker gate before receiver/Activity reads"
     require_app_view_marker_gate_contract(fallback_member)
     require_grace_formula_contract(grace_policy)
     require_if_returns(
@@ -13251,7 +13272,7 @@ def _test_ui_observation_budget_1071():
         "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
     )
     owner_probe_warm_reserve_reason = (
-        "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget"
+        "warm app-view owner probe must stay inside the cushion above the dispatch floor"
     )
 
     # Restore the two route-specific hard-deadline negative fixtures. The warm
@@ -19936,14 +19957,15 @@ def wait_for_menu_observation_until_decisive(
                 if deferred_hwui_granted:
                     retry_count = _menu_fresh_nonce_retry_count(menu_retry_state, deadline)
                     # The stall proves Main-Looper/HWUI congestion; spend only
-                    # slack above the untouched 4.40s reserve on quiescence so
-                    # the one fresh nonce is not dispatched straight back into
+                    # slack above the untouched 4.40s reserve plus a 0.45s
+                    # owner/marker revalidation margin on quiescence so the
+                    # one fresh nonce is not dispatched straight back into
                     # the same draw frame that just stalled for 2.2s+.
                     hwui_quiescence_seconds = min(
                         0.90,
                         max(
                             0.0,
-                            retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+                            retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
                         ),
                     )
                     print(
@@ -21022,12 +21044,16 @@ def _test_menu_deferred_hwui_retry_fixtures():
     # Resetting the streak on the stall demanded a third sample the reserve
     # never funded. A second consecutive stall takes the bounded cooldown
     # path with no new claim; a generic error still resets the streak.
-    def stall_sequence_waiter(actions):
+    def stall_sequence_waiter(actions, durations=None, clock_log=None):
         dispatches = []
+        fake_now = [1000.0]
+        fake_sleeps = []
 
         def sequence_ui_tree_stub(**kwargs):
             action = actions[len(dispatches)]
             dispatches.append(action)
+            if durations is not None:
+                fake_now[0] += durations[action]
             seen = kwargs.get("seen_request_ids")
             if action == "sample1":
                 seen.add(previous_identity["requestId"])
@@ -21072,6 +21098,14 @@ def _test_menu_deferred_hwui_retry_fixtures():
             return closed_root(sample_id)
 
         globals()["ui_tree"] = sequence_ui_tree_stub
+        real_monotonic = time.monotonic
+        real_sleep = time.sleep
+        if durations is not None:
+            time.monotonic = lambda: fake_now[0]
+            def fake_sleep(seconds):
+                fake_sleeps.append(seconds)
+                fake_now[0] += seconds
+            time.sleep = fake_sleep
         try:
             waiter_deadline = time.monotonic() + 10.0
             outcome = wait_for_menu_observation_until_decisive(
@@ -21081,8 +21115,14 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 observation_deadline=waiter_deadline,
                 expected_state="closed",
             )
+            if clock_log is not None:
+                clock_log["sleeps"] = list(fake_sleeps)
+                clock_log["elapsed"] = fake_now[0] - 1000.0
+                clock_log["deadline"] = waiter_deadline - 1000.0
             return outcome, dispatches
         finally:
+            time.monotonic = real_monotonic
+            time.sleep = real_sleep
             globals()["ui_tree"] = live_ui_tree
 
     (stall_state, _, stall_samples), stall_dispatches = stall_sequence_waiter(
@@ -21113,6 +21153,48 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "#1553 second consecutive HWUI stall did not recover through the "
             "bounded cooldown inside the original deadline: "
             + repr((cooldown_state, len(cooldown_samples), cooldown_dispatches))
+        )
+    # Regression #1554 live numbers on the original 10s deadline:
+    # sample1=1083.908ms closed, poll=200ms, deferred stall=2485.687ms,
+    # quiescence=900ms, attempt3 revalidation=26.126ms then sample2.
+    # Remaining at attempt3 is 5.330s: the old warm gate charged the 4.40s
+    # reserve plus a separate 2.75s marker window (7.15s) and terminally
+    # failed attempt3 in 26ms; the bounded-in-reserve gate must pass with
+    # a 1.130s revalidation window above the 4.20s dispatch floor.
+    live1554_clock = {}
+    (live1554_state, _, live1554_samples), live1554_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "sample2"],
+            durations={
+                "sample1": 1.083908,
+                "deferred-stall": 2.485687,
+                "sample2": 0.026126,
+            },
+            clock_log=live1554_clock,
+        )
+    )
+    live1554_remaining_at_attempt3 = 10.0 - (1.083908 + 0.200 + 2.485687 + 0.900)
+    live1554_revalidation_window = (
+        live1554_remaining_at_attempt3
+        - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+    )
+    if (
+        live1554_state != "closed"
+        or len(live1554_samples) != 2
+        or live1554_dispatches != ["sample1", "deferred-stall", "sample2"]
+        or len(live1554_clock.get("sleeps", [])) != 2
+        or abs(live1554_clock["sleeps"][0] - 0.200) > 0.000001
+        or abs(live1554_clock["sleeps"][1] - 0.900) > 0.000001
+        or abs(live1554_clock["elapsed"] - 4.695721) > 0.000001
+        or live1554_clock["elapsed"] >= live1554_clock["deadline"]
+        or not (0.0 < live1554_revalidation_window < APP_VIEW_MARKER_READ_MINIMUM_SECONDS)
+        or live1554_remaining_at_attempt3
+            >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+    ):
+        raise AssertionError(
+            "#1554 live timeline did not prove stable closure inside the "
+            "original deadline without double-charging the warm reserve: "
+            + repr((live1554_state, len(live1554_samples), live1554_dispatches, live1554_clock))
         )
     (generic_state, _, generic_samples), generic_dispatches = (
         stall_sequence_waiter(
@@ -21151,7 +21233,8 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "negative-mutations=owner/activity/process/progress-nonce/receipt-nonce/HWUI/callback/budget/duplicate-state/forwarding/internal-claim; "
         "#1553 sample1+deferred-stall+retry-sample2=stable-closed/2-samples "
         "second-stall=bounded-cooldown/no-new-claim generic-error=streak-reset "
-        "invalid-cooldown-owner=fail-closed quiescence=slack-above-4400ms-reserve",
+        "invalid-cooldown-owner=fail-closed quiescence=slack-above-4400ms-reserve+450ms-revalidation-margin "
+        "#1554-live sample1=1083.908ms stall=2485.687ms attempt3=26.126ms bounded-in-reserve-marker-gate",
         flush=True,
     )
 

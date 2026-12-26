@@ -2205,7 +2205,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         '"app_view_snapshot_start_stall_cooldown"',
         "_menu_hwui_stall_context_valid(",
         "hwui_quiescence_seconds = min(",
-        "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45",
         "time.sleep(hwui_quiescence_seconds)",
     )
     if any(token not in waiter_source for token in required_waiter_tokens):
@@ -2217,6 +2217,17 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         or "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45" not in snapshot_source
     ):
         return ("menu-second-hwui-stall-cooldown-not-bounded-by-reserve",)
+    # #1554: warm owner/marker revalidation lives inside the 4.40s reserve
+    # (cushion above the 4.20s dispatch floor); charging the reserve plus
+    # the cold 2.75s marker window again terminally failed attempt3.
+    required_snapshot_tokens = (
+        "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "if marker_remaining <= 0.0:",
+    )
+    if any(token not in snapshot_source for token in required_snapshot_tokens):
+        return ("menu-warm-revalidation-double-charges-reserve",)
     helper_source = ast.get_source_segment(source, defs["_menu_consume_fresh_nonce_retry"]) or ""
     required_retry_guards = (
         "count != 0",
@@ -2282,6 +2293,24 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-proven-nonobservation-streak-preservation-missing",
         ),
         (
+            "hwui-quiescence-revalidation-margin-removed",
+            "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45",
+            "retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
+            "warm-revalidation-double-charge-restored",
+            "readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+            "readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+            "menu-warm-revalidation-double-charges-reserve",
+        ),
+        (
+            "warm-marker-gate-cold-window-restored",
+            "        if marker_remaining <= 0.0:",
+            "        if not app_view_marker_budget_ready(marker_remaining):",
+            "menu-warm-revalidation-double-charges-reserve",
+        ),
+        (
             "second-stall-cooldown-unbounded",
             'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic() + 0.45,',
             'code="app_view_snapshot_start_stall_cooldown",\n                    request_id=request_id,\n                    terminal=False,\n                    next_allowed_at=time.monotonic(),',
@@ -2299,7 +2328,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown=9/9",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation=12/12",
         flush=True,
     )
 
