@@ -1,6 +1,6 @@
 # NQV Browser 2.0.3
 
-**Trình duyệt Android tiếng Việt với giao diện Liquid Glass hai chế độ, dock nổi đáy màn hình, đa tab, riêng tư, phát nền và chặn yêu cầu mạng bằng Brave adblock-rust.**
+**Trình duyệt Android tiếng Việt với giao diện Liquid Glass hai chế độ, dock nổi đáy màn hình, đa tab, riêng tư, phát nền và chặn yêu cầu mạng bằng adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
@@ -81,11 +81,11 @@ Các mục dưới đây ghi lại tính năng/thiết kế của những bản 
 - Cửa hàng tiện ích NQV hỗ trợ userscript HTTPS có metadata @name và @match, bật/tắt/gỡ và inject sau khi trang tải. Không hỗ trợ Chrome Web Store, API chrome.*, extension service worker hay đầy đủ API Greasemonkey/Tampermonkey.
 - Dialog/panel đồng nhất Liquid Glass; blur-behind dùng khi Android hỗ trợ, có translucent fallback và màu chữ tương phản.
 - Giảm polling media không cần thiết và bật renderer priority important cho tab; vẫn phải đo frame thật trên Vivo X200 Pro vì kết quả emulator không đại diện GPU/OriginOS của thiết bị.
-- Giữ nguyên Brave adblock-rust/JNI, toàn bộ filter/resource, mini-player, thumbnail, cookie, tải xuống, ẩn danh, full-screen và © Nông Quang Vinh. Không loại thư viện hoặc bộ lọc để giảm APK.
+- Giữ nguyên adblock-rust/JNI, toàn bộ filter/resource, mini-player, thumbnail, cookie, tải xuống, ẩn danh, full-screen và © Nông Quang Vinh. Không loại thư viện hoặc bộ lọc để giảm APK.
 
 ## Engine chặn quảng cáo đầy đủ
 
-NQV Browser tích hợp **Brave adblock-rust 0.13.x** qua wrapper Kotlin/JNI `io.github.mlm-games:adblock:0.1.3`. Đây là engine Rust native, không phải matcher Kotlin tự viết hoặc thư viện C++ AdblockAndroid cũ.
+NQV Browser tích hợp **adblock-rust 0.13.2** qua wrapper Kotlin/JNI `io.github.mlm-games:adblock:0.1.3`. Đây là engine Rust native, không phải matcher Kotlin tự viết hoặc thư viện C++ AdblockAndroid cũ.
 
 Các khả năng engine wrapper sử dụng:
 - Kiểm tra request mạng theo URL nguồn và loại tài nguyên, hỗ trợ quy tắc chặn, ngoại lệ và important.
@@ -111,7 +111,7 @@ NQV có helper riêng trong trang để nhận diện một số giao diện qu�
 
 | Thành phần / nguồn đang dùng | Giấy phép / vai trò |
 |---|---|
-| `io.github.mlm-games:adblock:0.1.3` / Brave adblock-rust Kotlin-JNI wrapper | MPL-2.0 · [wrapper](https://github.com/mlm-games/adblock-rs-kt-wrapper) · engine upstream [Brave adblock-rust](https://github.com/brave/adblock-rust) |
+| `io.github.mlm-games:adblock:0.1.3` / adblock-rust Kotlin-JNI wrapper | MPL-2.0 · [wrapper](https://github.com/mlm-games/adblock-rs-kt-wrapper) · engine upstream [adblock-rust](https://github.com/brave/adblock-rust) |
 | QWEA0 Liquid-Glass-Android v2.0.11 | MIT · [repository](https://github.com/QWEA0/Liquid-Glass-Android) |
 | AndroidX DynamicAnimation 1.0.0 | Apache-2.0 · [AndroidX](https://developer.android.com/jetpack/androidx/releases/dynamicanimation) |
 | 1Hosts Lite subscription | MPL-2.0 · [publisher](https://github.com/badmojr/1Hosts) · [file](https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/adblock.txt) |
@@ -144,11 +144,11 @@ Other reviewed UI references (not packaged/copied): Prismal MIT, BlurView Apache
 - Menu được thiết kế lại thành bottom sheet phong cách Chrome: năm nút nhanh Quay lại, Tiến tới, Dấu trang, Tải xuống và Làm mới; từng hành động có icon; mục được chia thành nhóm bằng đường kẻ rõ ràng.
 - Menu giữ đầy đủ thao tác: tab mới, tab ẩn danh, lịch sử, dấu trang, tải xuống, lưu/bỏ dấu trang, chia sẻ, tìm trong trang, yêu cầu trang desktop, ghim màn hình chính, Cài đặt, Giới thiệu, bật/tắt adblock và cập nhật danh sách chặn.
 - Theme hệ thống chuyển sang Material Light. Chữ chính #202124, chữ phụ #5F6368, bề mặt trắng #FFFFFF và nền #F8F9FA; tránh hoàn toàn chữ xám nhạt trên nền tối.
-- Cài đặt được bố trí thành các thẻ trắng, tăng cỡ chữ và khoảng cách; vẫn giữ công tắc phát nền, lựa chọn tìm kiếm, thông tin Brave adblock-rust, các danh sách lọc, số quy tắc, giấy phép và bản quyền.
+- Cài đặt được bố trí thành các thẻ trắng, tăng cỡ chữ và khoảng cách; vẫn giữ công tắc phát nền, lựa chọn tìm kiếm, thông tin adblock-rust, các danh sách lọc, số quy tắc, giấy phép và bản quyền.
 - Logo mới do chủ dự án cung cấp (`app/src/main/res/drawable/nqv_logo.png`) được dùng trong thanh đầu trang, trang chủ, Giới thiệu, biểu tượng ghim trang và adaptive launcher icon. Không loại bỏ hoặc thay thế engine/thư viện hiện có.
 - Giao diện menu được triển khai bằng Android Views của dự án; không sao chép mã nguồn Chromium hoặc mã GPL-3.0 vào phần UI. Tham chiếu UX là ảnh mẫu do chủ dự án cung cấp.
 - Lịch sử, dấu trang, tải xuống, nhật ký chặn, lưới tab và Giới thiệu dùng màu chữ tương phản cao hơn. Màn hình Tải xuống có danh sách DownloadManager trong app, hiển thị tên tệp và trạng thái, vẫn giữ liên kết mở trình quản lý của Android.
-- Giữ nguyên WebView, Brave adblock-rust/JNI, mini-player, phát nền, cookie, ẩn danh, tab thumbnail, fullscreen và các tính năng đã có ở 1.3.1. Không loại bỏ thư viện hay bộ lọc để giảm kích thước APK.
+- Giữ nguyên WebView, adblock-rust/JNI, mini-player, phát nền, cookie, ẩn danh, tab thumbnail, fullscreen và các tính năng đã có ở 1.3.1. Không loại bỏ thư viện hay bộ lọc để giảm kích thước APK.
 
 ## Build từ mã nguồn
 
@@ -194,7 +194,7 @@ Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần ki�
 - Phát nền được dò thường xuyên hơn, có khoảng ân hạn trước khi kết luận media đã dừng, khôi phục WebView khi Activity trở lại và duy trì foreground media service/MediaSession.
 - Thanh trình duyệt ẩn sau thao tác cuộn xuống ngay cả ở phần đầu trang; chạm hoặc cuộn lên để hiện lại.
 - Thanh địa chỉ, thanh điều hướng, nút thao tác và thẻ menu sử dụng kính mờ bán trong suốt, viền sáng, bóng mềm và góc bo tròn; giữ tương phản chữ.
-- Giữ nguyên Brave adblock-rust/JNI, toàn bộ bộ lọc/tài nguyên, mini player, thumbnail tab, cookie, tải xuống, ẩn danh, menu Chrome-style và © Nông Quang Vinh.
+- Giữ nguyên adblock-rust/JNI, toàn bộ bộ lọc/tài nguyên, mini player, thumbnail tab, cookie, tải xuống, ẩn danh, menu Chrome-style và © Nông Quang Vinh.
 
 
 ### Nghiệm thu trường tìm kiếm Trang chủ 2.0.2

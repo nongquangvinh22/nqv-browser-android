@@ -9,7 +9,7 @@
         <item name="android:textColorSecondary">#5F6368</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:statusBarColor">#FFFFFF</item>
-        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:navigationBarColor">#00000000</item>
         <item name="android:windowActionModeOverlay">true</item>
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowBackground">#F8F9FA</item>

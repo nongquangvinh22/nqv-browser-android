@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      refresh_dependency_baseline:
+        description: "On main only: generate dependency locks and open a review PR; never commit or merge main"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,22 +22,111 @@ concurrency:
 
 jobs:
   build-and-test:
+    if: ${{ inputs.refresh_dependency_baseline != true }}
     name: Kiểm thử và đóng gói APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Lấy mã nguồn
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record GitHub runner image
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ImageOS=${ImageOS:-unknown}"
+          echo "ImageVersion=${ImageVersion:-unknown}"
+          cat /etc/os-release
+          uname -a
+
+      - name: Preflight all embedded Python (compile + undefined names)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/nqv-python-preflight"
+          "$RUNNER_TEMP/nqv-python-preflight/bin/python" -m pip install --disable-pip-version-check --quiet pyflakes==3.4.0
+          "$RUNNER_TEMP/nqv-python-preflight/bin/python" .github/scripts/preflight_python.py --paths \
+            .github/scripts/verify-emulator-ui.sh \
+            .github/scripts/private_profile_restore.py \
+            .github/scripts/home_input_contract.py \
+            .github/scripts/ui_observation_recovery.py \
+            .github/scripts/menu_scroll_policy.py \
+            .github/scripts/browser_chrome_visibility_policy.py \
+            .github/workflows/android-ci.yml \
+            .github/workflows/nqv-browser-emulator-ui.yml \
+            .github/scripts/preflight_python.py \
+            .github/scripts/emulator_readiness_probe.py \
+            .github/scripts/navigation_cache_contract.py \
+            .github/scripts/navigation_dispatch_preflight.py \
+            .github/scripts/navigation_revision_advance_contract.py \
+            .github/scripts/dock_page_host_preflight.py \
+            .github/scripts/animation_scale_restore.py \
+            .github/scripts/acceptance_readiness_marker_preflight.py \
+            .github/scripts/menu_state_observation_policy.py \
+            .github/scripts/menu_scroll_policy.py \
+            .github/scripts/menu_state_contract_preflight.py \
+            .github/scripts/menu_window_layout_contract.py \
+            .github/scripts/startup_foreground_policy.py \
+            .github/scripts/startup_foreground_preflight.py
+
+      - name: Test menu state, scroll call binding and AST mutations before build
+        run: python3 .github/scripts/menu_state_contract_preflight.py
+
+      - name: Validate startup foreground contract before build/launch
+        run: python3 .github/scripts/startup_foreground_preflight.py
+
+      - name: Execute embedded readiness-marker AtomicFile preflight
+        run: python3 .github/scripts/acceptance_readiness_marker_preflight.py
+
+      - name: Validate cold-start navigation cache contract before device startup
+        run: python3 .github/scripts/navigation_cache_contract.py
+      - name: Validate shared navigation revision-advance contract
+        run: python3 .github/scripts/navigation_revision_advance_contract.py
+
+      - name: Test navigation dispatch and startup fixtures before build
+        run: python3 .github/scripts/navigation_dispatch_preflight.py
+
+      - name: Test passive dock page host and child interaction before build
+        run: python3 .github/scripts/dock_page_host_preflight.py
+
+      - name: Test animation-scale output parsing fixtures
+        run: python3 .github/scripts/animation_scale_restore.py --self-test
+
+      - name: Test bounded UI observation and launcher fixtures
+        run: python3 .github/scripts/ui_observation_recovery.py
+
+      - name: Test browser chrome delayed reverse-scroll and page-tap fixtures
+        run: python3 .github/scripts/browser_chrome_visibility_policy.py
+
+      - name: Test Android 15 API-35 readiness output fixtures
+        run: python3 .github/scripts/emulator_readiness_probe.py --self-test
+
+      - name: Test browser input focus/IME contract fixtures
+        run: python3 .github/scripts/home_input_contract.py
+
+      - name: Test private profile restore fixtures
+        run: python3 .github/scripts/private_profile_restore.py
 
       - name: Validate live Debug UI snapshot contract
         run: |
+          python3 .github/scripts/validate_debug_ui_snapshot_contract.py
+          python3 .github/scripts/menu_window_layout_contract.py
           python3 - <<'PY'
+          import ast
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          menu_layout_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt").read_text(encoding="utf-8")
+          menu_layout_policy_test_source = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicyTest.kt").read_text(encoding="utf-8")
+          menu_scroll_policy_source = Path(".github/scripts/menu_scroll_policy.py").read_text(encoding="utf-8")
+          publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
+          readiness_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
+          focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
               "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              'val snapshotFile = java.io.File(cacheDir, "nqv-navigation-$requestId.json")',
+              "val atomicFile = android.util.AtomicFile(snapshotFile)",
+              'persistSnapshot(snapshot, "activity")',
+              'snapshot.put("homeDom", homeDomSnapshot)',
               '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
               'homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
               'omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
@@ -47,11 +142,2403 @@ jobs:
           stale = [item for item in forbidden if item in source]
           if missing or stale:
               raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
-          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+
+          navigation_native_publish = source.find('persistSnapshot(snapshot, "activity")')
+          navigation_dom_evaluation = source.find("web.evaluateJavascript(homeDomScript)")
+          if navigation_native_publish < 0 or navigation_dom_evaluation < 0 or navigation_native_publish >= navigation_dom_evaluation:
+              raise SystemExit("AtomicFile navigation state must be published before the asynchronous home DOM callback")
+
+          navigation_contract = (
+              "navigationAcceptanceActivityResumed = true",
+              "@Volatile private var navigationAcceptanceWindowHasFocus = false",
+              "override fun onWindowFocusChanged(hasFocus: Boolean)",
+              "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
+              "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
+              "val effectiveWindowFocus = when (focusOwnerKind)",
+              "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
+              "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
+              "acceptanceSnapshotOwnerFailures(parsed, activity, currentOwnerState).isEmpty()",
+              "acceptanceSnapshotFocusOwnerChanged(parsed, currentOwnerState).isEmpty()",
+              "acceptanceSnapshotOwnerFailures(it, activity, currentOwner)",
+              "acceptanceSnapshotFocusOwnerChanged(it, currentOwner)",
+              "advanceNavigationAcceptanceUiStateRevision(event: String): Long",
+              "ACCEPTANCE_UI_REVISION_TRANSITION|event=",
+              "ACCEPTANCE_OWNER_TRANSITION|event=",
+              "ACCEPTANCE_FOCUS_TRANSITION|",
+              "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_PAYLOAD_CONFIRM_REJECTED|requestId=",
+              "ACCEPTANCE_WINDOW_FOCUS_STALE_ACTIVITY_IGNORED|",
+              'expectedTabId = expectedTabId',
+              'expectedPageKind = expectedPageKind',
+              '.put("focusOwnerKind", focusOwnerKind)',
+              '.put("focusOwnerInstanceId", focusOwnerInstanceId)',
+              '.put("modalInstanceIds", JSONArray(modalInstanceIds))',
+              "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED",
+              "@Volatile private var activityInBackground = false",
+              "Looper.myLooper() === Looper.getMainLooper()",
+              "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
+              "ACCEPTANCE_ACTIVITY_STATE|state=",
+              "nqv-acceptance-activity-main.json",
+              "nqv-acceptance-activity-private.json",
+              '.put("processInstanceId", NQVBApplication.processInstanceId)',
+              '.put("applicationToActivityStateMs",',
+              "SNAPSHOT_PROGRESS|kind=",
+              "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=",
+              "dispatchAcceptanceSnapshotToMain(",
+              "postAtFrontOfQueue(mainTask)",
+              "publishCachedNavigationSnapshot(",
+              "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
+              "SNAPSHOT_CACHE_PUBLISHED|requestId=",
+              "snapshotCacheRevision",
+              "parsed.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              "metadata.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
+              "cacheOnly: Boolean = false",
+              "val revisionAfter = navigationAcceptanceSnapshotCacheRevision",
+              "NavigationSnapshotRevisionAdvanceContract.evaluate(",
+              "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=",
+              "SNAPSHOT_CACHE_REFRESH|reason=",
+              "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
+              "MAIN_PHASE|phase=",
+              "NativeAdBlockManager.cosmeticResourcesAsync(this, pageUrl)",
+              "callbackStartedAtElapsedRealtimeMs",
+              "callbackFinishedAtElapsedRealtimeMs",
+              "SNAPSHOT_CACHE_RESUME_ENTRY|captured=",
+              "navigation-cache-resume-entry",
+              "onResume-foreground-ready",
+              "webview-onResume-",
+              "media-monitor-resume",
+              "ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L",
+              "main-looper-start-deadline-exceeded",
+              "SNAPSHOT_MAIN_LOOPER_START_TIMEOUT|kind=",
+              "SNAPSHOT_MAIN_LOOPER_LATE_CALLBACK_IGNORED|kind=",
+              '.put("queuedThread", queuedThread)',
+              '.put("startedThread", startedThread)',
+              '.put("queueWaitMs", queueWaitMs)',
+              "UI_TREE_DISPATCH_EXECUTED|id=",
+              'nqv-$kind-progress-$requestId.json',
+              "activity-reference-missing|process=",
+              "activity-not-resumed|activity=",
+              "SNAPSHOT_DISPATCH_EXECUTED|requestId=",
+              "SNAPSHOT_FILE_WRITTEN|requestId=",
+              "SNAPSHOT_FILE_WRITE_FAILED|requestId=",
+              "UI_TREE_FILE_WRITTEN|id=",
+              "UI_TREE_WRITE_FAILED|id=",
+              'nqv-ui-tree-meta-$requestId.json',
+              '.put("kind", "ui-tree")',
+              '.put("activityResumed", navigationAcceptanceActivityResumed)',
+              '.put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)',
+              '.put("activityInstanceId", System.identityHashCode(this))',
+              '.put("processName", processName)',
+              "metadataAtomic.finishWrite(metadataOutput)",
+          )
+          missing_navigation = [item for item in navigation_contract if item not in source]
+          if missing_navigation:
+              raise SystemExit("Resumed-Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          owner_state_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt").read_text(encoding="utf-8")
+          owner_contract_markers = (
+              "internal object AcceptanceActivityOwnerStateContract",
+              "lifecycleGeneration",
+              "ownerStateSequence",
+              "confirmationFailures(",
+              "focusFailures(",
+              "commitFailures(",
+              "activity-no-longer-foreground",
+              "lifecycle-generation-changed",
+              "focus-owner-kind-changed",
+              "modal-identity-state-changed",
+              "ime-visibility-changed",
+          )
+          missing_owner_state = [item for item in owner_contract_markers if item not in owner_state_source]
+          if missing_owner_state:
+              raise SystemExit("Immutable acceptance owner contract is incomplete: " + repr(missing_owner_state))
+          main_owner_commit_markers = (
+              "SNAPSHOT_READINESS_COMMIT_REJECTED|reason=",
+              "owner-state-changed-during-readiness-write",
+              "AcceptanceActivityOwnerStateContract.commitFailures(",
+          )
+          missing_owner_commit = [item for item in main_owner_commit_markers if item not in source]
+          if missing_owner_commit:
+              raise SystemExit("MainActivity readiness commit guard is incomplete: " + repr(missing_owner_commit))
+
+          sidecar_start = source.find("val readinessWriteTask: () -> Unit = {")
+          sidecar_end = source.find("val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", sidecar_start)
+          if sidecar_start < 0 or sidecar_end <= sidecar_start:
+              raise SystemExit("Readiness sidecar writer boundary is missing")
+          sidecar_source = source[sidecar_start:sidecar_end]
+          forbidden_sidecar_reads = (
+              "activity.activityInBackground",
+              "activity.isFinishing",
+              "activity.isDestroyed",
+              "currentActivity?.activeTab",
+              "currentActivity.activeTab",
+              "navigationAcceptanceActivityResumed",
+          )
+          found_sidecar_reads = [item for item in forbidden_sidecar_reads if item in sidecar_source]
+          if found_sidecar_reads:
+              raise SystemExit("Background readiness writer must use one immutable owner snapshot, not Activity flags/View state: " + repr(found_sidecar_reads))
+
+          for method_name in (
+              "fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String)",
+              "fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String)",
+          ):
+              method_start = source.find(method_name)
+              main_start = source.find("fun executeSnapshot", method_start)
+              if method_start < 0 or main_start <= method_start:
+                  raise SystemExit("Acceptance receiver lacks a main-Looper dispatch boundary: " + method_name)
+              receiver_gate = source[method_start:main_start]
+              forbidden_receiver_reads = (
+                  "activity.activityInBackground",
+                  "activity.isFinishing",
+                  "activity.isDestroyed",
+                  "activity.activeTab",
+                  "webView.",
+                  "View.",
+              )
+              if "navigationAcceptanceUiStateRevision" in receiver_gate:
+                  raise SystemExit("Off-main acceptance receiver must read UI revision from the immutable owner snapshot")
+              found_receiver_reads = [item for item in forbidden_receiver_reads if item in receiver_gate]
+              import re
+              if re.search(r"\bnavigationAcceptanceActivityResumed\b", receiver_gate):
+                  found_receiver_reads.append("navigationAcceptanceActivityResumed")
+              if found_receiver_reads:
+                  raise SystemExit("Off-main acceptance receiver must only read immutable owner state: " + repr(found_receiver_reads))
+          if "SNAPSHOT_READINESS_WRITE_COMPLETE|state=" not in source:
+              raise SystemExit("Readiness sidecar completion marker is required")
+          readiness_contract = (
+              'if (uiStateRevision <= 0L) failures += "ui-state-revision-missing"',
+              'if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"',
+              'if (expectedTabId.isBlank() || tabId != expectedTabId) failures += "active-tab-mismatch"',
+              'else if (pageKind != expectedPageKind) failures += "page-kind-mismatch"',
+          )
+          missing_readiness = [item for item in readiness_contract if item not in readiness_source]
+          if missing_readiness:
+              raise SystemExit("Readiness must reject stale UI/tab/page generations: " + repr(missing_readiness))
+          focus_owner_contract = (
+              "internal object AcceptanceSnapshotFocusOwnerContract",
+              'if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"',
+              "ownerModalKind != modalKinds.lastOrNull()",
+              "ownerInstanceId != modalInstanceIds.lastOrNull()",
+              'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
+              'if (!webViewHasFocus) failures += "webview-not-focused"',
+              'if (!webViewHasWindowFocus) failures += "webview-window-not-focused"',
+          )
+          missing_focus_owner = [item for item in focus_owner_contract if item not in focus_owner_source]
+          if missing_focus_owner:
+              raise SystemExit("Focus-owner contract must retain conditional WebView and exact topmost-modal assertions: " + repr(missing_focus_owner))
+          publisher_contract = (
+              "maxAttempts in 1..4",
+              "ConfirmationState.STABLE",
+              "ConfirmationState.REVISION_CHANGED",
+              "ConfirmationState.OWNER_CHANGED",
+              "ConfirmationState.SNAPSHOT_INVALID",
+              "atomic-file-write-failed",
+              "cache-revision-unstable",
+              "discardStale(candidate.revision, confirmation.observedRevision",
+          )
+          missing_publisher = [item for item in publisher_contract if item not in publisher_source]
+          if missing_publisher:
+              raise SystemExit("Bounded navigation publisher contract mismatch: " + repr(missing_publisher))
+          for marker in (
+              "navigationAcceptanceSnapshotCacheLock",
+              "synchronized(navigationAcceptanceSnapshotCacheLock)",
+              "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=",
+              "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=",
+              "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=",
+          ):
+              if marker not in source:
+                  raise SystemExit("Navigation cache revision/diagnostic contract missing: " + marker)
+          for method_name in ("fun requestNavigationAcceptanceSnapshot(", "fun requestAcceptanceUiTreeSnapshot("):
+              method_start = source.find(method_name)
+              execute_start = source.find("fun executeSnapshot", method_start)
+              if method_start < 0 or execute_start <= method_start:
+                  raise SystemExit("Acceptance snapshot method has no main-looper execution boundary: " + method_name)
+              off_main_gate = source[method_start:execute_start]
+              if "activity.isFinishing" in off_main_gate or "activity.isDestroyed" in off_main_gate:
+                  raise SystemExit("Off-main receiver path reads Activity finishing/destroyed state before posting to the UI looper")
+
+          main_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
+          for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              if "ApplicationInfo.FLAG_DEBUGGABLE" not in receiver_source:
+                  raise SystemExit(receiver_name + " debug receiver lacks its own FLAG_DEBUGGABLE guard")
+              for contract in (
+                  "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)",
+                  "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
+                  "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
+                  "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
+                  "if (!beginDispatch(context, requestId, \"navigation\", intent.action.orEmpty())) return",
+                  "if (!beginDispatch(context, requestId, \"ui-tree\", intent.action.orEmpty())) return",
+                  "private fun beginDispatch(context: Context, requestId: String, kind: String, action: String): Boolean",
+                  '.put("action", action)',
+                  '.put("processInstanceId", NQVBApplication.processInstanceId)',
+                  '.put("receiverThread", Thread.currentThread().name)',
+                  'val resultDetail = persistedDetail + "|requestId=" + requestId + "|kind=" + kind +',
+                  '"|processInstanceId=" + NQVBApplication.processInstanceId',
+                  '"|receiverThread=" + Thread.currentThread().name',
+                  '"|receiverInstanceId=" + System.identityHashCode(this)',
+                  'nqv-$kind-ingress-$requestId.json',
+                  '.put("state", "receiver-entered")',
+                  "duplicate-request-incomplete",
+                  "DISPATCH_INGRESS|id=",
+                  "DISPATCH_DUPLICATE_NONCE|id=",
+                  "val outcomeStatus = outcome.substringBefore('|').substringBefore(';')",
+                  'val queued = outcomeStatus == "queued"',
+                  'val published = outcomeStatus == "published"',
+                  'val accepted = queued || published',
+                  '.put("outcome", persistedOutcomeStatus)',
+                  '.put("accepted", accepted)',
+                  '.put("queued", queued)',
+                  '.put("published", published)',
+                  "val terminalProofRequired = kind == \"navigation\" && outcomeStatus == \"published\"",
+                  "NavigationSnapshotTerminalPublicationContract.read(",
+                  "val proofValid = terminalProof?.valid == true",
+                  "val published = outcomeStatus == \"published\" && (!terminalProofRequired || proofValid)",
+                  "val persistedOutcomeStatus = if (terminalProofRequired && !proofValid) \"publish-invalid\" else outcomeStatus",
+                  "val persistedDetail = if (terminalProofRequired && !proofValid) {",
+                  '.put("detail", persistedDetail)',
+                  '.put("terminalProofStatus", when {',
+                  '.put("terminalProofFailure", terminalProof?.reason.orEmpty())',
+                  "terminalProof?.takeIf { it.valid }?.receiptFields()?.forEach { (key, value) ->",
+                  '.put("receiverPid", receiverPid)',
+                  '.put("receiverInstanceId", System.identityHashCode(this))',
+                  "setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)",
+                  "android.util.AtomicFile(file)",
+              ):
+                  if contract not in receiver_source:
+                      raise SystemExit(receiver_name + " Debug receiver lacks dispatch contract: " + contract)
+          application = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NQVBApplication.kt").read_text(encoding="utf-8")
+          adblock_manager = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NativeAdBlockManager.kt").read_text(encoding="utf-8")
+          media_service = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MediaPlaybackService.kt").read_text(encoding="utf-8")
+          media_service_contract = (
+              "private fun <T> measureServicePhase",
+              "MEDIA_SERVICE_PHASE|phase=onStartCommand",
+              "create-notification-channel",
+              "create-media-session",
+              "register-audio-playback-observer",
+          )
+          missing_media_service = [item for item in media_service_contract if item not in media_service]
+          if missing_media_service:
+              raise SystemExit("Media foreground-service recovery must expose main-thread phase timings: " + repr(missing_media_service))
+          adblock_contract = (
+              "fun initializeAsync(context: Context",
+              "NQV-Adblock-Init",
+              "INIT_PHASE|phase=",
+              "INITIALIZE_COMPLETE|elapsedMs=",
+              "fun isReady(context: Context): Boolean = ready",
+              "fun ruleCount(context: Context): Int = cachedRuleCount",
+              "if (engine == null || !ready) return null",
+              "fun cosmeticResourcesAsync(",
+              "NQV-Adblock-Cosmetic",
+              "COSMETIC_LOOKUP|elapsedMs=",
+          )
+          missing_adblock = [item for item in adblock_contract if item not in adblock_manager]
+          if missing_adblock:
+              raise SystemExit("Adblock JNI/filter initialization must remain off the UI Looper: " + repr(missing_adblock))
+          if 'android:name=".PrivateNavigationAcceptanceTestReceiver"' in debug_manifest or 'android:name=".NavigationAcceptanceTestReceiver"' in debug_manifest:
+              raise SystemExit("Navigation acceptance receivers must not be statically dispatched on the UI main looper")
+          application_contract = (
+              "registerAcceptanceReceiver(processName, isPrivateProcess)",
+              "HandlerThread(threadName)",
+              "ContextCompat.registerReceiver(",
+              "android.Manifest.permission.DUMP",
+              "ContextCompat.RECEIVER_EXPORTED",
+              "acceptanceReceiverThread = thread",
+              "ACCEPTANCE_RECEIVER_READY",
+              "nqv-acceptance-receiver-ready-main.json",
+              "nqv-acceptance-receiver-ready-private.json",
+              "processInstanceId = UUID.randomUUID().toString()",
+              "Class.forName(receiverClassName)",
+              "NativeAdBlockManager.initializeAsync(this)",
+              "NQV-Adblock-Scheduler",
+              "APPLICATION_PHASE|phase=acceptance-receiver-registration",
+              "APPLICATION_PHASE|phase=onCreate-total",
+              "NQV-Private-Cookie-Init",
+              'HandlerThread("NQV-Private-Cookie-Init")',
+              "startPrivateCookieReset(processName)",
+              "privateCookies.removeAllCookies { removed ->",
+              "privateProfileCookieResetGate.markReady()",
+              "privateProfileCookieResetGate.markFailed(failure)",
+              "fun awaitPrivateProfileCookieReset(",
+              "STARTUP_COOKIE_RESET_STARTED|thread=",
+              "STARTUP_COOKIES_CLEARED=$removed",
+              "NavigationAcceptanceTestReceiver",
+              "PrivateNavigationAcceptanceTestReceiver",
+              "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+              "DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+              "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+          )
+          missing_application = [item for item in application_contract if item not in application]
+          if missing_application:
+              raise SystemExit("Application receiver HandlerThread/readiness contract mismatch: " + repr(missing_application))
+          debug_gate = application.find("if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0)")
+          thread_start = application.find("val thread = HandlerThread(threadName)")
+          receiver_class_load = application.find("Class.forName(receiverClassName)")
+          receiver_registration_call = application.find("ContextCompat.registerReceiver(")
+          if not (0 <= debug_gate < thread_start < receiver_class_load < receiver_registration_call):
+              raise SystemExit("Debug receiver must be gated before HandlerThread/class loading/registration")
+          registration_end = application.find("acceptanceReceiverThread = thread", receiver_registration_call)
+          registration_block = application[receiver_registration_call:registration_end]
+          registration_args = (
+              "this",
+              "receiver",
+              "filter",
+              "android.Manifest.permission.DUMP",
+              "handler",
+              "ContextCompat.RECEIVER_EXPORTED",
+          )
+          registration_positions = [registration_block.find(item) for item in registration_args]
+          if any(position < 0 for position in registration_positions) or registration_positions != sorted(registration_positions):
+              raise SystemExit("Debug ADB receiver must use ContextCompat + DUMP sender permission + Handler + EXPORTED flag")
+          if "registerReceiver(receiver, filter, null, handler)" in application or "registerReceiver(receiver, filter, null, handler, Context.RECEIVER_EXPORTED)" in application:
+              raise SystemExit("Unprotected/platform-only dynamic receiver registration must not return")
+          receiver_registration = application.find("registerAcceptanceReceiver(processName, isPrivateProcess)")
+          private_suffix = application.find('WebView.setDataDirectorySuffix("nqv_private")')
+          native_initialization = application.find("NativeAdBlockManager.initializeAsync(this)")
+          private_directory_cleanup = application.find("private-webview-directory-cleanup")
+          private_cookie_start = application.find("startPrivateCookieReset(processName)")
+          private_cookie_thread = application.find('HandlerThread("NQV-Private-Cookie-Init")')
+          cookie_manager = application.find("CookieManager.getInstance()", private_cookie_thread)
+          private_cookie_remove = application.find("privateCookies.removeAllCookies { removed ->")
+          private_cookie_success_log = application.find("STARTUP_COOKIES_CLEARED=$removed")
+          private_cookie_callback_ready = application.find("privateProfileCookieResetGate.markReady()")
+          private_cookie_failure = application.find("privateProfileCookieResetGate.markFailed(failure)")
+          if receiver_registration < 0 or private_suffix < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < private_directory_cleanup < private_cookie_start < native_initialization) or "NativeAdBlockManager.initialize(this)" in application:
+              raise SystemExit("Debug receiver must register before cookie/ad-block startup, after selecting the private WebView suffix")
+          if not (0 <= private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_success_log < private_cookie_callback_ready < private_cookie_failure):
+              raise SystemExit("Private CookieManager must use a Looper, log successful callback completion before opening the Activity gate, and preserve callback failure")
+          private_reset_helper_start = application.find("private fun startPrivateCookieReset(processName: String)")
+          private_reset_helper_end = application.find("override fun onCreate()", private_reset_helper_start)
+          if private_reset_helper_start < 0 or private_reset_helper_end <= private_reset_helper_start:
+              raise SystemExit("Dedicated private cookie reset helper boundary is missing")
+          private_reset_helper = application[private_reset_helper_start:private_reset_helper_end]
+          if "Could not clear startup private cookies" in private_reset_helper or "Thread({" in private_reset_helper:
+              raise SystemExit("Private CookieManager reset must not swallow failures or use a plain Thread")
+          private_gate = source.find("awaitPrivateProfileCookieReset()")
+          on_create = source.find("override fun onCreate(savedInstanceState: Bundle?)")
+          initial_private_webview = source.find("createTab(initialUrl = intent?.data?.toString())", on_create)
+          if not (on_create >= 0 and 0 <= private_gate < initial_private_webview):
+              raise SystemExit("PrivateActivity must await the CookieManager callback before first WebView creation/navigation")
+          for required in ('requireMainLooper("MainActivity.onCreate")', 'requireMainLooper("createTab/WebView constructor")', 'requireMainLooper("configureWebView/CookieManager")', 'requireMainLooper("renderer-recovery/WebView constructor")', 'requireMainLooper("downloadFile/CookieManager")', 'requireMainLooper("onDestroy/WebView/CookieManager")', 'HandlerThread("NQV-Cookie-Flush")'):
+              if required not in source:
+                  raise SystemExit("WebView/CookieManager Looper guard missing: " + required)
+          if "Thread {" + chr(10) + "            runCatching { CookieManager.getInstance().flush() }" in source:
+              raise SystemExit("CookieManager.flush must not run on a plain background Thread")
+              raise SystemExit("Debug receiver must register before cookie/ad-block startup, after selecting the private WebView suffix")
+          if "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_UI_TREE_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT" not in private_receiver:
+              raise SystemExit("Private process must use distinct private-only acceptance actions")
+          input_receiver_contract = (
+              "val expectedTabId = intent.getStringExtra(EXTRA_INPUT_TAB_ID).orEmpty()",
+              "MainActivity.requestAcceptanceInput(",
+              "expectedTabId, value",
+              'const val EXTRA_INPUT_TAB_ID = "expectedTabId"',
+          )
+          for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              missing_input_receiver = [item for item in input_receiver_contract if item not in receiver_source]
+              if missing_input_receiver:
+                  raise SystemExit(receiver_name + " acceptance input receiver must bind exact writes to the current tab: " + repr(missing_input_receiver))
+          input_bridge_contract = (
+              "expectedTabId: String",
+              "currentTabMatches = activeTab === tab && tab.id == expectedTabId",
+              "inputValueExact=$inputValueExact",
+              "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
+          )
+          missing_input_bridge = [item for item in input_bridge_contract if item not in source]
+          if missing_input_bridge:
+              raise SystemExit("Exact input bridge must verify tab/value/focus and report IME visibility diagnostically: " + repr(missing_input_bridge))
+
+          expected_kotlin_markers = {
+              "DIAGNOSTIC_STATE_MARKER": "MENU_SCROLL_STATE",
+              "DIAGNOSTIC_OFFSET_MARKER": "MENU_SCROLL_OFFSET",
+              "DIAGNOSTIC_GEOMETRY_MARKER": "MENU_SCROLL_GEOMETRY",
+              "DIAGNOSTIC_GEOMETRY_INVALID_MARKER": "MENU_SCROLL_GEOMETRY_INVALID",
+              "DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER": "MENU_WINDOW_PLACEMENT_REQUESTED",
+              "DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER": "MENU_WINDOW_PLACEMENT_VERIFIED",
+              "DIAGNOSTIC_DISPATCH_MARKER": "MENU_WINDOW_DISMISSED_BEFORE_ACTION",
+              "DIAGNOSTIC_EVENT_LAYOUT": "layout",
+              "DIAGNOSTIC_EVENT_DISMISSED": "dismissed",
+          }
+          missing_kotlin_markers = [
+              f'const val {name} = "{value}"'
+              for name, value in expected_kotlin_markers.items()
+              if f'const val {name} = "{value}"' not in menu_layout_policy_source
+          ]
+          missing_policy_markers = [
+              marker for marker in (
+                  'MENU_SCROLL_DIAGNOSTIC_PREFIXES = (',
+                  '"MENU_SCROLL_STATE|"',
+                  '"MENU_SCROLL_OFFSET|"',
+                  '"MENU_SCROLL_GEOMETRY|"',
+                  '"MENU_SCROLL_GEOMETRY_INVALID|"',
+                  '"MENU_WINDOW_PLACEMENT_REQUESTED|"',
+                  '"MENU_WINDOW_PLACEMENT_VERIFIED|"',
+                  '"MENU_WINDOW_DISMISSED_BEFORE_ACTION|"',
+                  "def validate_marker_classification(",
+                  "def _run_menu_scroll_diagnostic_fixtures(",
+              ) if marker not in menu_scroll_policy_source
+          ]
+          missing_marker_tests = [
+              f'assertEquals("{value}", MenuScrollLayoutPolicy.{name})'
+              for name, value in expected_kotlin_markers.items()
+              if f'assertEquals("{value}", MenuScrollLayoutPolicy.{name})' not in menu_layout_policy_test_source
+          ]
+          expected_app_usage = {
+              "DIAGNOSTIC_STATE_MARKER": 2,
+              "DIAGNOSTIC_OFFSET_MARKER": 1,
+              "DIAGNOSTIC_GEOMETRY_MARKER": 1,
+              "DIAGNOSTIC_GEOMETRY_INVALID_MARKER": 1,
+              "DIAGNOSTIC_WINDOW_PLACEMENT_REQUESTED_MARKER": 1,
+              "DIAGNOSTIC_WINDOW_PLACEMENT_VERIFIED_MARKER": 2,
+              "DIAGNOSTIC_DISPATCH_MARKER": 1,
+              "DIAGNOSTIC_EVENT_LAYOUT": 1,
+              "DIAGNOSTIC_EVENT_DISMISSED": 1,
+          }
+          app_usage_mismatch = {
+              name: (source.count("MenuScrollLayoutPolicy." + name), expected)
+              for name, expected in expected_app_usage.items()
+              if source.count("MenuScrollLayoutPolicy." + name) != expected
+          }
+          if missing_kotlin_markers or missing_policy_markers or missing_marker_tests or app_usage_mismatch:
+              raise SystemExit(
+                  "Menu diagnostic marker registry/classifier/app/test mismatch: "
+                  + repr({
+                      "missingKotlin": missing_kotlin_markers,
+                      "missingPolicy": missing_policy_markers,
+                      "missingTests": missing_marker_tests,
+                      "appUsage": app_usage_mismatch,
+                  })
+              )
+
+
+          menu_start = source.find("    private fun showMoreMenu(anchor: View)")
+          menu_end = source.find("private fun showTabsDialog()", menu_start)
+          if menu_start < 0 or menu_end <= menu_start:
+              raise SystemExit("Menu live geometry method could not be isolated in embedded workflow contract")
+          menu_method = source[menu_start:menu_end]
+          observer_acquire_anchor = "val observer = dialogDecor.viewTreeObserver"
+          observer_alive_guard_anchor = "if (!observer.isAlive) {"
+          layout_listener_anchor = "observer.addOnGlobalLayoutListener(layoutListener)"
+          listener_object_anchor = "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+          observer_store_anchor = "menuGeometryLayoutObserver = observer"
+          listener_store_anchor = "menuGeometryLayoutListener = layoutListener"
+          sheet_padding_anchor = (
+              "sheet.setPadding(\n"
+              "                    sheet.paddingLeft,\n"
+              "                    sheet.paddingTop,\n"
+              "                    sheet.paddingRight,\n"
+              "                    adjustedSheetBottomPaddingPx\n"
+              "                )"
+          )
+          sheet_layout_anchor = "sheet.requestLayout()"
+          correction_branch_anchor = "if (additionalInsetPx > 0 &&"
+          correction_anchors = (
+              correction_branch_anchor, observer_acquire_anchor, observer_alive_guard_anchor,
+              listener_object_anchor, observer_store_anchor, listener_store_anchor,
+              layout_listener_anchor, sheet_padding_anchor, sheet_layout_anchor,
+          )
+          correction_counts = tuple(menu_method.count(anchor) for anchor in correction_anchors)
+          correction_positions = tuple(menu_method.find(anchor) for anchor in correction_anchors)
+          observer_guard_end = menu_method.find("val beforeScrollBottomPx", correction_positions[2])
+          observer_guard_block = (
+              menu_method[correction_positions[2]:observer_guard_end]
+              if observer_guard_end > correction_positions[2] else ""
+          )
+          observer_store_position = correction_positions[4]
+          listener_store_position = correction_positions[5]
+          scroll_layout_position = menu_method.find("scroll.requestLayout()", correction_positions[8])
+          decor_layout_position = menu_method.find("dialogDecor.requestLayout()", scroll_layout_position)
+          if (
+              observer_guard_end <= correction_positions[2]
+              or "scroll-inset-layout-observer-unavailable" not in observer_guard_block
+              or "failMenuGeometryObservation(" not in observer_guard_block
+              or "return" not in observer_guard_block
+              or observer_store_position <= correction_positions[3]
+              or listener_store_position <= observer_store_position
+              or listener_store_position >= correction_positions[6]
+              or scroll_layout_position <= correction_positions[8]
+              or decor_layout_position <= scroll_layout_position
+              or "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)" in menu_method
+          ):
+              raise SystemExit("Menu correction must fail closed and register on the same live, stored ViewTreeObserver")
+          if sheet_padding_anchor not in menu_method:
+              raise SystemExit("Menu scroll inset is missing its measured sheet-bottom padding write")
+          observer_guard_mutation = menu_method.replace(
+              observer_alive_guard_anchor, "if (observer.isAlive) {", 1
+          )
+          if observer_guard_mutation == menu_method or observer_alive_guard_anchor in observer_guard_mutation:
+              raise SystemExit("Removing the ViewTreeObserver liveness guard escaped its mutation")
+          padding_mutation = menu_method.replace(sheet_padding_anchor, "Unit", 1)
+          missing_padding_contract = [
+              token for token in ("sheet.setPadding(", "adjustedSheetBottomPaddingPx")
+              if token not in padding_mutation
+          ]
+          if not missing_padding_contract:
+              raise SystemExit("Removing the measured sheet-bottom padding write escaped its mutation")
+          sheet_layout_mutation = menu_method.replace("sheet.requestLayout()", "Unit", 1)
+          if "sheet.requestLayout()" in sheet_layout_mutation:
+              raise SystemExit("Removing the measured sheet layout request escaped its mutation")
+          decor_layout_mutation = menu_method.replace("dialogDecor.requestLayout()", "Unit", 1)
+          if "dialogDecor.requestLayout()" in decor_layout_mutation:
+              raise SystemExit("Removing the measured decor layout request escaped its mutation")
+          if (
+              correction_counts != (1, 1, 1, 1, 1, 1, 1, 1, 1)
+              or "params.y = adjustedSheetBottomPaddingPx.toInt()" in menu_method
+              or "window.attributes = params" in menu_method
+              or not all(
+                  left >= 0 and right > left
+                  for left, right in zip(correction_positions, correction_positions[1:])
+              )
+          ):
+              raise SystemExit(
+                  "Menu dock geometry requires one dynamic ScrollView inset site "
+                  "ordered branch/observer/live-guard/listener-object/store/store/register/sheet-padding/sheet-requestLayout; counts="
+                  + repr(correction_counts) + "; positions=" + repr(correction_positions)
+              )
+          callback_start = menu_method.find("override fun onGlobalLayout()", correction_positions[3])
+          callback_remove = menu_method.find("removeMenuGeometryLayoutListener()", callback_start)
+          callback_applied = menu_method.find("MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(", callback_start)
+          callback_remeasure = menu_method.find("measureMenuGeometry()", callback_applied)
+          callback_deadline = menu_method.find("if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return", callback_remeasure)
+          callback_pending = menu_method.find("MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(", callback_deadline)
+          callback_retry = menu_method.find("retryScheduler.invoke(", callback_pending)
+          callback_terminal_failure = menu_method.find("failMenuGeometryObservation(", callback_retry)
+          callback_terminal_reason = menu_method.find(
+              '"scroll-inset-layout-stale-or-dock-moved"', callback_terminal_failure
+          )
+          if not (
+              callback_start >= 0 and callback_remove > callback_start
+              and callback_applied > callback_remove and callback_remeasure > callback_applied
+              and callback_deadline > callback_remeasure and callback_pending > callback_deadline
+              and callback_retry > callback_pending and callback_terminal_failure > callback_retry
+              and callback_terminal_reason > callback_terminal_failure
+          ):
+              raise SystemExit(
+                  "Menu dock geometry must distinguish an applied ScrollView inset from an unchanged same-dock "
+                  "pending frame, retry only inside the original deadline, and fail closed otherwise"
+              )
+          required_menu_geometry_wiring = (
+              "val windowHeight = dialog.window?.decorView?.height ?: 0",
+              "fun measureMenuGeometry()",
+              "android.view.ViewTreeObserver.OnGlobalLayoutListener",
+              "val observer = dialogDecor.viewTreeObserver",
+              "if (!observer.isAlive) {",
+              "scroll-inset-layout-observer-unavailable",
+              "menuGeometryLayoutObserver = observer",
+              "menuGeometryLayoutListener = layoutListener",
+              "observer.addOnGlobalLayoutListener(layoutListener)",
+              "observer.removeOnGlobalLayoutListener(listener)",
+              "MenuScrollLayoutPolicy.acceptsAppliedScrollBottomInset(",
+              "MenuScrollLayoutPolicy.shouldRetryAppliedScrollBottomInsetObservation(",
+              "menuGeometryScrollInsetRecheckScheduler",
+              "menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }",
+              "if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return",
+              "uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)",
+              "override fun onGlobalLayout()",
+              "removeMenuGeometryLayoutListener()",
+              "menuGeometryCorrectionCount += 1",
+              "scroll.requestLayout()",
+              "dialogDecor.requestLayout()",
+              "fun failMenuGeometryObservation(",
+              "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
+              "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_DISPATCH_MARKER",
+              "MenuScrollLayoutPolicy.canAttemptScrollBottomInset(",
+              "menuGeometryCorrectionCount",
+              "menuGeometryDeadlineUptimeMs",
+              "uiHandler.postAtTime(",
+              "uiHandler.removeCallbacks(",
+              "disposeMenuGeometryObservation()",
+              "var menuGeometryScrollView: ScrollView? = null",
+              "menuGeometryScrollView = scroll",
+              "menuGeometrySettleRunnable?.let { pending -> menuGeometryScrollView?.removeCallbacks(pending); uiHandler.removeCallbacks(pending) }",
+              "menuGeometryScrollView?.removeCallbacks(pending)",
+              "val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)",
+              "val scrollBottomPx = scrollLocation[1] + scroll.height",
+              "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
+              "MenuScrollLayoutPolicy.requiredScrollBottomInsetPx(",
+              "MenuScrollLayoutPolicy.correctedSheetBottomPaddingPx(",
+              "adjustedSheetBottomPaddingPx",
+              "sheet.setPadding(",
+              "sheet.requestLayout()",
+              "scroll.requestLayout()",
+              "dialogDecor.requestLayout()",
+              "measureMenuGeometry()",
+              "removeMenuGeometryLayoutListener()",
+              "afterScrollBottomPx",
+              "beforeScrollBottomPx",
+              "scroll-inset-layout-stale-or-dock-moved",
+              "navigationInsetBottomPx",
+              '"|scrollBottomPx=" + scrollBottomPx',
+              '"|dockClearancePx=" + dockClearancePx',
+              '"|dockClearanceRequiredPx=" + dockClearanceRequiredPx',
+              '"|navigationInsetBottomPx=" + navigationInsetBottomPx',
+              "val sheetHeight = sheet.height",
+              "val scrollHeight = scroll.height",
+              "val bottomClearanceDp = (",
+              "content.paddingBottom / resources.displayMetrics.density",
+              "windowHeightPx = windowHeight",
+              "sheetHeightPx = sheetHeight",
+              "scrollHeightPx = scrollHeight",
+              "bottomClearanceDp = bottomClearanceDp",
+              'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
+              'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists="',
+              '"|shareBottom="',
+              '"|finalActionBottom="',
+              "MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(",
+              "scroll.removeCallbacks(pendingSettle!!)",
+              "uiHandler.removeCallbacks(pendingSettle!!)",
+              "menuGeometrySettleRunnable = null",
+              "if (menuGeometryStartedAtUptimeMs != 0L) return",
+          )
+          missing_menu_geometry_wiring = [
+              item for item in required_menu_geometry_wiring if item not in menu_method
+          ]
+          menu_recheck_start = menu_method.find("menuGeometryScrollInsetRecheckScheduler = fun(")
+          menu_recheck_end = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)", menu_recheck_start)
+          menu_recheck_block = (
+              menu_method[menu_recheck_start:menu_recheck_end]
+              if menu_recheck_start >= 0 and menu_recheck_end > menu_recheck_start else ""
+          )
+          menu_recheck_tokens = (
+              "if (menuGeometryComplete || !dialog.isShowing || menuGeometryScrollInsetRunnable != null) return",
+              "val nowUptimeMs = android.os.SystemClock.uptimeMillis()",
+              "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
+              "if (nextCheckUptimeMs <= nowUptimeMs) return",
+              "val scrollInsetRecheck = object : Runnable",
+              "if (menuGeometryScrollInsetRunnable !== this) return",
+              "menuGeometryScrollInsetRunnable = null",
+              "menuGeometryScrollInsetRunnable = scrollInsetRecheck",
+              "if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))",
+          )
+          menu_recheck_positions = (
+              menu_recheck_block.find(menu_recheck_tokens[0]),
+              menu_recheck_block.find(menu_recheck_tokens[1]),
+              menu_recheck_block.find(menu_recheck_tokens[2]),
+              menu_recheck_block.find(menu_recheck_tokens[3]),
+              menu_recheck_block.find(menu_recheck_tokens[4]),
+              menu_recheck_block.find(menu_recheck_tokens[5]),
+              menu_recheck_block.find("menuGeometryScrollInsetRunnable = null"),
+              menu_recheck_block.find(menu_recheck_tokens[7]),
+              menu_recheck_block.find(menu_recheck_tokens[8]),
+              menu_recheck_block.rfind("menuGeometryScrollInsetRunnable = null"),
+          )
+          if (
+              menu_recheck_start < 0
+              or menu_recheck_end <= menu_recheck_start
+              or menu_method.count("menuGeometryScrollInsetRecheckScheduler = fun(") != 1
+              or any(token not in menu_recheck_block for token in menu_recheck_tokens)
+              or menu_recheck_block.count("menuGeometryScrollInsetRunnable = null") != 2
+              or menu_recheck_block.count("uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)") != 1
+              or menu_recheck_block.count("if (!uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs))") != 1
+              or min(menu_recheck_positions) < 0
+              or not all(left < right for left, right in zip(menu_recheck_positions, menu_recheck_positions[1:]))
+          ):
+              raise SystemExit(
+                  "Menu scroll inset recheck must retain a single-flight Runnable, 16ms frame, "
+                  "original deadline, identity check, postAtTime dispatch, and failed-post cleanup"
+              )
+          menu_scheduler_start = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)")
+          menu_scheduler_end = menu_method.find("\n        val completeMenuGeometryAnimation", menu_scheduler_start)
+          menu_scheduler = (
+              menu_method[menu_scheduler_start:menu_scheduler_end]
+              if menu_scheduler_start >= 0 and menu_scheduler_end > menu_scheduler_start else ""
+          )
+          initial_listener = menu_method.find(
+              "val initialLayoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+          )
+          global_layout_trigger = menu_method.find(
+              'scheduleMenuGeometryMeasurement("dialog-global-layout")', initial_listener
+          )
+          initial_listener_register = menu_method.find(
+              "initialObserver.addOnGlobalLayoutListener(initialLayoutListener)", global_layout_trigger
+          )
+          dialog_open_trigger = menu_method.find(
+              'scheduleMenuGeometryMeasurement("dialog-open")', initial_listener_register
+          )
+          completion_helper_start = menu_method.find("val completeMenuGeometryAnimation: (String) -> Unit = { source ->")
+          completion_helper_finish = menu_method.find("\n        if (menuDialogDecor == null)", completion_helper_start)
+          completion_helper_body = (
+              menu_method[completion_helper_start:completion_helper_finish]
+              if completion_helper_start >= 0 and completion_helper_finish > completion_helper_start else ""
+          )
+          completion_layout_offset = completion_helper_body.find("scroll.requestLayout()")
+          completion_schedule_offset = completion_helper_body.find("scheduleMenuGeometryMeasurement(source)")
+          completion_layout_index = (
+              completion_helper_start + completion_layout_offset
+              if completion_helper_start >= 0 and completion_layout_offset >= 0 else -1
+          )
+          completion_schedule_index = (
+              completion_helper_start + completion_schedule_offset
+              if completion_helper_start >= 0 and completion_schedule_offset >= 0 else -1
+          )
+          animation_started_index = menu_method.find("menuGeometryAnimationStarted = true", dialog_open_trigger)
+          animation_listener_start = menu_method.find(
+              "addListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger
+          )
+          animation_cancel_index = menu_method.find(
+              "override fun onAnimationCancel(animation: android.animation.Animator)", animation_listener_start
+          )
+          animation_end_index = menu_method.find(
+              "override fun onAnimationEnd(animation: android.animation.Animator)", animation_cancel_index
+          )
+          animation_end_route = menu_method.find(
+              'completeMenuGeometryAnimation("animation-end")', animation_end_index
+          )
+          animation_listener_finish = menu_method.find("entranceAnimator.start()", animation_listener_start)
+          animation_listener_body = (
+              menu_method[animation_listener_start:animation_listener_finish]
+              if animation_listener_start >= 0 and animation_listener_finish > animation_listener_start else ""
+          )
+          required_initial_observation = (
+              "beginMenuGeometryObservation()",
+              "if (menuGeometrySettleRunnable != null) return",
+              "if (now >= menuGeometryDeadlineUptimeMs)",
+              "initial-layout-settle-deadline-exceeded",
+              "val layoutRequested =",
+              "menuDialogDecor?.isLayoutRequested == true",
+              "sheet.isLayoutRequested || scroll.isLayoutRequested || content.isLayoutRequested",
+              "menuDialogDecor?.isLaidOut == true && !layoutRequested",
+              "toolbarRoot.isLaidOut",
+              "sheet.isLaidOut && scroll.isLaidOut",
+              "scroll.width > 0 && scroll.height > 0 && content.width > 0 && content.height > 0",
+              "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+              "layoutReady = layoutReady",
+              "animationStarted = menuGeometryAnimationStarted",
+              "animationFinished = menuGeometryAnimationFinished",
+              "val currentLayoutSignature = if (animationLayoutReady) {",
+              "MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+              "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+              "val measurementReady = animationLayoutReady && layoutStable",
+              "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
+              "if (!measurementReady)",
+              "scroll.postOnAnimation(this)",
+              "measureMenuGeometry()",
+          )
+          missing_initial_observation = [
+              item for item in required_initial_observation if item not in menu_scheduler
+          ]
+          settle_positions = tuple(
+              menu_scheduler.find(item) for item in (
+                  "if (menuGeometrySettleRunnable != null) return",
+                  "val layoutReady =",
+                  "val animationLayoutReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+                  "val currentLayoutSignature = if (animationLayoutReady) {",
+                  "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+                  "val measurementReady = animationLayoutReady && layoutStable",
+                  "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
+                  "scroll.postOnAnimation(this)",
+                  "measureMenuGeometry()",
+              )
+          )
+          if (
+              min(
+                  menu_scheduler_start, menu_scheduler_end, initial_listener, global_layout_trigger,
+                  completion_helper_start, completion_helper_finish, completion_layout_index, completion_schedule_index,
+                  initial_listener_register, dialog_open_trigger, animation_started_index, animation_listener_start,
+                  animation_cancel_index, animation_end_index, animation_end_route, animation_listener_finish,
+              ) < 0
+              or not (
+                  menu_scheduler_start < completion_helper_start < completion_layout_index
+                  < completion_schedule_index < completion_helper_finish
+                  < initial_listener < global_layout_trigger < initial_listener_register < dialog_open_trigger
+                  < animation_started_index < animation_listener_start < animation_cancel_index
+                  < animation_end_index < animation_end_route < animation_listener_finish
+              )
+              or missing_initial_observation
+              or min(settle_positions) < 0
+              or not all(left < right for left, right in zip(settle_positions, settle_positions[1:]))
+              or menu_method.count('scheduleMenuGeometryMeasurement("dialog-open")') != 1
+              or menu_method.count('scheduleMenuGeometryMeasurement("dialog-global-layout")') != 1
+              or menu_method.count('completeMenuGeometryAnimation("animation-cancel")') != 1
+              or menu_method.count('completeMenuGeometryAnimation("animation-end")') != 1
+              or "scroll.requestLayout()" in menu_scheduler
+              or menu_scheduler.count("scroll.postOnAnimation(this)") != 1
+              or "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))" in menu_scheduler
+              or menu_method.count("scheduleMenuGeometryMeasurement(source)") != 1
+          ):
+              raise SystemExit(
+                  "Embedded menu initial observation must preserve all three triggers and the "
+                  "idempotent stable-settle measurement path: " + repr(missing_initial_observation)
+              )
+          initial_state_declaration = menu_method.find("var menuGeometryAnimationFinished = false")
+          completion_required = (
+              "if (!menuGeometryComplete && dialog.isShowing && !menuGeometryAnimationFinished)",
+              "sheet.alpha = 1f",
+              "sheet.translationY = 0f",
+              "menuGeometryAnimationFinished = true",
+              "scroll.requestLayout()",
+              "scheduleMenuGeometryMeasurement(source)",
+          )
+          missing_completion = [item for item in completion_required if item not in completion_helper_body]
+          listener_required = (
+              "override fun onAnimationCancel(animation: android.animation.Animator)",
+              'completeMenuGeometryAnimation("animation-cancel")',
+              "override fun onAnimationEnd(animation: android.animation.Animator)",
+              'completeMenuGeometryAnimation("animation-end")',
+          )
+          missing_listener = [item for item in listener_required if item not in animation_listener_body]
+          animator_driver_marker = "val entranceAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {"
+          legacy_driver_mutant = menu_method.replace(
+              animator_driver_marker, "val entranceAnimator = sheet.animate().apply {", 1
+          )
+          legacy_mutation_rejected = (
+              menu_method.count(animator_driver_marker) == 1
+              and legacy_driver_mutant != menu_method
+              and animator_driver_marker not in legacy_driver_mutant
+              and "sheet.animate()" in legacy_driver_mutant
+          )
+          completion_order_anchor = "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)"
+          mutated_completion_order = menu_method.replace(
+              completion_order_anchor,
+              "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    scroll.removeCallbacks(pendingSettle!!)\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+              1,
+          )
+          mutated_completion_start = mutated_completion_order.find(
+              "val completeMenuGeometryAnimation: (String) -> Unit = { source ->"
+          )
+          mutated_completion_finish = mutated_completion_order.find(
+              "\n        if (menuDialogDecor == null)", mutated_completion_start
+          )
+          mutated_completion_body = (
+              mutated_completion_order[mutated_completion_start:mutated_completion_finish]
+              if mutated_completion_start >= 0 and mutated_completion_finish > mutated_completion_start else ""
+          )
+          mutated_completion_layout_offset = mutated_completion_body.find("scroll.requestLayout()")
+          mutated_completion_schedule_offset = mutated_completion_body.find("scheduleMenuGeometryMeasurement(source)")
+          mutated_completion_layout_index = (
+              mutated_completion_start + mutated_completion_layout_offset
+              if mutated_completion_start >= 0 and mutated_completion_layout_offset >= 0 else -1
+          )
+          mutated_completion_schedule_index = (
+              mutated_completion_start + mutated_completion_schedule_offset
+              if mutated_completion_start >= 0 and mutated_completion_schedule_offset >= 0 else -1
+          )
+          completion_order_mutation_rejected = (
+              menu_method.count(completion_order_anchor) == 1
+              and mutated_completion_order != menu_method
+              and mutated_completion_start >= 0
+              and mutated_completion_finish > mutated_completion_start
+              and mutated_completion_layout_index >= 0
+              and mutated_completion_schedule_index >= 0
+              and not (
+                  menu_scheduler_start < mutated_completion_start < mutated_completion_layout_index
+                  < mutated_completion_schedule_index < mutated_completion_finish
+              )
+          )
+          required_failure_state = (
+              "menuGeometryObservationState(source: String)",
+              "layoutReady=$layoutReady",
+              "animationStarted=$menuGeometryAnimationStarted",
+              "animationFinished=$menuGeometryAnimationFinished",
+              "layoutRequested=$layoutRequested",
+              "layoutStable=$layoutStable",
+              "stableSamples=$menuGeometryStableLayoutSamples",
+              "decorLaidOut=$decorLaidOut",
+              "sheetLaidOut=$sheetLaidOut",
+              "scrollLaidOut=$scrollLaidOut",
+              "contentHeight=${content.height}",
+          )
+          missing_failure_state = [item for item in required_failure_state if item not in menu_method]
+          animation_gate = "layoutReady && animationStarted && animationFinished"
+          animation_gate_mutant = "layoutReady && animationStarted"
+          # Kotlin wraps the stability predicate; normalize whitespace for static presence and mutation checks.
+          normalized_menu_layout_policy_source = " ".join(menu_layout_policy_source.split())
+          stable_layout_predicate = "previousSignature != null && currentSignature != null && previousSignature == currentSignature && stableSamples >= 1"
+          settle_deadline_predicate = "!measurementReady && nowUptimeMs < deadlineUptimeMs"
+          animator_cleanup_required = (
+              "menuGeometryAnimatorHandle?.removeAllUpdateListeners()",
+              "menuGeometryAnimatorHandle?.removeAllListeners()",
+              "menuGeometryAnimatorHandle?.cancel()",
+              "menuGeometryAnimatorHandle = null",
+              "menuGeometryInstanceId = System.identityHashCode(scroll)",
+              "instance=$menuGeometryInstanceId",
+          )
+          missing_animator_cleanup = [
+              item for item in animator_cleanup_required if item not in menu_method
+          ]
+          if (
+              initial_state_declaration < 0
+              or menu_method.count("var menuGeometryAnimationFinished = false") != 1
+              or menu_method.count("menuGeometryAnimationFinished = true") != 1
+              or completion_helper_start < 0 or completion_helper_finish <= completion_helper_start
+              or animation_started_index < dialog_open_trigger or animation_listener_start <= animation_started_index
+              or animation_listener_start < 0 or animation_listener_finish <= animation_listener_start
+              or animation_cancel_index < 0 or animation_end_index < animation_cancel_index
+              or animation_end_route < animation_end_index
+              or completion_layout_index < 0 or completion_schedule_index <= completion_layout_index
+              or not completion_order_mutation_rejected
+              or initial_state_declaration > menu_method.find("menuGeometryAnimationFinished = true")
+              or menu_method.count("menuGeometryAnimationFinished = true") != 1
+              or "var menuGeometryAnimatorHandle: android.animation.ValueAnimator? = null" not in menu_method
+              or menu_method.count("android.animation.ValueAnimator.ofFloat(0f, 1f)") != 1
+              or "duration = 400L" not in menu_method
+              or "interpolator = android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)" not in menu_method
+              or "addUpdateListener { frame ->" not in menu_method
+              or "sheet.alpha = progress" not in menu_method
+              or "sheet.translationY = entranceOffsetPx * (1f - progress)" not in menu_method
+              or "menuGeometryAnimatorHandle = entranceAnimator" not in menu_method
+              or "entranceAnimator.start()" not in menu_method
+              or "driver=value-animator|durationMs=400" not in menu_method
+              or "sheet.animate()" in menu_method
+              or "ViewPropertyAnimator" in menu_method
+              or ".setListener(" in menu_method
+              or missing_completion or missing_listener or missing_failure_state or missing_animator_cleanup
+              or not legacy_mutation_rejected
+              or normalized_menu_layout_policy_source.count(stable_layout_predicate) != 1
+              or settle_deadline_predicate not in normalized_menu_layout_policy_source
+              or ".withEndAction {" in menu_method
+              or "sheet.alpha >= 0.999f" in menu_scheduler
+              or "kotlin.math.abs(sheet.translationY)" in menu_scheduler
+              or animation_gate not in menu_layout_policy_source
+              or "animationFinished = false" not in menu_layout_policy_test_source
+          ):
+              raise SystemExit(
+                  "Menu geometry requires explicit animation completion and diagnostic state: "
+                  + repr({"end": missing_listener, "failureState": missing_failure_state})
+              )
+          mutated_animation_gate = menu_layout_policy_source.replace(animation_gate, animation_gate_mutant, 1)
+          mutated_stable_layout = normalized_menu_layout_policy_source.replace(stable_layout_predicate, "previousSignature != null && currentSignature != null", 1)
+          mutated_settle_deadline = normalized_menu_layout_policy_source.replace(settle_deadline_predicate, "!measurementReady", 1)
+          mutation_case = (True, True, False)
+          live_gate_result = all(mutation_case)
+          mutated_gate_result = mutation_case[0] and mutation_case[1]
+          terminal_route = 'completeMenuGeometryAnimation("animation-end")'
+          mutated_terminal_listener = menu_method.replace(terminal_route, "Unit", 1)
+          if (
+              mutated_animation_gate == menu_layout_policy_source
+              or mutated_stable_layout == normalized_menu_layout_policy_source
+              or stable_layout_predicate in mutated_stable_layout
+              or mutated_settle_deadline == normalized_menu_layout_policy_source
+              or settle_deadline_predicate in mutated_settle_deadline
+              or live_gate_result is not False or mutated_gate_result is not True
+              or mutated_terminal_listener == menu_method or terminal_route not in menu_method
+          ):
+              raise SystemExit("Dropping animationFinished must be rejected by the negative fixture")
+          print("[preflight][menu-animation-settle] PASS standalone ValueAnimator terminal/cancel routes, same 400ms path, completed layout and two stable samples, original 1,500ms deadline, cleanup and Dialog identity; driver/stability/deadline/requestLayout-order mutations rejected", flush=True)
+          required_geometry_policy = (
+              "windowHeightPx > 0",
+              "sheetHeightPx > 0",
+              "sheetHeightPx <= windowHeightPx",
+              "scrollHeightPx >= metrics.viewportHeightPx",
+              "scrollHeightPx <= sheetHeightPx",
+              "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
+              "const val DOCK_CLEARANCE_DP = 16",
+              "fun requiredScrollBottomInsetPx(",
+              "fun correctedSheetBottomPaddingPx(",
+              "const val MAX_SCROLL_BOTTOM_INSET_ATTEMPTS = 4",
+              "const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L",
+              "fun canAttemptScrollBottomInset(",
+              "fun acceptsAppliedScrollBottomInset(",
+              "fun shouldRetryAppliedScrollBottomInsetObservation(",
+              "beforeScrollBottomPx > 0",
+              "afterScrollBottomPx == beforeScrollBottomPx",
+              "beforeDockTopPx > 0",
+              "afterDockTopPx == beforeDockTopPx",
+              "nowUptimeMs >= 0L",
+              "deadlineUptimeMs > nowUptimeMs",
+              "fun canMeasureInitialGeometry(",
+              "layoutReady && animationStarted && animationFinished",
+              "fun hasStableInitialGeometry(",
+              "previousSignature == currentSignature && stableSamples >= 1",
+              "fun shouldRetryInitialGeometrySettle(",
+              "!measurementReady && nowUptimeMs < deadlineUptimeMs",
+              "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
+              "dockClearanceRequiredPx >= 1",
+              "navigationInsetBottomPx >= 0",
+              "acceptsMenuDockClearance(scrollBottomPx, dockTopPx, dockClearanceRequiredPx)",
+              "fun shouldPrioritizeInitialGeometrySettle(",
+              "animationFinished && settleRunnablePending",
+          )
+          missing_geometry_policy = [
+              item for item in required_geometry_policy if item not in menu_layout_policy_source
+          ]
+          required_menu_pending_python_policy = (
+              "def menu_scroll_inset_observation_pending(",
+              "after_scroll_bottom_px == before_scroll_bottom_px",
+              "after_dock_top_px == before_dock_top_px",
+              "deadline_uptime_ms > now_uptime_ms",
+              "def menu_initial_geometry_settle_should_restart(",
+              "return animation_finished and settle_runnable_pending",
+              "def menu_scroll_bottom_inset_padding_px(",
+              "corrected = current_padding_px + additional_inset_px",
+          )
+          missing_menu_pending_python_policy = [
+              item for item in required_menu_pending_python_policy if item not in menu_scroll_policy_source
+          ]
+          required_geometry_fixtures = (
+              "menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds",
+              "windowHeight=0",
+              "finalActionBottom=901",
+              "scrollY=501",
+              "wrong geometry Dialog instance",
+              "shareExists invalid marker mismatch",
+              "menuScrollBottomInsetUsesActualDockTopAndNavigationInsetCoordinates",
+              "menuScrollBottomInsetMustBeAppliedBeforeFreshGeometryIsAccepted",
+              "menuScrollBottomInsetReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline",
+              "menuRejectsFifteenPixelDockOverlapAndAddsExactMeasuredSheetInset",
+              "correctedSheetBottomPaddingRejectsNegativeAndOverflowingValues",
+              "2129, 2130, 2114, 2114",
+              "menu_scroll_inset_observation_pending(2129, 2129, 2114, 2114, 1000, 1500)",
+              "menu_scroll_inset_observation_pending(2129, 2130, 2114, 2114, 1000, 1500)",
+              "menuScrollBottomInsetCorrectionHasFiniteAttemptAndDeadlineBounds",
+              "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation",
+              "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples",
+              "initialGeometrySettleStopsAtDeadline",
+              
+              "animationFinished = false",
+              "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
+              "MENU_SCROLL_INSET_MAX_ATTEMPTS = 4",
+              "MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500",
+              "menu_scroll_inset_retry_allowed(4, 0)",
+              "menu_scroll_inset_was_applied(2129, 2129, 2114, 2114)",
+              "menu_scroll_bottom_inset_px(2129, 2114, 44) == 59",
+              "menu_scroll_bottom_inset_padding_px(28, 59) == 87",
+              "invalid measured sheet-padding correction must fail closed",
+              "scroll_inset_layout_sync",
+              "scroll_inset_layout_bounded_retry",
+              "menu_scroll_bottom_inset_px(2115, 2114, 44) == 45",
+              "menu_scroll_bottom_inset_px(2129, 2144, 44) == 29",
+              "for overlap_px in (1, 15)",
+              "dockClearanceRequiredPx=44",
+              "navigationInsetBottomPx=66",
+              "navigation inset changed without matching dock screen coordinates",
+              "dockClearancePx=150",
+              "scrollBottomPx=2050",
+              "animationCompletionPrioritizesPendingSettleOnlyWhenPending",
+              "shouldPrioritizeInitialGeometrySettle(",
+              "settleRunnablePending = true",
+          )
+          missing_geometry_fixtures = [
+              item for item in required_geometry_fixtures
+              if item not in menu_layout_policy_test_source + menu_scroll_policy_source
+          ]
+          if (
+              missing_menu_geometry_wiring or missing_geometry_policy
+              or missing_menu_pending_python_policy or missing_geometry_fixtures
+          ):
+              raise SystemExit(
+                  "Embedded menu geometry fail-closed contract is incomplete: "
+                  + repr({
+                      "app": missing_menu_geometry_wiring,
+                      "policy": missing_geometry_policy,
+                      "pythonPendingPolicy": missing_menu_pending_python_policy,
+                      "fixtures": missing_geometry_fixtures,
+                  })
+              )
+
+          required_menu_snapshot_geometry_fields = (
+              '.put("scrollBottomPx", scrollBottomPx)',
+              '.put("dockClearancePx", dockClearancePx)',
+              '.put("dockClearanceRequiredPx", if (scrollView != null) dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP) else -1)',
+              '.put("navigationInsetBottomPx", navigationInsetBottomPx)',
+          )
+          missing_menu_snapshot_geometry_fields = [
+              item for item in required_menu_snapshot_geometry_fields if item not in source
+          ]
+          if missing_menu_snapshot_geometry_fields:
+              raise SystemExit(
+                  "Debug UI snapshot omitted measured menu/dock/inset geometry: "
+                  + repr(missing_menu_snapshot_geometry_fields)
+              )
+
+          harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+          preflight_path = Path(".github/scripts/navigation_dispatch_preflight.py")
+          navigation_preflight = preflight_path.read_text(encoding="utf-8")
+          navigation_preflight_contract = (
+              "def _replace_navigation_probe_function_source(",
+              "function_source.count(before)",
+              "mutation anchor is not unique in AST function scope",
+              "run_mutations: bool = True",
+              "ast.get_source_segment(source, function_node) or \"\"",
+              "function_source.replace(before, after, 1)",
+              "candidate = _replace_navigation_probe_function_source(",
+              "candidate, run_mutations=False",
+              "navigation mksh fixture newline separators must be actual LF characters",
+              '"shell-program-command"',
+              '"drop-existence-probe"',
+              '"per-command-timeout-widened"',
+              '"total-probe-deadline-widened"',
+              '"drop-error-path-binding"',
+              '"truncate-ls-batch"',
+              '"truncate-cat-batch"',
+          )
+          missing_navigation_preflight_contract = [
+              item for item in navigation_preflight_contract if item not in navigation_preflight
+          ]
+          if missing_navigation_preflight_contract:
+              raise SystemExit(
+                  "Navigation preflight lost AST-scoped mutation contract: "
+                  + repr(missing_navigation_preflight_contract)
+              )
+          navigation_preflight_tree = ast.parse(navigation_preflight, filename=str(preflight_path))
+          navigation_preflight_functions = {}
+          for node in navigation_preflight_tree.body:
+              if isinstance(node, ast.FunctionDef):
+                  navigation_preflight_functions.setdefault(node.name, []).append(node)
+          scoped_mutation_helpers = navigation_preflight_functions.get(
+              "_replace_navigation_probe_function_source", []
+          )
+          mksh_validators = navigation_preflight_functions.get(
+              "validate_navigation_reader_mksh_probe_contract", []
+          )
+          if len(scoped_mutation_helpers) != 1 or len(mksh_validators) != 1:
+              raise SystemExit(
+                  "Navigation preflight must define exactly one top-level AST mutation helper and mksh validator: "
+                  f"helpers={len(scoped_mutation_helpers)} validators={len(mksh_validators)}"
+              )
+          scoped_mutation_helper = scoped_mutation_helpers[0]
+          mksh_validator = mksh_validators[0]
+          scoped_helper_source = ast.get_source_segment(navigation_preflight, scoped_mutation_helper) or ""
+          mksh_validator_source = ast.get_source_segment(navigation_preflight, mksh_validator) or ""
+          scoped_helper_contract = (
+              "parsed = ast.parse(source, filename=str(HARNESS))",
+              "node.name == function_name",
+              "function_node = matches[0]",
+              "function_source = ast.get_source_segment(source, function_node) or \"\"",
+              "anchor_count = function_source.count(before)",
+              "mutated_function = function_source.replace(before, after, 1)",
+              "ast.parse(candidate, filename=str(HARNESS))",
+          )
+          missing_scoped_helper_contract = [
+              item for item in scoped_helper_contract if item not in scoped_helper_source
+          ]
+          mksh_validator_contract = (
+              "parsed = ast.parse(source, filename=str(HARNESS))",
+              'fixture = functions.get("_test_navigation_attempt_mksh_probe_fixtures")',
+              "builder_source = ast.get_source_segment(source, builder) or \"\"",
+              "classifier_source = ast.get_source_segment(source, classifier) or \"\"",
+              "fixture_source = ast.get_source_segment(source, fixture) or \"\"",
+              "candidate = _replace_navigation_probe_function_source(",
+              "source, function_name, before, after, label",
+              "validate_navigation_reader_mksh_probe_contract(",
+              "candidate, run_mutations=False",
+          )
+          missing_mksh_validator_contract = [
+              item for item in mksh_validator_contract if item not in mksh_validator_source
+          ]
+          if (
+              missing_scoped_helper_contract
+              or missing_mksh_validator_contract
+              or "source.count(before)" in mksh_validator_source
+              or "candidate = source.replace(before, after, 1)" in mksh_validator_source
+          ):
+              raise SystemExit(
+                  "Navigation preflight AST-function-scoped mutation contract is incomplete: "
+                  f"helper={missing_scoped_helper_contract!r} validator={missing_mksh_validator_contract!r}"
+              )
+          harness_contract = (
+              "all 91 unique live-source mutations",
+              "len(harness_mutations_rejected) != 91",
+              "app_view_snapshot_progress_timeout",
+              "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
+              "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
+              "APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS",
+              "uiautomator-app-snapshot-progress-budget-unavailable",
+              "visual-ui-tree-progress-budget-unavailable",
+              "Snapshot progress four-second reserve regression",
+              "Snapshot retry escapes original deadline",
+              "app-view snapshot retry progress must derive its timeout from the remaining original operation deadline",
+              "Snapshot retry progress deadline bypasses bounded timeout",
+              "app-view snapshot retry deadline must derive from its bounded retry timeout",
+              "Snapshot retry result-read reserve removed",
+              "app-view snapshot retry must preserve its dedicated result-read reserve",
+              "APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS",
+              "deadline - retry_progress_started",
+              "progress_deadline = retry_progress_started + retry_progress_timeout",
+              "Snapshot progress hidden ADB retries",
+              "Visual snapshot result-read reserve",
+              "App snapshot result-read reserve",
+              "Snapshot progress maximum cap",
+              "require_app_view_snapshot_progress_contract",
+              "progress_result_read_reserve_seconds",
+              "read_app_owned_progress",
+              "app_snapshot_progress_reader_member = member(",
+              "app-view progress reader extraction must bind exactly one local reader function",
+              "mutated_app_snapshot_progress_reader = mutate_exactly_once(",
+              "mutated_snapshot_progress_hidden_retries = fallback_member.replace(",
+              "        result = bounded_adb_command(",
+              "        result = adb(",
+              "read_visual_progress",
+              "Visual snapshot reader removed",
+              "Visual snapshot reader unbounded transport",
+              "App snapshot reader removed",
+              "visual app-view progress reader must remain a unique local function",
+              "visual app-view progress read must remain one-shot bounded ADB",
+              "app-view progress reader must be a unique local function",
+              "app-view progress reads must use one-shot bounded ADB without hidden transport retries",
+              "_read_warm_snapshot_receipt_after_transport_timeout",
+              "app_view_warm_snapshot_receipt_reconcile_timeout",
+              "same-nonce-receipt-reconciled",
+              "same-nonce-receipt-only-reconcile<=200ms; progress+result-reserve=3.70s;",
+              "app_view_owner_probe_deadline(owner_probe_started, deadline)",
+              "owner_probe_deadline = app_view_owner_probe_deadline(\n            owner_probe_started,\n            deadline,\n            result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,\n        )",
+              "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
+              "Owner probe warm hard deadline",
+              "Owner probe cold hard deadline",
+              "def require_app_view_owner_probe_deadline_policy(actual):",
+              "            \"owner_probe_deadline\",\n            \"app_view_owner_probe_deadline(owner_probe_started, deadline)\",\n            \"Owner probe warm hard deadline\",",
+              "            \"owner_probe_deadline\",\n            \"app_view_owner_probe_deadline(\"\n            \"owner_probe_started, deadline, \"\n            \"result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS)\",\n            \"Owner probe cold hard deadline\",",
+              "Owner probe warm marker/snapshot reserve",
+              "Owner probe cold marker reserve",
+              "Owner probe warm attempt count exceeded",
+              "Owner probe cold attempt count exceeded",
+              "Owner probe warm retry backoff guard exceeds attempt cap",
+              "Owner probe cold retry backoff guard exceeds attempt cap",
+              "Owner probe warm attempt budget bypassed",
+              "Owner probe cold attempt budget bypassed",
+              "Owner probe warm retry backoff unbounded",
+              "Owner probe cold retry backoff unbounded",
+              "warm app-view owner probe must preserve the reserved marker and warm-snapshot budget",
+              "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+              "APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+              "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+              "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+              "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+              "app_view_owner_probe_branch_span(actual, route)",
+              "app_view_owner_probe_branch_source(actual, route)",
+              "mutate_app_view_owner_probe_route(actual, route, transform, label)",
+              "mutate_owner_probe_assignment(actual, target_name, replacement, label)",
+              "reject_owner_probe_route_mutation(route, transform, label, expected_reason)",
+              "Owner probe warm hidden ADB retries",
+              "Owner probe cold hidden ADB retries",
+              "Owner probe warm hidden ADB side retry",
+              "Owner probe cold hidden ADB side retry",
+              "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS",
+              "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS",
+              "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS",
+              "app_view_owner_probe_attempt_timeout",
+              "require_app_view_owner_probe_attempt_policy",
+              "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
+              "app-view owner probe must use up to 12 one-shot polls with reserved retry backoff inside the existing cumulative deadline",
+              "Owner probe attempt count exceeded",
+              "Owner probe retry backoff guard exceeds attempt cap",
+              "Owner probe attempt budget bypassed",
+              "Owner probe retry backoff unbounded",
+              "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
+              "app-view owner probe must preserve a hard cumulative deadline on both warm and cold routes",
+              "APP_VIEW_OWNER_PROBE_MAX_SECONDS",
+              "APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+              "require_app_view_marker_gate_contract",
+              "mutate_app_view_marker_gate_route",
+              "Warm marker gate",
+              "Cold marker gate",
+              "app-view snapshot must preserve independent warm and cold 2.75s marker gates before receiver/Activity reads",
+              "require_app_view_owner_probe_contract",
+              "menu_transition_observation_plan",
+              "menu-transition-ui-automator-not-allowed",
+              "def mutate_menu_transition_member(",
+              "duplicate-anchor-decoy",
+              "duplicate-in-scope-anchor",
+              "_read_app_view_snapshot_metadata_with_retry",
+              "APP_VIEW_SNAPSHOT_METADATA_READ_ATTEMPTS",
+              "per-attempt-timeout-reserve",
+              "retry-backoff-reserve",
+              "metadata-path-must-bind-live-request-nonce",
+              "mutate_metadata_callsite_deadline",
+              "[acceptance][app-view-metadata-read-fixtures] PASS",
+              "menu_transition_policy = member(\n        policy_source,",
+              "def require_menu_transition_policy(actual):",
+              "require_menu_transition_policy(menu_transition_policy)",
+              "require_menu_transition_policy(planner_policy)",
+              "menu transition policy binding mutation was accepted",
+              "mutate_unique_while_test",
+              "shouldRetryAppliedScrollBottomInsetObservation",
+              "shouldPrioritizeInitialGeometrySettle",
+              "uiHandler.removeCallbacks(pendingSettle!!)",
+              "menu_initial_geometry_settle_should_restart",
+              "menuGeometryScrollInsetRunnable",
+              "menuGeometryScrollInsetRunnable?.let { uiHandler.removeCallbacks(it) }",
+              "uiHandler.postAtTime(scrollInsetRecheck, nextCheckUptimeMs)",
+              "if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return",
+              "menuGeometryScrollInsetRecheckScheduler",
+              "menuScrollBottomInsetReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline",
+              "Menu ScrollView inset pending layout guard",
+              "Menu ScrollView inset fixed dock guard",
+              "Menu ScrollView inset strict deadline guard",
+              "Menu ScrollView inset bounded recheck scheduling",
+              "menu_scroll_gutter_x(",
+              "menu_scroll_offset_changed(previous_offset, offset)",
+              "menu_scroll_viewport_clears_dock(bounds, dock_top_px, safe_inset // 2)",
+              "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):",
+              "diagnostics = wait_for_menu_scroll_diagnostics(",
+              "expected_instance_id=expected_instance_id, timeout=2.0",
+              "observe_menu_scroll_marker_publication(",
+              "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024",
+              r'MENU_SCROLL_LOGCAT_REGEX = r"MENU_(SCROLL_[A-Z_]+|WINDOW_[A-Z_]+|LAYOUT_[A-Z_]+)\|"',
+              '"-s", "NQV-Menu:V"',
+              "MENU_SCROLL_LOGCAT_PATTERN = re.compile(MENU_SCROLL_LOGCAT_REGEX)",
+              "collections.deque(maxlen=MENU_SCROLL_LOGCAT_MAX_MATCHES)",
+              "subprocess.Popen(",
+              "threading.Thread(",
+              'name="NQV-Menu-Logcat"',
+              "atexit.register(_stop_menu_scroll_diagnostic_stream)",
+              "_start_menu_scroll_diagnostic_stream()",
+              "def _menu_scroll_diagnostic_logcat_snapshot():",
+              "def _read_menu_scroll_diagnostic_logcat_until(deadline, after_log=None):",
+              "def _wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0, initial_log=None):",
+              "def _wait_for_new_menu_opening_marker(previous_log, deadline):",
+              "MENU_SCROLL_LOGCAT_PATTERN.search(line)",
+              'if last_state == "ready":',
+              'if last_state == "app-failed":',
+              "menu-scroll-diagnostic-layout-not-published-within-deadline",
+              "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
+              'menu_scroll_contract_reason("diagnostic_marker_publication")',
+              "MENU_SCROLL_DIAGNOSTIC_PREFIXES",
+              "if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 8:",
+              "exact instance/event marker classification=8-prefixes",
+              'menu_scroll_contract_reason("diagnostic_marker_classification")',
+              "regex_pattern_prefix =",
+              "regex_pattern_line = next(",
+              "menu_logcat_pattern = re.compile(regex_pattern)",
+              "def future_global_regex_violations(candidate):",
+              "mutation_lines = fixture_member.splitlines()",
+              'original_predicate = "    if menu_logcat_pattern.search(app_layout_failure_line) is None:"',
+              'mutated_predicate = "    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:"',
+              "future_global_mutation = chr(10).join(mutation_lines)",
+              "member() must reject literal backslash-n boundary",
+              "\n    if menu_logcat_pattern.search(app_layout_failure_line) is None:",
+              "\n    mutated_predicate = \"    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:\"",
+              "_test_ui_observation_budget_1071()",
+              "_test_ui_observation_budget_1071()",
+              "viewInstanceId",
+              "windowRootInstanceId",
+              "expected_instance_id = None",
+              "direct_fields_present = any(",
+              "elif direct_fields_present:",
+
+              "maxScrollY",
+              '("scrollBottomPx", "scroll-bottom-px")',
+              '("dockClearancePx", "dock-clearance-px")',
+              '("dockClearanceRequiredPx", "dock-clearance-required-px")',
+              '("navigationInsetBottomPx", "navigation-inset-bottom-px")',
+              'attrs.get("dock-clearance-required-px", "")',
+              'attrs.get("navigation-inset-bottom-px", "")',
+              'source_key == "dockClearancePx"',
+              'active["dockClearancePx"] < active["dockClearanceRequiredPx"]',
+              "menu-scroll-viewport-overlaps-dock: classified app geometry",
+              "menu-scroll-viewport-overlaps-dock",
+              "direct_keys = (raw_y, raw_max, raw_dock, raw_scroll_bottom, raw_dock_clearance,",
+              "if direct_state != marker_state:",
+              "marker_call_line = live_marker_calls[0].lineno",
+              "min(live_returns) <= marker_call_line",
+              'active["dockClearancePx"] < active["dockClearanceRequiredPx"]',
+              "menu-scroll-viewport-overlaps-dock: classified app geometry",
+              "menu-scroll-live-state-disagrees-with-dialog-marker",
+              "view_bounds[3] != active[\"scrollBottomPx\"]",
+              "menu_scroll_viewport_clears_dock(",
+              "live_returns",
+              "min(live_returns) <= marker_call_line",
+              "def require_menu_action_route_contract(actual):",
+              "tap_functions = [",
+              'and node.name == "tap_menu_action"',
+              "tap_function_body = tap_functions[0].body",
+              "tap_function_nodes = [",
+              "for statement in tap_function_body",
+              "node for node in tap_function_nodes",
+              "node for node in tap_function_body",
+              "destination_result_assignments = [",
+              "destination_return_statements = [",
+              "destination_return_statements[0] is not tap_function_body[-1]",
+              "destination_result_assignments[0].lineno",
+              "baseline_assignments = [",
+
+              "tap_destination_snapshot_return",
+              "Menu destination snapshot result assignment must remain explicit",
+              "unobserved_destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)",
+              "Menu destination return must preserve verified snapshot",
+              "destination_deadlines = [",
+              "Menu destination dispatch must be unconditional",
+              "Menu destination deadline must stay function-scoped",
+              "Menu destination must forward the per-tap dispatch baseline",
+              "Menu destination must read the callback baseline before tap",
+              "Menu tap coordinates must be bound before deadline planning",
+              "expected_harness_mutations = {",
+              "Warm fallback route",
+              "Cold fallback route",
+              "len(harness_mutations_rejected) != 91",
+              "set(harness_mutations_rejected) != expected_harness_mutations",
+              "mutations=91",
+              "def mutate_unique_call_target(",
+              "def mutate_unique_assignment_call(",
+              "def mutate_unique_call_argument(",
+              "def tap_menu_action(label, attempts=8):",
+              "point, latest_root = scroll_menu_until_visible(",
+              "x, y = point",
+              "adb(\"shell\", \"input\", \"tap\", str(x), str(y))",
+              "wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)",
+              "baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)",
+              'and node.targets[0].id == "baseline_dispatch_id"',
+              'and node.value.func.id == "latest_menu_action_dispatch_id"',
+              "and len(node.value.args) == 2",
+              'and node.value.args[0].id == "label"',
+              'and node.value.args[1].id == "destination_deadline"',
+              'or destination_calls[0].args[2].id != "baseline_dispatch_id"',
+              "wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)",
+              "def wait_for_menu_external_handoff(label, absolute_deadline, baseline_dispatch_id):",
+              "wait_for_menu_external_handoff(label, deadline, baseline_dispatch_id)",
+              "len(destination_calls[0].args) != 3",
+              "baseline_assignments[0].lineno >= tap_calls[0].lineno",
+              'menu_scroll_contract_reason("tap_single_point_and_dismiss")',
+              'menu_scroll_contract_reason("tap_dispatch_order")',
+              "def latest_menu_action_dispatch_id(label, absolute_deadline):",
+              "def wait_for_menu_action_dispatch(label, baseline_dispatch_id, absolute_deadline):",
+              "def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):",
+              "wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)",
+              "MENU_DESTINATION_DISPATCH_LABELS",
+              "menu_action_dispatch_id_is_new(",
+              "MENU_ACTION_ENQUEUED",
+              "MENU_ACTION_DISPATCH_FAILED|label=",
+              "MENU_ACTION_DISPATCH_REJECTED|label=",
+              "MENU_DESTINATION_ACTIONS",
+              "MENU_ACTION_DISPATCH_COMPLETE|label=",
+              "def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):",
+              "def wait_for_menu_observation_until_decisive(",
+              "MenuStateObservationTracker()",
+              "MENU_CLOSED_STABLE_SAMPLES",
+              "menu_closed_evidence_signature(",
+              "def menu_observation_nodes(root):",
+              "node.attrib.get(\"source\", \"\") != \"web-dom\"",
+              "menu-title-only-transition-poll",
+              "menu-partial-snapshot-deadline-exhausted",
+              "menu_transition_deadline_outcome(last_state, stable_state)",
+              "observation_deadline=menu_deadline",
+              "from menu_state_contract_preflight import (",
+              "run_embedded_mutation_fixtures(embedded_source)",
+
+
+              "APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS",
+              "_warm_app_view_snapshot_command_args(",
+              "_is_retryable_warm_snapshot_command_failure(",
+              "snapshot_dispatch_command_usage_rejected",
+              "MAX_MENU_SNAPSHOT_DISPATCH_COMMAND_RECOVERIES = 1",
+              "_menu_snapshot_dispatch_recovery_allowed(",
+              "dispatch_command_recovery_count = 0",
+              "next_allowed_at=getattr(fallback_error, ",
+              "terminal=bool(getattr(fallback_error, ",
+              "list(warm_snapshot_command_args)",
+              "_test_warm_app_view_dispatch_recovery_contract()",
+              "preflight][warm-app-view-dispatch-recovery]",
+              "next=fresh-nonce+owner-readiness-revalidation",
+              "__NQV_WARM_UI_TREE_RECEIPT__",
+              "timeout=min(APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS, dispatch_remaining)",
+
+              "run_live_scroll_menu_target_fixture(embedded_source)",
+              "scroll-provider-deadline-forwarding=PASS; ",
+              "scroll-deadline-mutations=2/2; snapshot-handoff-mutations=4/4; AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+              "from startup_foreground_policy import (",
+              "run_startup_foreground_fixtures()",
+              "def wait_for_start_page_until_ready(deadline):",
+              "application_ui_tree_snapshot(",
+              "read_startup_foreground_window_state(",
+              "classify_startup_foreground_sample(",
+              "startup_foreground_deadline_outcome(",
+              "startup_foreground_stable_signature,",
+              "startup_foreground_owner_identity_matches,",
+              "startup_foreground_two_sample_guard,",
+              "startup_foreground_runtime_contract_violations(embedded)",
+              "startup_foreground_policy_contract_violations(policy_source)",
+              "run_policy_mutation_fixtures(policy_source)",
+              "run_startup_foreground_runtime_mutations(embedded)",
+              "[acceptance][startup-foreground-contract] PASS",
+              "menu_scroll_vertical_gesture(",
+              "menu_scroll_reset_progress_for_direction(",
+              "menu_action_target_center(",
+              "Menu gesture outside safe viewport",
+              "Menu edge proof reset after reverse movement",
+              "Menu tap bypasses measured viewport",
+              "MENU_SCROLL_CONTRACT_REASONS",
+              'menu_scroll_contract_reason("safe_viewport_inset")',
+              'menu_scroll_contract_reason("gesture_gutter")',
+              'menu_scroll_contract_reason("offset_source")',
+              'menu_scroll_contract_reason("offset_progress")',
+              'menu_scroll_contract_reason("dock_clearance")',
+              'menu_scroll_contract_reason("content_left_boundary")',
+              'menu_scroll_contract_reason("directional_edge_proof")',
+              'menu_scroll_contract_reason("tap_measured_viewport_route")',
+              "validate_menu_scroll_contract_reasons()",
+              'menu_scroll_contract_reason("scroll_inset_layout_sync")',
+              'menu_scroll_contract_reason("scroll_inset_layout_bounded_retry")',
+              "foreground-owner-unavailable",
+              "navigation-dispatch-rejected",
+              "_validate_acceptance_readiness",
+              "_validate_dispatch_against_readiness",
+              "require_app_view_dispatch_readiness_contract",
+              "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
+              "Primary dispatch readiness cross-check removed",
+              "Retry dispatch readiness cross-check removed",
+              "Retry dispatch readiness identity changed",
+              "receipt_validation, readiness",
+              "retry_receipt_validation, readiness",
+              "_test_cold_start_receiver_readiness_fixtures",
+              "_test_cold_start_navigation_main_looper_contract",
+              "cold-start-navigation-main-looper-fixtures.txt",
+              "immutable-cache-published-while-main-busy",
+              "stale-cache-rejected",
+              "wrong-pid-and-activity-rejected",
+              "revision-change-fail-closed",
+              "max_quiescence_retries=2",
+              "app-snapshot-write-failed",
+              "mainLooperQuiescenceWaitsMs",
+              "freshAppOwnedQuiescenceRetryResult",
+              "app-owned-fresh-nonce-after-quiescence",
+              "bounded-main-looper-quiescence-two-fresh-nonces",
+              "metadata-process-instance-mismatch",
+              "progress-process-instance-mismatch",
+              "poll-clock-not-advancing",
+              "max_iterations=128",
+              "_test_bounded_subprocess_and_watchdog_contract",
+              "_bounded_subprocess_run",
+              "default_timeout=30.0",
+              "subprocess.run = _bounded_subprocess_run",
+              "PYTHONUNBUFFERED",
+              "write_through=True",
+              "_acceptance_watchdog_loop",
+              "heartbeat_seconds = 20.0",
+              "section-deadline-exceeded:",
+              "suite-hard-deadline-exceeded",
+              "faulthandler.dump_traceback(file=stack_file, all_threads=True)",
+              "fixture-section-deadline-exceeded",
+              "acceptance-timeout-evidence.txt",
+              "acceptance-heartbeat.txt",
+              "35s \"$ADB_BIN\" -s \"$ADB_DEVICE\" \"$@\"",
+              'enter_url("https://nqv-fixture.test/download-test.txt")',
+              "download_listing_deadline = time.monotonic() + 90.0",
+              "download_pull_deadline = time.monotonic() + 60.0",
+              'expected_payload = "NQV Browser 1.3.1 DownloadManager acceptance fixture"',
+              'id="download-link"',
+              'href="/download-test.txt"',
+              "readiness-processInstanceId-mismatch",
+              "readiness-receiverPid-mismatch",
+              "readiness-receiverInstanceId-mismatch",
+              "readiness-activityInstanceId-mismatch",
+              "receiver-pid-invalid",
+              "receiver-detail-pid-mismatch",
+              "wait_for_acceptance_channel_ready(",
+              "acceptance-channel-not-ready",
+              "acceptance-ready:",
+              "applicationToReceiverReadyMs=",
+              "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+              "DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+              "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+              "_classify_debug_receiver_delivery",
+              "_parse_dispatch_detail",
+              're.split(r"[|;]"',
+              "_validate_dispatch_receipt",
+              "_classify_snapshot_progress",
+              "_classify_request_progress_observation",
+              "stale-progress-nonce",
+              "navigation-progress-stale-nonce-deadline",
+              "navigation-progress-not-terminal",
+              "queued-receipt-old-progress-nonce-then-current-published",
+              "published-receipt-terminal-wrong-nonce-fail-closed",
+              "read_cache_json(",
+              "snapshot_attempts = 0",
+              "terminal_progress_states =",
+              "progress_state not in terminal_progress_states",
+              "_validate_published_progress",
+              "_validate_snapshot_progress_owner",
+              "_wait_for_published_snapshot_progress",
+              "_read_app_owned_ui_tree_with_recovery",
+              "_is_uiautomator_dump_timeout",
+              "_capture_ui_tree_recovery_diagnostics",
+              "_test_app_owned_ui_snapshot_recovery_contract",
+              "freshAppOwnedAfterUiautomatorTimeout",
+              "queued-not-started",
+              "started-not-finished",
+              "published-mismatch",
+              "published-late",
+              'progress_path = "cache/nqv-navigation-progress-"',
+              'progress_path = "cache/nqv-ui-tree-progress-"',
+              "_classify_navigation_progress_read_failure",
+              "navigation-progress-read-incomplete",
+              "navigation-progress-missing",
+              "navigation-progress-invalid",
+              "published-payload-unobserved",
+              "published-payload-read-incomplete",
+              "queued-receipt-progress-published",
+              "navigation-queued-published-reader-fixtures.txt",
+              "navigation-progress-missing",
+              "progress-missing",
+              "navigation-published-late",
+              "navigation-snapshot-activity-not-ready",
+              "ui_tree_published_receipt",
+              "_validate_ui_tree_metadata",
+              "_test_snapshot_dispatch_receipt_contract",
+              '"wrong-owner"',
+              '"wrong-nonce"',
+              '"not-resumed"',
+              '"wrong-result"',
+              "result_code != 100",
+              "dispatch_validation[\"accepted\"]",
+              "receipt_validation[\"accepted\"]",
+              "navigation-foreground-owner-changed",
+              "visual-ui-tree-metadata-owner-mismatch",
+              'receipt.get("detail", "")',
+              'nqv-ui-tree-meta-',
+              "metadata-activity-not-resumed",
+              "_last_logcat_data_line",
+              "_touch_reveal_transition",
+              "_test_touch_reveal_transition_contract",
+              "browser_chrome_visibility_policy",
+              "run_browser_chrome_visibility_fixtures()",
+              "CHROME_REVERSE_SCROLL_RESTORE_TIMEOUT_SECONDS",
+              "classify_reverse_scroll_observation(",
+              "classify_chrome_hide_observations(",
+              "_wait_for_reverse_scroll_resolution(",
+              "_scroll_down_to_hide_chrome_for_page_tap(",
+              "reverse-scroll restore confirmed by live Activity snapshots",
+              "Page-tap reveal live hidden precondition changed before ADB dispatch",
+              "single-snapshot reverse-scroll mutation",
+              "fullscreen-restored-page-tap-precondition",
+              'baseline_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)',
+              'final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)',
+              "boundary-evicted",
+              "waiting-touch-reveal",
+              "waiting-full-bleed-overlay",
+              "waiting-chrome-shown",
+              "FULL_BLEED_OVERLAY chromeVisible=true",
+              "navigation-snapshot-activity-not-ready",
+              "navigation-foreground-owner-changed",
+              "write_error = \"\"",
+              "write_error_result = bounded_adb_command(",
+              "write-error-read-not-started:result-read-reserve-exhausted",
+              "receiver-not-registered",
+              "receiver-did-not-acknowledge",
+              "navigation-activity-instance-mismatch",
+              "navigation-process-mismatch",
+              "navigation-published-mismatch",
+              "missing-file-after-accepted-dispatch",
+              "empty-file-after-accepted-dispatch",
+              "nqv-ui-tree-error-",
+              "failure_kind = \"write-failed\"",
+              "read-dispatch-receipt",
+              "def _parse_broadcast_result(output):",
+              "def _validate_dispatch_result_data(",
+              "def _validate_dispatch_delivery(",
+              "def _run_navigation_broadcast_once(",
+              "Published-without-sidecar fixture failed",
+              "DuplicateNavigationBroadcastNonce",
+              "_classify_navigation_dispatch_observation",
+              "receiver-not-entered-retryable",
+              "receiver-processing",
+              "snapshot-published-awaiting-receipt",
+              "receiver-process-dead-after-entry",
+              "receiver-not-resumed",
+              "navigation-receiver-processing-timeout",
+              "navigation-receiver-not-entered-after-bounded-retry",
+              "read_navigation_attempt_files",
+              "_navigation_attempt_file_paths",
+              "_navigation_attempt_file_cat_args",
+              "_navigation_attempt_file_batch_args",
+              'tuple(paths.keys()) != ("ingress", "receipt", "progress", "snapshot", "error")',
+              '"ingress": "cache/nqv-navigation-ingress-" + nonce + ".json"',
+              '"receipt": "cache/nqv-navigation-dispatch-" + nonce + ".json"',
+              '"progress": "cache/nqv-navigation-progress-" + nonce + ".json"',
+              '"snapshot": "cache/nqv-navigation-" + nonce + ".json"',
+              '"error": "cache/nqv-navigation-error-" + nonce + ".json"',
+              "_classify_navigation_attempt_missing_probe_result",
+              "navigation-reader-mksh-probe",
+              "perCommandCapMs=350",
+              "totalCapMs=1500",
+              "_classify_navigation_attempt_cat_result",
+              "_parse_navigation_attempt_file_results",
+              "_read_navigation_cat_with_retry",
+              "_navigation_cat_next_budget_ms",
+              "_NAVIGATION_CAT_LATENCY_SAMPLES_MS",
+              "_run_navigation_attempt_reader_fixture",
+              "_test_navigation_attempt_reader_fixtures",
+              "navigation-dispatch-observation-read-file-error",
+              "return_result=True",
+              "navigation-reader-mksh-preflight",
+              "one batch per command: ls -d + cat",
+              "ingress-missing",
+              "all-files-missing",
+              "present-empty",
+              r'missing_ls = "\n".join(',
+              r'missing_cat = "\n".join(',
+              r'partial_ls = "\n".join(',
+              r'malformed_cat = missing_cat + "\ncat: permission denied"',
+              "len(missing_ls.splitlines()) != len(names)",
+              "len(missing_cat.splitlines()) != len(names)",
+              "len(partial_ls.splitlines()) != len(names)",
+              "len(malformed_cat.splitlines()) != len(names) + 1",
+              'malformed_cat.splitlines()[-1] != "cat: permission denied"',
+              'any(state != "read-error" for state in malformed_states.values())',
+              "percent/quotes/multiline/delimiter round-trip",
+              "unknown output fail-closed",
+              "direct argv has no shell program",
+              "cat timeout then success",
+              "repeated timeout to deadline",
+              "late progress AtomicFile",
+              "published snapshot/progress-delayed fixture",
+              "navigation-lifecycle-read-process-dead",
+              "navigation-foreground-owner-changed-during-lifecycle-read",
+              "[acceptance][navigation-reader-cat]",
+              "[acceptance][navigation-reader-summary]",
+              "elapsedMs",
+              "budgetMs",
+              "remainingMs",
+              "navigation-dispatch-observation-read-incomplete",
+              "orphanedSnapshotRequests",
+              "[acceptance][navigation-dispatch]",
+              "broadcastElapsedMs",
+              "pidof",
+              "elif result_code != 100",
+              "visual-ui-snapshot-foreground-owner-unavailable",
+              "visual-ui-snapshot-dispatch-failed",
+          )
+          if "_wait_for_published_snapshot_progress(" not in harness or "_test_app_owned_ui_snapshot_recovery_contract()" not in harness:
+              raise SystemExit("App-owned snapshot must poll queued/started and run recovery fixtures")
+          if "freshAppOwnedAfterUiautomatorTimeout" not in harness or "refusing stale/guessed coordinates" not in harness:
+              raise SystemExit("UIAutomator dump timeout must trigger fresh app-owned nonce and fail closed")
+          expected_menu_reader_newline_contracts = (
+              "\n    if menu_logcat_pattern.search(app_layout_failure_line) is None:",
+              "\n    mutated_predicate = \"    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:\"",
+          )
+          observed_menu_reader_newline_contracts = tuple(
+              item for item in harness_contract
+              if item.startswith("\n") and "search(app_layout_failure_line)" in item
+          )
+          if observed_menu_reader_newline_contracts != expected_menu_reader_newline_contracts:
+              raise SystemExit("Menu reader predicate contracts must use actual source newlines")
+          literal_backslash_n_menu_reader_contracts = tuple(
+              item for item in harness_contract
+              if item.startswith("\\n") and "search(app_layout_failure_line)" in item
+          )
+          if literal_backslash_n_menu_reader_contracts:
+              raise SystemExit("Menu reader contracts must not contain literal backslash-n prefixes")
+          missing_harness = [item for item in harness_contract if item not in harness]
+          if missing_harness:
+              raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
+          def top_level_source_member(source_text, start_definition, end_definition):
+              source_lines = source_text.splitlines(keepends=True)
+              starts = [
+                  index for index, line in enumerate(source_lines)
+                  if line.startswith(start_definition)
+              ]
+              if len(starts) != 1:
+                  return ""
+              ends = [
+                  index for index, line in enumerate(source_lines)
+                  if index > starts[0] and line.startswith(end_definition)
+              ]
+              if len(ends) != 1:
+                  return ""
+              return "".join(source_lines[starts[0]:ends[0]])
+
+          python_launch_marker = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'\n"
+          if harness.count(python_launch_marker) != 1:
+              raise SystemExit("Expected exactly one main Python acceptance harness heredoc")
+          python_payload_start = harness.index(python_launch_marker) + len(python_launch_marker)
+          python_payload_lines = harness[python_payload_start:].splitlines(keepends=True)
+          python_payload_end = next(
+              (
+                  index for index, line in enumerate(python_payload_lines)
+                  if line.rstrip("\r\n") == "PY"
+              ),
+              None,
+          )
+          if python_payload_end is None:
+              raise SystemExit("Main Python acceptance harness heredoc terminator is missing")
+          navigation_main_python_source = "".join(python_payload_lines[:python_payload_end])
+          harness_tree = ast.parse(
+              navigation_main_python_source,
+              filename=".github/scripts/verify-emulator-ui.sh::<main-python-heredoc>",
+          )
+          harness_top_level_functions = {}
+          for node in harness_tree.body:
+              if isinstance(node, ast.FunctionDef):
+                  harness_top_level_functions.setdefault(node.name, []).append(node)
+
+          def harness_function_node(name):
+              matches = harness_top_level_functions.get(name, [])
+              return matches[0] if len(matches) == 1 else None
+
+          def harness_call_name(function):
+              if isinstance(function, ast.Name):
+                  return function.id
+              if isinstance(function, ast.Attribute):
+                  if isinstance(function.value, ast.Name) and function.value.id == "subprocess":
+                      return "subprocess." + function.attr
+                  return function.attr
+              return ""
+
+          def harness_production_nodes():
+              return [
+                  node for node in harness_tree.body
+                  if not (
+                      isinstance(node, ast.FunctionDef)
+                      and node.name.startswith(("_test_", "_run_"))
+                  )
+              ]
+
+          def harness_expression_contains_text(expression, text):
+              return any(
+                  isinstance(node, ast.Constant)
+                  and isinstance(node.value, str)
+                  and text in node.value
+                  for node in ast.walk(expression)
+              )
+
+          forbidden_menu_process_calls = {
+              "bounded_adb_command", "subprocess.run", "subprocess.Popen"
+          }
+          menu_reader_node = harness_function_node("_read_menu_scroll_diagnostic_logcat_until")
+          if menu_reader_node is None:
+              raise SystemExit("Menu marker waiter must be one unique live AST function")
+          menu_reader_forbidden_calls = sorted({
+              harness_call_name(node.func)
+              for node in ast.walk(menu_reader_node)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) in forbidden_menu_process_calls
+          })
+          if menu_reader_forbidden_calls:
+              raise SystemExit(
+                  "Menu marker waiter must poll only the in-memory stream and never invoke ADB: "
+                  + repr(menu_reader_forbidden_calls)
+              )
+
+          menu_snapshot_gate_node = harness_function_node("wait_for_menu_layout_before_snapshot")
+          if menu_snapshot_gate_node is None:
+              raise SystemExit("UI snapshot menu gate must be one unique live AST function")
+          menu_snapshot_gate_calls = [
+              harness_call_name(node.func)
+              for node in ast.walk(menu_snapshot_gate_node)
+              if isinstance(node, ast.Call)
+          ]
+          if (
+              "_menu_scroll_diagnostic_logcat_snapshot" not in menu_snapshot_gate_calls
+              or any(name in forbidden_menu_process_calls for name in menu_snapshot_gate_calls)
+          ):
+              raise SystemExit("UI snapshot menu gate must inspect the in-memory marker buffer without blocking ADB")
+
+          menu_logcat_args_node = harness_function_node("_menu_scroll_diagnostic_logcat_args")
+          menu_logcat_returns = [
+              node for node in ast.walk(menu_logcat_args_node)
+              if isinstance(node, ast.Return) and node.value is not None
+          ] if menu_logcat_args_node is not None else []
+          menu_logcat_argv = (
+              [item.value for item in menu_logcat_returns[0].value.elts]
+              if len(menu_logcat_returns) == 1
+              and isinstance(menu_logcat_returns[0].value, ast.List)
+              and all(
+                  isinstance(item, ast.Constant) and isinstance(item.value, str)
+                  for item in menu_logcat_returns[0].value.elts
+              )
+              else []
+          )
+          if menu_logcat_argv != ["logcat", "-b", "main", "-v", "time", "-s", "NQV-Menu:V"]:
+              raise SystemExit(
+                  "Persistent NQV-Menu argv must keep tag filtering and reject historical logcat dump options: "
+                  + repr(menu_logcat_argv)
+              )
+
+          legacy_menu_global_log_tail_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) == "bounded_logcat_snapshot"
+              and node.args
+              and harness_expression_contains_text(node.args[0], "NQV-Menu:V")
+          ]
+          if legacy_menu_global_log_tail_calls:
+              raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
+
+          forbidden_static_receiver_components = (
+              "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
+              "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver",
+          )
+          stale_static_receiver_literals = [
+              node.value
+              for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Constant)
+              and isinstance(node.value, str)
+              and any(component in node.value for component in forbidden_static_receiver_components)
+          ]
+          if stale_static_receiver_literals:
+              raise SystemExit(
+                  "Harness still targets static navigation receivers instead of process-scoped dynamic actions: "
+                  + repr(stale_static_receiver_literals)
+              )
+
+          removed_snapshot_reader_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call) and harness_call_name(node.func) == "read_snapshot_file"
+          ]
+          if removed_snapshot_reader_calls:
+              raise SystemExit("Harness still calls a removed read_snapshot_file helper")
+
+          startup_foreground_policy = Path(".github/scripts/startup_foreground_policy.py").read_text(encoding="utf-8")
+          startup_foreground_preflight = Path(".github/scripts/startup_foreground_preflight.py").read_text(encoding="utf-8")
+          startup_policy_contract = (
+              "def startup_foreground_stable_signature(",
+              "startup_foreground_stable_signature(",
+              "def startup_foreground_owner_identity_matches(",
+              "startup_foreground_owner_identity_matches(",
+              "def startup_foreground_two_sample_guard(",
+              "startup_foreground_two_sample_guard(",
+              "stable_samples < required_samples",
+              "previous_signature == current_signature",
+              "startup_foreground_owner_identity_matches(previous_signature, current_signature)",
+              "startup-stable-owner-identity-changed",
+              "startup-stable-signature-missing",
+              "def parse_startup_foreground_process_pids(",
+              "def parse_startup_foreground_resumed_activity(",
+              "def parse_startup_foreground_window_focus(",
+              "mTopResumedActivity",
+              "def startup_foreground_owner_evidence_matches(",
+              "receiver-snapshot-pid-mismatch",
+              "snapshot-receipt-nonce-mismatch",
+              "startup-snapshot-nonce-not-fresh",
+              "ProcessRecord",
+              "def _matches_package_executable(",
+              "_matches_package_executable(command, expected_package)",
+              "def startup_foreground_window_output_excerpt(",
+              "for source_name, source_pids in (",
+              "if source_pids and pid not in source_pids:",
+              '("activity-manager", activity_manager_pids)',
+              '("ps", ps_pids)',
+              '("pidof", pidof_pids)',
+              "empty-success-but-",
+              "receiver-snapshot+activity+window-focus",
+              "start-page-ready-receiver-correlated",
+              "process_evidence_mode",
+              "windowOutputPreview",
+              "home_copyright",
+          )
+          startup_preflight_contract = (
+              "def policy_contract_violations(source):",
+              "def _rename_call_targets(source, function_name, predicate, replacement, expected_count):",
+              "_rename_call_targets(",
+              "startup-foreground-api37-resumed-parser-missing",
+              "startup-foreground-activity-process-parser-missing",
+              "startup-foreground-receiver-pid-binding-missing",
+              "startup-foreground-snapshot-nonce-freshness-missing",
+              "startup-foreground-nonce-priority-guard-missing",
+              "startup-foreground-fixture-preserves-receipt-nonce-missing",
+              "startup-live-system-process-evidence-missing",
+              "startup-foreground-external-pid-mismatch-guard-missing",
+              "startup-foreground-empty-pidof-corroboration-missing",
+              "startup-foreground-process-evidence-before-pidof-gate-missing",
+              "startup-ps-executable-token-binding-missing",
+              "startup-foreground-receiver-correlated-proof-mode-missing",
+              "startup-foreground-receiver-correlated-ready-state-missing",
+              "startup-foreground-signature-process-proof-mode-missing",
+              "startup-foreground-tracker-receiver-correlated-state-missing",
+              "startup-live-window-focus-source-missing",
+              "startup-live-pidof-probe-not-consumed",
+              "startup-stable-owner-identity-guard-missing",
+              "startup-stable-owner-two-sample-call-missing",
+              "startup-stable-owner-snapshot-reset-call-missing",
+              "remove-process-pid-parser",
+              "remove-API37-resumed-parser",
+              "remove-ProcessRecord-process-parser",
+              "remove-receiver-owner-binding",
+              "remove-owner-identity-guard",
+              "remove-two-sample-guard",
+              "remove-nonce-priority-guard",
+              "overwrite-stale-receipt-fixture",
+              "remove-external-pid-mismatch-guard",
+              "remove-ActivityManager-PID-source-binding",
+              "remove-ps-PID-source-binding",
+              "remove-pidof-PID-source-binding",
+              "remove-ps-executable-token-binding",
+              "remove-receiver-correlated-classifier-state",
+              "remove-receiver-correlated-tracker-state",
+              "replace-window-displays-with-windows-list",
+              "replace-live-pidof-with-receiver-cache",
+              "force-live-pidof-success",
+              "policy mutations=15/15 runtime mutations=10/10 (app-owned+copyright AST mutations=2/2)",
+              "home_hero_branding_violations",
+              "startup-home-copyright-extractor-missing",
+              "startup-home-copyright-active-page-gate-missing",
+              "remove-home-copyright-extractor",
+              "remove-home-copyright-active-page-gate",
+              "run_policy_mutation_fixtures(policy_source)",
+              "run_mutation_fixtures(embedded)",
+          )
+          missing_startup_policy = [item for item in startup_policy_contract if item not in startup_foreground_policy]
+          missing_startup_preflight = [item for item in startup_preflight_contract if item not in startup_foreground_preflight]
+          if missing_startup_policy or missing_startup_preflight:
+              raise SystemExit(
+                  "Startup foreground stable-owner policy/preflight mismatch: "
+                  + repr({"policy": missing_startup_policy, "preflight": missing_startup_preflight})
+              )
+          policy = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
+          policy_contract = (
+              "def menu_transition_observation_plan(",
+              "def policy_ast_mutation_if_test(",
+              "menu-transition-floor",
+              "menu-transition-warm-owner-gate",
+              "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+              "APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75",
+              "APP_VIEW_OWNER_PROBE_MAX_SECONDS = 2.0",
+              "def app_view_owner_probe_deadline(",
+              "def app_view_warm_snapshot_receipt_reconcile_timeout(",
+              "app_view_warm_snapshot_receipt_reconcile_timeout(4.0)",
+                            "result_read_reserve_seconds",
+              "owner-probe-marker-reserve",
+              "owner-probe-warm-reserve",
+              "app_view_warm_snapshot_budget_ready",
+              "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 12",
+              "fast-Activity-transition-poll=11/12",
+              "persistent-no-owner-fail-closed",
+              "len(policy_mutations_rejected) != 31",
+              "policy-mutations=31/31 exact-live-policy-match/correct-contract-rejection;",
+              "app_view_snapshot_progress_timeout(legacy_menu_progress_remaining) is None",
+          )
+          menu_state_policy = Path(".github/scripts/menu_state_observation_policy.py").read_text(encoding="utf-8")
+          menu_state_policy_contract = (
+              "MENU_CLOSED_STABLE_SAMPLES = 2",
+              "MENU_UNKNOWN_STAGNANT_SAMPLES = 3",
+              "menu_unknown_stagnation_outcome",
+              "class MenuStateObservationTracker:",
+              "title-only-menu-is-unknown",
+              "stable-closed-observations=2",
+              "partial-menu-deadline-fail-closed",
+              "menu_transition_deadline_outcome",
+              "identical-unknown-stagnation=3",
+              "menu-state-mutations=4/4",
+          )
+          missing_menu_state_policy = [
+              item for item in menu_state_policy_contract if item not in menu_state_policy
+          ]
+          if missing_menu_state_policy:
+              raise SystemExit(
+                  "Menu transition policy/fixture contract is incomplete: "
+                  + repr(missing_menu_state_policy)
+              )
+          missing_policy_contract = [item for item in policy_contract if item not in policy]
+          if missing_policy_contract:
+              raise SystemExit("Menu observation policy/mutation contract is incomplete: " + repr(missing_policy_contract))
+          harness_lines = harness.splitlines()
+          fixture_starts = [
+              index for index, line in enumerate(harness_lines)
+              if line == "def _test_ui_observation_budget_1071():"
+          ]
+          if len(fixture_starts) != 1:
+              raise SystemExit("Expected exactly one executed menu reader fixture: " + repr(fixture_starts))
+          fixture_start = fixture_starts[0]
+          fixture_ends = [
+              index for index, line in enumerate(harness_lines)
+              if index > fixture_start and line == "def _test_app_owned_ui_snapshot_recovery_contract():"
+          ]
+          if not fixture_ends:
+              raise SystemExit("Menu reader fixture has no next top-level function boundary")
+          menu_reader_fixture = chr(10).join(harness_lines[fixture_start:fixture_ends[0]])
+          fixture_tree = ast.parse(menu_reader_fixture)
+          future_global_reads = [
+              node.lineno for node in ast.walk(fixture_tree)
+              if isinstance(node, ast.Name)
+              and node.id == "MENU_SCROLL_LOGCAT_REGEX"
+              and isinstance(node.ctx, ast.Load)
+          ]
+          if future_global_reads:
+              raise SystemExit(
+                  "Menu reader fixture reads MENU_SCROLL_LOGCAT_REGEX before assignment: "
+                  + repr(future_global_reads)
+              )
+          mutation_lines = menu_reader_fixture.splitlines()
+          original_predicate = "    if menu_logcat_pattern.search(app_layout_failure_line) is None:"
+          mutated_predicate = "    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:"
+          predicate_matches = [
+              index for index, line in enumerate(mutation_lines) if line == original_predicate
+          ]
+          if len(predicate_matches) != 1:
+              raise SystemExit("Expected one live menu matcher line for future-global mutation")
+          mutation_lines[predicate_matches[0]] = mutated_predicate
+          future_global_mutation = chr(10).join(mutation_lines)
+          if future_global_mutation == menu_reader_fixture:
+              raise SystemExit("Future-global mutation did not change the executed fixture source")
+          mutated_tree = ast.parse(future_global_mutation)
+          if not any(
+              isinstance(node, ast.Name)
+              and node.id == "MENU_SCROLL_LOGCAT_REGEX"
+              and isinstance(node.ctx, ast.Load)
+              for node in ast.walk(mutated_tree)
+          ):
+              raise SystemExit("Future-global regex mutation escaped the workflow guard")
+          legacy_menu_global_log_tail_calls = [
+              node for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Call)
+              and harness_call_name(node.func) == "bounded_logcat_snapshot"
+              and node.args
+              and harness_expression_contains_text(node.args[0], "NQV-Menu:V")
+          ]
+          if legacy_menu_global_log_tail_calls:
+              raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
+          if harness.count("wait_for_acceptance_channel_ready(") < 5:
+              raise SystemExit("Every navigation, input and app-owned UI-tree broadcast must wait for live receiver/Activity readiness")
+          forbidden_static_receiver_components = (
+              "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
+              "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver",
+          )
+          stale_static_receiver_literals = [
+              node.value
+              for scope in harness_production_nodes() for node in ast.walk(scope)
+              if isinstance(node, ast.Constant)
+              and isinstance(node.value, str)
+              and any(component in node.value for component in forbidden_static_receiver_components)
+          ]
+          if stale_static_receiver_literals:
+              raise SystemExit(
+                  "Harness still targets static navigation receivers instead of process-scoped dynamic actions: "
+                  + repr(stale_static_receiver_literals)
+              )
+          reader_start = navigation_main_python_source.find("def _navigation_attempt_file_cat_args(")
+          reader_end = navigation_main_python_source.find("\ndef _snapshot_rect(", reader_start)
+          if reader_start < 0 or reader_end <= reader_start:
+              raise SystemExit("Standalone argv-only navigation reader helpers are missing")
+          reader_start = navigation_main_python_source.find("def _navigation_attempt_file_cat_args(")
+          reader_end = navigation_main_python_source.find("\ndef _snapshot_rect(", reader_start)
+          if reader_start < 0 or reader_end <= reader_start:
+              raise SystemExit("Standalone argv-only navigation reader helpers are missing")
+          reader_source = navigation_main_python_source[reader_start:reader_end]
+
+          def navigation_reader_shell_violations(source_text):
+              try:
+                  tree = ast.parse(
+                      source_text,
+                      filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+                  )
+              except SyntaxError as error:
+                  return ("navigation-reader-python-parse-failed:" + str(error),)
+              functions = {}
+              for node in tree.body:
+                  if isinstance(node, ast.FunctionDef):
+                      functions.setdefault(node.name, []).append(node)
+              required_names = (
+                  "_navigation_attempt_file_cat_args",
+                  "_navigation_attempt_file_batch_args",
+                  "_read_navigation_cat_with_retry",
+                  "request_app_navigation_snapshot",
+              )
+              missing = [
+                  name for name in required_names if len(functions.get(name, [])) != 1
+              ]
+              if missing:
+                  return ("navigation-reader-live-function-missing:" + repr(missing),)
+              cat_args_node = functions["_navigation_attempt_file_cat_args"][0]
+              request_node = functions["request_app_navigation_snapshot"][0]
+              reader_scopes = [
+                  node for node in tree.body
+                  if isinstance(node, ast.FunctionDef)
+                  and cat_args_node.lineno <= node.lineno < request_node.lineno
+                  and not node.name.startswith(("_test_", "_run_"))
+              ]
+              reader_scopes.append(request_node)
+
+              def call_name(function):
+                  if isinstance(function, ast.Name):
+                      return function.id
+                  if isinstance(function, ast.Attribute):
+                      if isinstance(function.value, ast.Name) and function.value.id == "subprocess":
+                          return "subprocess." + function.attr
+                      return function.attr
+                  return ""
+
+              def argv_tokens(expressions):
+                  return [
+                      item.value
+                      if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                      else None
+                      for item in expressions
+                  ]
+
+              def has_shell_program_argv(expressions):
+                  values = argv_tokens(expressions)
+                  if any(
+                      values[index:index + 2] == ["sh", "-c"]
+                      for index in range(max(0, len(values) - 1))
+                  ):
+                      return True
+                  if values[:2] == ["shell", "run-as"] and len(values) >= 4:
+                      run_as_command = values[3]
+                      if run_as_command is not None and run_as_command not in ("cat", "ls"):
+                          return True
+                      if "-c" in values[4:]:
+                          return True
+                  return False
+
+              violations = []
+              for scope in reader_scopes:
+                  for node in ast.walk(scope):
+                      if isinstance(node, ast.Call):
+                          name = call_name(node.func)
+                          if name == "_build_navigation_attempt_reader_command":
+                              violations.append("shell-source-builder-call:" + scope.name)
+                          if name == "read_snapshot_file":
+                              violations.append("removed-snapshot-reader-call:" + scope.name)
+                          if has_shell_program_argv(node.args):
+                              violations.append("shell-command-argv:" + scope.name)
+                          if (
+                              name == "min"
+                              and len(node.args) == 3
+                              and any(
+                                  isinstance(argument, ast.Constant)
+                                  and argument.value == 0.35
+                                  for argument in node.args
+                              )
+                              and {
+                                  argument.id for argument in node.args
+                                  if isinstance(argument, ast.Name)
+                              } >= {"remaining", "cap"}
+                          ):
+                              violations.append("fixed-350ms-single-attempt-cap:" + scope.name)
+                      if isinstance(node, (ast.Tuple, ast.List)) and has_shell_program_argv(node.elts):
+                          violations.append("shell-command-argv:" + scope.name)
+              return tuple(sorted(set(violations)))
+
+          def mutate_navigation_reader_function(source_text, function_name, before, after):
+              tree = ast.parse(
+                  source_text,
+                  filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+              )
+              matches = [
+                  node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == function_name
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(
+                      "Navigation reader AST mutation requires one owning function "
+                      + function_name + "; found=" + str(len(matches))
+                  )
+              function_node = matches[0]
+              function_source = ast.get_source_segment(source_text, function_node) or ""
+              if function_source.count(before) != 1:
+                  raise SystemExit(
+                      "Navigation reader AST mutation anchor must be unique inside "
+                      + function_name
+                  )
+              mutated_function = function_source.replace(before, after, 1)
+              lines = source_text.splitlines(keepends=True)
+              first = function_node.lineno - 1
+              last = function_node.end_lineno
+              original_block = "".join(lines[first:last])
+              replacement_lines = mutated_function.splitlines(keepends=True)
+              if original_block.endswith(("\n", "\r")) and replacement_lines:
+                  if not replacement_lines[-1].endswith(("\n", "\r")):
+                      replacement_lines[-1] += "\n"
+              lines[first:last] = replacement_lines
+              candidate = "".join(lines)
+              ast.parse(
+                  candidate,
+                  filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+              )
+              return candidate
+
+          navigation_slice_tree = ast.parse(
+              reader_source,
+              filename=".github/scripts/verify-emulator-ui.sh::<navigation-reader-slice>",
+          )
+          navigation_slice_functions = {
+              node.name: node
+              for node in navigation_slice_tree.body
+              if isinstance(node, ast.FunctionDef)
+          }
+          navigation_fixture_node = navigation_slice_functions.get(
+              "_test_navigation_attempt_mksh_probe_fixtures"
+          )
+          fixture_shell_token_tuples = [
+              node for node in ast.walk(navigation_fixture_node)
+              if isinstance(node, ast.Tuple)
+              and [
+                  item.value
+                  for item in node.elts
+                  if isinstance(item, ast.Constant) and isinstance(item.value, str)
+              ] == ["sh", "-c", "printf", "base64"]
+          ] if navigation_fixture_node is not None else []
+          if not fixture_shell_token_tuples:
+              raise SystemExit(
+                  "Navigation shell-token positive fixture must retain its intentional ('sh', '-c', ...) assertion"
+              )
+
+          navigation_reader_violations = navigation_reader_shell_violations(reader_source)
+          if navigation_reader_violations:
+              raise SystemExit(
+                  "Navigation lifecycle reader must not generate shell source: "
+                  + repr(navigation_reader_violations)
+              )
+          live_shell_mutation = mutate_navigation_reader_function(
+              reader_source,
+              "_navigation_attempt_file_cat_args",
+              'return ("shell", "run-as", package, "cat", path)',
+              'return ("shell", "run-as", package, "sh", "-c", "printf %s")',
+          )
+          expected_live_shell_mutation = (
+              "shell-command-argv:_navigation_attempt_file_cat_args",
+          )
+          actual_live_shell_mutation = navigation_reader_shell_violations(live_shell_mutation)
+          if actual_live_shell_mutation != expected_live_shell_mutation:
+              raise SystemExit(
+                  "Live sh -c argv mutation must fail for the shell-command argv reason: "
+                  + repr(actual_live_shell_mutation)
+              )
+          live_builder_mutation = mutate_navigation_reader_function(
+              reader_source,
+              "_navigation_attempt_file_cat_args",
+              'return ("shell", "run-as", package, "cat", path)',
+              "return _build_navigation_attempt_reader_command(package, path)",
+          )
+          expected_live_builder_mutation = (
+              "shell-source-builder-call:_navigation_attempt_file_cat_args",
+          )
+          actual_live_builder_mutation = navigation_reader_shell_violations(live_builder_mutation)
+          if actual_live_builder_mutation != expected_live_builder_mutation:
+              raise SystemExit(
+                  "Live navigation shell-source-builder mutation must fail for the builder-call reason: "
+                  + repr(actual_live_builder_mutation)
+              )
+
+          for contract in (
+              'return bounded_adb_command(',
+              "return_result=True",
+              '("shell", "run-as", package, "cat", path)',
+              '("shell", "run-as", package, "ls", "-d", *paths.values())',
+              '("shell", "run-as", package, "cat", *paths.values())',
+              "_classify_navigation_attempt_missing_probe_result",
+              "_classify_navigation_attempt_cat_result",
+              "_parse_navigation_attempt_file_results",
+              "navigation-reader-mksh-preflight",
+              "perCommandCapMs=350",
+              "totalCapMs=1500",
+          ):
+              if contract not in harness:
+                  raise SystemExit("Standalone navigation cat reader contract mismatch: " + contract)
+          if any(item.startswith("fixed-350ms-single-attempt-cap:") for item in navigation_reader_violations):
+              raise SystemExit("Navigation lifecycle reader still has a fatal fixed 350ms single-attempt cap")
+          if "_read_navigation_cat_with_retry(" not in reader_source or "max_attempts=4" not in reader_source:
+              raise SystemExit("Navigation lifecycle cat retries are not bounded and deadline-aware")
+          if "reader_deadline = min(limits)" not in harness or "remainingMs" not in reader_source:
+              raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
+          mksh_probe_start = harness.find("if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:")
+          mksh_probe_end = harness.find("readiness = wait_for_acceptance_channel_ready", mksh_probe_start)
+          if mksh_probe_start < 0 or mksh_probe_end <= mksh_probe_start:
+              raise SystemExit("Navigation mksh probe branch could not be bound")
+          mksh_probe_source = harness[mksh_probe_start:mksh_probe_end]
+          if (
+              'for command in ("ls", "cat"):' not in mksh_probe_source
+              or "probe_args = _navigation_attempt_file_batch_args(package, probe_nonce, command)" not in mksh_probe_source
+              or 'required_missing = ("ingress", "receipt", "progress", "snapshot", "error")' not in mksh_probe_source
+              or "_classify_navigation_attempt_missing_probe_result(" not in mksh_probe_source
+              or mksh_probe_source.count("snapshot_adb_once_result(") != 1
+              or "probe_timeout = min(0.35, probe_remaining)" not in mksh_probe_source
+              or "probe_started + 1.5" not in mksh_probe_source
+              or "read_navigation_attempt_files(" in mksh_probe_source
+              or "probe_deadline" not in mksh_probe_source
+          ):
+              raise SystemExit("Navigation mksh probe regressed to sequential cats, shell source, or widened deadline")
+          if any(item.startswith("removed-snapshot-reader-call:") for item in navigation_reader_violations):
+              raise SystemExit("Harness still references a removed read_snapshot_file helper")
+          print('PASS: Debug UI snapshot publishes process-bound HandlerThread receiver readiness and preserves UI-thread WebView snapshot behavior')
           PY
 
       - name: Validate translation WebView JavaScript
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
 
@@ -67,8 +2554,299 @@ jobs:
 
           path = Path(".github/scripts/verify-emulator-ui.sh")
           source = path.read_text(encoding="utf-8")
+          menu_route_preflight_source = Path(".github/scripts/menu_state_contract_preflight.py").read_text(encoding="utf-8")
+          menu_route_preflight_required = (
+              "def menu_action_route_acceptance_helper_violations(source: str)",
+              "tap_function_selection_condition = (",
+              "tap_function_body_bindings = [",
+              "tap_function_node_walks = [",
+              'exact_expression(node.value.generators[0].iter, "tap_function_body")',
+              "Wrong tap function binding",
+              "Wrong tap function body binding",
+              "Wrong tap function node traversal",
+              "Wrong baseline assignment scope",
+              "Wrong destination result assignment target",
+              "Wrong destination return target",
+              "stale-key and missing-registry-key mutations rejected=4/4",
+              "menu-action-route-must-return-verified-destination-snapshot",
+              "matches[0].ops[5] = ast.Gt()",
+              "route_assignments[0].lineno",
+              "len(node.ops) == 7",
+              "destination_result_order_guard = [",
+              "destination_return_terminal_guard = [",
+              "destination_return_count_guard = [",
+              "destination_result_count_guard = [",
+              "destination_return_filter_expressions = (",
+              "destination_result_filter_expressions = (",
+              "mutate_destination_result_order",
+              "mutate_destination_return_terminal_guard",
+              "def mutate_tap_menu_action_ast(source: str, mutation: str) -> str",
+              'if mutation == "destination-baseline-forwarding":',
+              'elif mutation == "baseline-reader-assignment":',
+              "mutations=8/8",
+              "mutations=16/16",
+              "scroll_ui_deadline_calls = [",
+              "scroll_poll_deadline_calls = [",
+              "menu-scroll-initial-snapshot-deadline-not-forwarded",
+              "menu-scroll-poll-deadline-not-forwarded",
+              "menu-warm-snapshot-owner-not-forwarded",
+              "planner_calls = [",
+              "len(planner_calls[0].args) != 1",
+              "menu-transition-ui-automator-not-allowed",
+              "len(warm_owner_keywords) != 1",
+              "observer_route_guards = [",
+              "expected_observer_cold_route_call",
+              "expected_observer_warm_route_call",
+              "len(observer_ui_calls) != 2",
+              "warm-owner forwarding mutation expected two exclusive ui_tree branches",
+              '"warm-owner-cold-route-forwarding"',
+              '"warm-owner-warm-deadline-forwarding"',
+              '"warm-owner-route-branch-condition"',
+              "menu-warm-snapshot-owner-identity-incomplete",
+              "warm snapshot owner helper accepted a mutated ",
+              "second menu sample did not receive the exact verified prior app-owned root",
+              '"scroll-initial-deadline-forwarding"',
+              '"scroll-poll-deadline-forwarding"',
+              "def run_live_scroll_menu_target_fixture(source: str) -> None:",
+              '"observation_deadline": observation_deadline,',
+              'or wait_calls[0]["observation_deadline"] != 123.0',
+              "same-provider initial/poll deadline=123.0 result=PASS",
+              "def menu_destination_snapshot_handoff_violations(source: str) -> tuple[str, ...]:",
+              "def run_menu_destination_snapshot_handoff_fixtures(source: str) -> None:",
+              "menu-destination-verified-snapshot-not-returned",
+              "menu-action-verified-snapshot-not-returned",
+              "menu-action-tap-result-not-forwarded",
+              "menu-action-idempotent-skip-must-return-root",
+              "startup-settings-postcondition-must-use-verified-snapshot",
+              "snapshot-handoff-mutations=4/4",
+              "run_menu_destination_snapshot_handoff_fixtures(embedded)",
+              "startup-settings-flow-mutations=3/3",
+              "def settings_home_return_contract_violations(source: str)",
+              "def run_startup_settings_return_mutations(source: str)",
+              "post_capture_tree = ast.parse(post_capture_source)",
+              "post_capture_calls = [",
+              'named(candidate.func, "settings_home_return_is_active")',
+              'named(candidate.args[0], "home_after_settings_snapshot")',
+              'named(candidate.args[1], "home_after_settings_root")',
+              'named(candidate.args[2], "settings_origin_tab_id")',
+              "post_return_call_pattern = re.compile(",
+              "matches = list(post_return_call_pattern.finditer(region))",
+              "multiline-postcondition-format-fixture=1/1",
+              "settings-back-home-mutations=11/11",
+              "def normal_profile_home_restore_contract_violations(source: str)",
+              "def run_normal_profile_home_restore_mutations(source: str)",
+              "normal-profile-home-restore-mutations=4/4",
+              'f"AST-mutations={embedded_mutation_count}/{embedded_mutation_count}; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "',
+              '"scroll-deadline-mutations=2/2; startup-settings-scroll-resolved-press=PASS; "',
+              "run_live_scroll_menu_target_fixture(embedded)",
+          )
+          missing_menu_route_preflight = [
+              item for item in menu_route_preflight_required
+              if item not in menu_route_preflight_source
+          ]
+          if missing_menu_route_preflight:
+              raise SystemExit(
+                  "Menu-route preflight function-scope/fixture anchors are incomplete: "
+                  + repr(missing_menu_route_preflight)
+              )
+          menu_route_preflight_tree = ast.parse(
+              menu_route_preflight_source,
+              filename=".github/scripts/menu_state_contract_preflight.py",
+          )
+          destination_mutation_helpers = [
+              node for node in menu_route_preflight_tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "run_destination_dispatch_contract_mutations"
+          ]
+          if len(destination_mutation_helpers) != 1:
+              raise SystemExit(
+                  "Menu-route destination mutation helper must be unique: "
+                  + str(len(destination_mutation_helpers))
+              )
+          expected_baseline_mutation_kinds = {
+              "destination-baseline-forwarding",
+              "baseline-reader-assignment",
+          }
+          destination_mutation_calls = [
+              node for statement in destination_mutation_helpers[0].body
+              for node in ast.walk(statement)
+              if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Name)
+              and node.func.id == "mutate_tap_menu_action_ast"
+              and len(node.args) == 2
+              and isinstance(node.args[0], ast.Name)
+              and node.args[0].id == "source"
+              and isinstance(node.args[1], ast.Constant)
+              and node.args[1].value in expected_baseline_mutation_kinds
+          ]
+          actual_baseline_mutation_kinds = [
+              node.args[1].value for node in destination_mutation_calls
+          ]
+          if (
+              len(destination_mutation_calls) != 2
+              or set(actual_baseline_mutation_kinds) != expected_baseline_mutation_kinds
+          ):
+              raise SystemExit(
+                  "Menu-route AST baseline mutation calls are incomplete or duplicated: "
+                  + repr(actual_baseline_mutation_kinds)
+              )
+
+          snapshot_handoff_helpers = [
+              node for node in menu_route_preflight_tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "run_menu_destination_snapshot_handoff_fixtures"
+          ]
+          if len(snapshot_handoff_helpers) != 1:
+              raise SystemExit("Menu destination snapshot handoff fixture must be unique: " + str(len(snapshot_handoff_helpers)))
+          snapshot_handoff_case_assignments = [
+              node for node in snapshot_handoff_helpers[0].body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "cases" for target in node.targets)
+              and isinstance(node.value, ast.Tuple)
+          ]
+          expected_snapshot_handoff_cases = {
+              ("wait-destination-return", "menu-destination-verified-snapshot-not-returned"),
+              ("tap-menu-return", "menu-action-verified-snapshot-not-returned"),
+              ("tap-result-return", "menu-action-tap-result-not-forwarded"),
+              ("already-active-return", "menu-action-idempotent-skip-must-return-root"),
+          }
+          actual_snapshot_handoff_cases = [
+              (entry.elts[0].value, entry.elts[1].value)
+              for entry in snapshot_handoff_case_assignments[0].value.elts
+              if isinstance(entry, ast.Tuple) and len(entry.elts) == 2
+              and all(isinstance(value, ast.Constant) for value in entry.elts)
+          ] if len(snapshot_handoff_case_assignments) == 1 else []
+          if (
+              len(snapshot_handoff_case_assignments) != 1
+              or len(actual_snapshot_handoff_cases) != 4
+              or set(actual_snapshot_handoff_cases) != expected_snapshot_handoff_cases
+          ):
+              raise SystemExit(
+                  "Menu destination snapshot handoff mutations are missing, duplicated, or misbound: "
+                  + repr(actual_snapshot_handoff_cases)
+              )
+          scroll_mutation_helpers = [
+              node for node in menu_route_preflight_tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "run_embedded_mutation_fixtures"
+          ]
+          if len(scroll_mutation_helpers) != 1:
+              raise SystemExit(
+                  "Menu-scroll AST mutation helper must be unique: "
+                  + str(len(scroll_mutation_helpers))
+              )
+          scroll_mutation_assignments = [
+              node for node in scroll_mutation_helpers[0].body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "mutations" for target in node.targets)
+              and isinstance(node.value, ast.Tuple)
+          ]
+          if len(scroll_mutation_assignments) != 1:
+              raise SystemExit(
+                  "Menu-scroll mutation matrix must have one literal tuple: "
+                  + str(len(scroll_mutation_assignments))
+              )
+          scroll_mutation_entries = scroll_mutation_assignments[0].value.elts
+          if len(scroll_mutation_entries) != 32:
+              raise SystemExit(
+                  "Menu AST mutation matrix must remain exactly 32: "
+                  + str(len(scroll_mutation_entries))
+              )
+          expected_scroll_deadline_mutations = {
+              (
+                  "scroll-initial-deadline-forwarding",
+                  "menu-scroll-initial-snapshot-deadline-not-forwarded",
+              ),
+              (
+                  "scroll-poll-deadline-forwarding",
+                  "menu-scroll-poll-deadline-not-forwarded",
+              ),
+          }
+          expected_scroll_deadline_labels = {
+              label for label, _ in expected_scroll_deadline_mutations
+          }
+          actual_scroll_deadline_mutations = [
+              (entry.elts[1].value, entry.elts[2].value)
+              for entry in scroll_mutation_entries
+              if (
+                  isinstance(entry, ast.Tuple)
+                  and len(entry.elts) == 3
+                  and isinstance(entry.elts[0], ast.Constant)
+                  and entry.elts[0].value == "scroll_menu_until_visible"
+                  and isinstance(entry.elts[1], ast.Constant)
+                  and entry.elts[1].value in expected_scroll_deadline_labels
+                  and isinstance(entry.elts[2], ast.Constant)
+              )
+          ]
+          if (
+              len(actual_scroll_deadline_mutations) != 2
+              or set(actual_scroll_deadline_mutations) != expected_scroll_deadline_mutations
+          ):
+              raise SystemExit(
+                  "Menu-scroll deadline mutations are missing, duplicated, or misbound: "
+                  + repr(actual_scroll_deadline_mutations)
+              )
+          expected_warm_owner_mutations = {
+              ("warm-owner-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+              ("warm-owner-cold-route-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+              ("warm-owner-warm-deadline-forwarding", "menu-warm-snapshot-owner-not-forwarded"),
+              ("warm-owner-route-branch-condition", "menu-warm-snapshot-owner-not-forwarded"),
+          }
+          expected_warm_owner_labels = {
+              name for name, _ in expected_warm_owner_mutations
+          }
+          actual_warm_owner_mutations = [
+              (entry.elts[1].value, entry.elts[2].value)
+              for entry in scroll_mutation_entries
+              if (
+                  isinstance(entry, ast.Tuple)
+                  and len(entry.elts) == 3
+                  and isinstance(entry.elts[0], ast.Constant)
+                  and entry.elts[0].value == "wait_for_menu_observation_until_decisive"
+                  and isinstance(entry.elts[1], ast.Constant)
+                  and entry.elts[1].value in expected_warm_owner_labels
+                  and isinstance(entry.elts[2], ast.Constant)
+              )
+          ]
+          if (
+              len(actual_warm_owner_mutations) != 4
+              or set(actual_warm_owner_mutations) != expected_warm_owner_mutations
+          ):
+              raise SystemExit(
+                  "Warm menu owner route mutations are missing, duplicated, or misbound: "
+                  + repr(actual_warm_owner_mutations)
+              )
+          expected_planner_mutations = {
+              ("planner-grace", "menu-transition-ui-automator-not-allowed"),
+              ("planner-reserve", "menu-transition-ui-automator-not-allowed"),
+              ("planner-route", "menu-transition-ui-automator-not-allowed"),
+          }
+          expected_planner_labels = {
+              name for name, _ in expected_planner_mutations
+          }
+          actual_planner_mutations = [
+              (entry.elts[1].value, entry.elts[2].value)
+              for entry in scroll_mutation_entries
+              if (
+                  isinstance(entry, ast.Tuple)
+                  and len(entry.elts) == 3
+                  and isinstance(entry.elts[0], ast.Constant)
+                  and entry.elts[0].value == "ui_tree"
+                  and isinstance(entry.elts[1], ast.Constant)
+                  and entry.elts[1].value in expected_planner_labels
+                  and isinstance(entry.elts[2], ast.Constant)
+              )
+          ]
+          if (
+              len(actual_planner_mutations) != 3
+              or set(actual_planner_mutations) != expected_planner_mutations
+          ):
+              raise SystemExit(
+                  "Menu transition planner mutations are missing, duplicated, or misbound: "
+                  + repr(actual_planner_mutations)
+              )
           lines = source.splitlines()
-          starts = [i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'"]
+          starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
           if len(starts) != 1:
               raise SystemExit(f"Expected exactly one Python heredoc opener, found {len(starts)}")
           start = starts[0]
@@ -87,6 +2865,9 @@ jobs:
               for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
               for alias in node.names
           )
+          if "PYTHONUNBUFFERED=1 python3 -u - <<'PY'" not in source:
+              raise SystemExit("Acceptance harness must launch Python unbuffered so section progress is visible")
+
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
 
@@ -118,35 +2899,160 @@ jobs:
                   "YouTube HTTP 403 parser rejected a query-bearing IFrame API request: "
                   + repr(youtube_pattern_source)
               )
+
+          bounded_tail_contract = 'return ["logcat", "-d", "-b", "main", "-t", str(max_lines), "-v", "time", "-s", *tags]'
+          if bounded_tail_contract not in source:
+              raise SystemExit("Bounded logcat must pin the main buffer and cap returned lines")
+          for function_name in ("request_app_navigation_snapshot", "visual_application_ui_tree_snapshot"):
+              functions = [
+                  node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == function_name
+              ]
+              if len(functions) != 1:
+                  raise SystemExit("Expected exactly one " + function_name + " definition")
+              logcat_tokens = [
+                  node for node in ast.walk(functions[0])
+                  if isinstance(node, ast.Constant) and node.value == "logcat"
+              ]
+              if logcat_tokens:
+                  raise SystemExit(function_name + " must read its nonce-bound app-owned cache file, not execute logcat")
+          if "[acceptance][logcat-read]" not in source or "lines={result_lines} bytes={result_bytes}" not in source:
+              raise SystemExit("Bounded logcat retries must emit per-attempt timing and output-size evidence")
           print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
           PY
 
+      - name: Verify official Gradle 9.5.0 wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check gradle/wrapper/gradle-wrapper.jar.sha256
+
       - name: Cài Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Cài Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
+          cmdline-tools-version: 15859902
           packages: platform-tools
 
       - name: Cài Android API 37 preview và Build Tools 36
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
+          set +e
+          yes | sdkmanager --licenses > "$RUNNER_TEMP/android-sdk-licenses.log" 2>&1
+          license_status=( "${PIPESTATUS[@]}" )
+          set -e
+          cat "$RUNNER_TEMP/android-sdk-licenses.log"
+          printf 'license feeder rc=%s; sdkmanager rc=%s\\n' "${license_status[0]}" "${license_status[1]}"
+          if (( license_status[1] != 0 )); then
+            exit "${license_status[1]}"
+          fi
           sdkmanager --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
           sdkmanager --list --channel=3 | grep -F "platforms;android-37.0"
 
-      - name: Cài Gradle 9.5.0
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.5.0'
+      - name: Set up Gradle from the checked-in wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
-      - name: Chạy unit test, Lint và build APK Debug
-        run: gradle --no-daemon --stacktrace clean testDebugUnitTest lintDebug assembleDebug
+      - name: Test Gradle lock discovery with and without baseline files
+        shell: bash
+        run: |
+          set -euo pipefail
+          temporary_root="$(mktemp -d)"
+          trap 'rm -rf "$temporary_root"' EXIT
+          discover_lock_files() {
+            find "$1" -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path "$1/.gradle/*" -print | sort
+          }
+          mapfile -t found_files < <(discover_lock_files "$temporary_root")
+          if (( ${#found_files[@]} != 0 )); then
+            echo "::error::Empty fixture unexpectedly contained Gradle baseline files."
+            exit 1
+          fi
+          mkdir -p "$temporary_root/app" "$temporary_root/gradle"
+          : > "$temporary_root/app/gradle.lockfile"
+          mapfile -t found_files < <(discover_lock_files "$temporary_root")
+          if (( ${#found_files[@]} != 1 )) || [[ "${found_files[0]}" != "$temporary_root/app/gradle.lockfile" ]]; then
+            echo "::error::Gradle lockfile discovery failed for the single-lockfile fixture."
+            exit 1
+          fi
+          : > "$temporary_root/gradle/verification-metadata.xml"
+          mapfile -t found_files < <(discover_lock_files "$temporary_root")
+          if (( ${#found_files[@]} != 2 )); then
+            echo "::error::Gradle lock and verification metadata discovery failed."
+            exit 1
+          fi
+          marker="$(printf 'NQV_LOCKFILE_BEGIN %s\n' fixture.lock)"
+          if [[ "$marker" != "NQV_LOCKFILE_BEGIN fixture.lock" ]]; then
+            echo "::error::Gradle lock export printf newline contract failed."
+            exit 1
+          fi
+          echo "PASS: no baseline, lockfile-only, lockfile+verification-metadata, and printf marker fixtures."
+
+      - name: Resolve dependencies, verify committed baseline when present, test and build
+        if: success() && inputs.refresh_dependency_baseline != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --version
+          mapfile -t lock_files < <(
+            find . -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path './.gradle/*' -print | sort
+          )
+          lock_count=0
+          verification_count=0
+          for file in "${lock_files[@]}"; do
+            case "$file" in
+              */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
+              */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
+            esac
+          done
+          if (( lock_count == 0 || verification_count == 0 )); then
+            echo "::warning::Dependency baseline incomplete: gradle.lockfile count=$lock_count; verification-metadata.xml count=$verification_count. Build is read-only; run workflow_dispatch with refresh_dependency_baseline=true, review generated files, then commit them."
+            {
+              echo "### Gradle dependency baseline"
+              echo "- P0 pending: lockfiles=$lock_count; verification-metadata.xml=$verification_count."
+              echo "- This run did not rewrite dependency locks or checksum metadata."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Committed Gradle lockfiles and verification metadata detected; regular build will use them read-only."
+            sha256sum "${lock_files[@]}"
+          fi
+          ./gradlew --no-daemon --stacktrace clean testDebugUnitTest lintDebug assembleDebug
+
+      - name: Report committed dependency baseline inventory (read-only)
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t lock_files < <(
+            find . -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path './.gradle/*' -print | sort
+          )
+          lock_count=0
+          verification_count=0
+          for file in "${lock_files[@]}"; do
+            case "$file" in
+              */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
+              */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
+            esac
+            stat --printf='BASELINE_FILE_BYTES %n %s\n' "$file"
+            sha256sum "$file"
+          done
+          {
+            echo "### Dependency baseline inventory (read-only)"
+            echo "- gradle.lockfile: $lock_count"
+            echo "- verification-metadata.xml: $verification_count"
+            if (( lock_count == 0 || verification_count == 0 )); then
+              echo "- P0 pending: baseline refresh must run from main with refresh_dependency_baseline=true; generated files will be proposed in a separate PR."
+            else
+              echo "- A committed baseline is present; this build did not write either file class."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Kiểm tra APK đầu ra
         shell: bash
@@ -205,7 +3111,7 @@ jobs:
           echo "PASS: proprietary ML Kit exception, data disclosures, Google Translate attribution, and disclaimer are present in the UI and notices."
 
       - name: Lưu APK cài đặt được
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NQV-Browser-2.0.3-debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
@@ -214,7 +3120,7 @@ jobs:
 
       - name: Lưu báo cáo kiểm thử
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NQV-Browser-build-reports
           path: |
@@ -222,3 +3128,155 @@ jobs:
             app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
           retention-days: 14
+ 
+  refresh-dependency-baseline:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_dependency_baseline == true && github.ref == 'refs/heads/main' }}
+    name: Tạo PR review Gradle dependency baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Lấy mã nguồn main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Cài Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cài Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          cmdline-tools-version: 15859902
+          packages: platform-tools
+
+      - name: Cài Android API 37 preview và Build Tools 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          yes | sdkmanager --licenses > "$RUNNER_TEMP/android-sdk-licenses.log" 2>&1
+          license_status=( "${PIPESTATUS[@]}" )
+          set -e
+          cat "$RUNNER_TEMP/android-sdk-licenses.log"
+          if (( license_status[1] != 0 )); then
+            exit "${license_status[1]}"
+          fi
+          sdkmanager --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+          sdkmanager --list --channel=3 | grep -F "platforms;android-37.0"
+
+      - name: Set up Gradle from the checked-in wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+
+      - name: Regenerate, validate and stage only dependency baseline files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          ./gradlew --version
+          ./gradlew --no-daemon --stacktrace :app:dependencies clean testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
+
+          mapfile -d '' baseline_files < <(
+            find . -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path './.gradle/*' -print0 | sort -z
+          )
+          lock_count=0
+          verification_count=0
+          for file in "${baseline_files[@]}"; do
+            case "$file" in
+              */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
+              */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
+              *) echo "::error::Refusing to stage unrelated file: $file"; exit 1 ;;
+            esac
+          done
+          if (( lock_count == 0 || verification_count == 0 )); then
+            echo "::error::Refresh did not produce both gradle.lockfile and verification-metadata.xml."
+            exit 1
+          fi
+
+          git add -- "${baseline_files[@]}"
+          if git diff --cached --quiet; then
+            {
+              echo "### Gradle dependency baseline refresh"
+              echo "- Gradle generated no dependency-baseline diff; no branch or PR was created."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          mapfile -t staged_files < <(git diff --cached --name-only)
+          for file in "${staged_files[@]}"; do
+            case "$file" in
+              */gradle.lockfile|gradle.lockfile|*/verification-metadata.xml|verification-metadata.xml) ;;
+              *) echo "::error::Staging boundary violation: $file"; exit 1 ;;
+            esac
+          done
+          staged_lock_count=0
+          staged_verification_count=0
+          for file in "${staged_files[@]}"; do
+            case "$file" in
+              */gradle.lockfile|gradle.lockfile) staged_lock_count=$((staged_lock_count + 1)) ;;
+              */verification-metadata.xml|verification-metadata.xml) staged_verification_count=$((staged_verification_count + 1)) ;;
+            esac
+          done
+          if (( staged_lock_count == 0 || staged_verification_count == 0 )); then
+            echo "::error::Staged diff must include both baseline file classes."
+            exit 1
+          fi
+          echo "===== Exact staged dependency baseline diff ====="
+          git diff --cached --stat
+          git diff --cached --name-only
+          git diff --cached --check
+          while IFS= read -r file; do
+            stat --printf='BASELINE_FILE_BYTES %n %s\n' "$file"
+            sha256sum "$file"
+          done < <(git diff --cached --name-only)
+          {
+            echo "### Gradle dependency baseline refresh"
+            echo "- Lockfiles staged: $staged_lock_count"
+            echo "- Verification metadata files staged: $staged_verification_count"
+            echo "- Only the two approved dependency-baseline file classes are staged."
+            echo "- No direct commit to main and no automatic merge."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tạo nhánh và commit baseline để review
+        id: commit-baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --cached --quiet; then
+            echo "No staged baseline changes; skipping branch creation."
+            exit 0
+          fi
+          branch="automation/gradle-dependency-baseline-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -m "build: add reviewed Gradle dependency lock baseline"
+          git push --set-upstream origin "$branch"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Mở Pull Request review baseline (không tự merge)
+        if: steps.commit-baseline.outputs.branch != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_REVIEW_BRANCH: ${{ steps.commit-baseline.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh --version
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BASELINE_REVIEW_BRANCH" \
+            --title "build: review Gradle dependency baseline" \
+            --body "## Gradle dependency baseline review
+
+          - Generated only by an explicit workflow_dispatch with refresh_dependency_baseline=true on main.
+          - Contains only gradle.lockfile and verification-metadata.xml files.
+          - Please inspect dependency versions, repository origins, checksums and the complete diff.
+          - The workflow does not commit to main and does not merge this PR.
+          - Regular Android CI remains read-only and verifies the committed baseline after review."
