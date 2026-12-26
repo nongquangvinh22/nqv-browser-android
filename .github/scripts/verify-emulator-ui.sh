@@ -19517,6 +19517,10 @@ def wait_for_menu_observation_until_decisive(
         last_state = "unknown"
         stable_state = "unknown"
 
+    # Entry with initial_root=None (scroll/ensure/wait routes) must still have a
+    # bound remaining budget before the first loop check; never read it unbound.
+    remaining = deadline - time.monotonic()
+
     # Deliberately do not put the deadline in the while condition. A ui_tree()
     # call begun before the deadline may return a complete fresh tree at its edge;
     # that tree is still a real observation and must be classified before exit.
@@ -19719,6 +19723,10 @@ def wait_for_menu_observation_until_decisive(
             if remaining <= 0:
                 break
             time.sleep(min(0.2, remaining))
+            remaining = deadline - time.monotonic()
+        if root is None:
+            # No sample was consumed this iteration (None entry or cooldown
+            # re-entry): refresh the budget instead of trusting a stale value.
             remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -20841,6 +20849,60 @@ def _test_menu_deferred_hwui_retry_fixtures():
         raise AssertionError("splitting the internal app-view retry state escaped its AST mutation")
     if APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS != 4.40:
         raise AssertionError("menu deferred HWUI recovery must preserve the exact 4.40s warm reserve")
+
+    # Regression #1552: scroll/ensure/wait routes enter the waiter with
+    # initial_root=None. remaining must be bound on that entry path: an expired
+    # deadline times out without dispatch, a live deadline dispatches fresh
+    # snapshots and can still prove stable closure. Removing the remaining
+    # initialization makes both cases raise UnboundLocalError instead.
+    none_entry_dispatches = []
+
+    def none_entry_ui_tree_stub(**kwargs):
+        none_entry_dispatches.append(kwargs)
+        return ET.fromstring(
+            '<hierarchy><node content-desc="Menu NQV Browser" clickable="true" '
+            'visible-to-user="true" bounds="[900,2100][1010,2250]" /></hierarchy>'
+        )
+
+    live_ui_tree = globals()["ui_tree"]
+    globals()["ui_tree"] = none_entry_ui_tree_stub
+    try:
+        try:
+            wait_for_menu_observation_until_decisive(
+                initial_root=None,
+                target="none-entry-expired-deadline",
+                absolute_deadline=time.monotonic() - 1.0,
+                expected_state="open",
+            )
+        except UiObservationUnavailableError:
+            pass
+        else:
+            raise AssertionError(
+                "None-entry waiter with an expired deadline did not time out fail-closed"
+            )
+        if none_entry_dispatches:
+            raise AssertionError(
+                "None-entry waiter dispatched a snapshot after its deadline had expired"
+            )
+        none_entry_state, _, none_entry_samples = (
+            wait_for_menu_observation_until_decisive(
+                initial_root=None,
+                target="none-entry-live-deadline",
+                absolute_deadline=time.monotonic() + 5.0,
+                expected_state="open",
+            )
+        )
+        if (
+            none_entry_state != "closed"
+            or len(none_entry_samples) != 2
+            or len(none_entry_dispatches) != 2
+        ):
+            raise AssertionError(
+                "None-entry waiter did not dispatch two fresh samples to stable closure: "
+                + repr((none_entry_state, len(none_entry_samples), len(none_entry_dispatches)))
+            )
+    finally:
+        globals()["ui_tree"] = live_ui_tree
 
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "

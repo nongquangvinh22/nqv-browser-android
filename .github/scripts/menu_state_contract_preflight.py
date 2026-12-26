@@ -3357,7 +3357,21 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             self.now += float(seconds)
 
     class UiObservationUnavailableError(RuntimeError):
-        pass
+        # Mirror the live harness error signature exactly; the waiter raises
+        # it with code/request_id/terminal on the deadline-exhausted path.
+        def __init__(
+            self, message, code="ui_observation_unavailable", request_id="",
+            terminal=False, next_allowed_at=None, remaining_ms=None,
+            min_required_ms=None, recovery_context=None,
+        ):
+            super().__init__(message)
+            self.code = str(code or "ui_observation_unavailable")
+            self.request_id = str(request_id or "")
+            self.terminal = bool(terminal)
+            self.next_allowed_at = next_allowed_at
+            self.remaining_ms = remaining_ms
+            self.min_required_ms = min_required_ms
+            self.recovery_context = recovery_context
 
     def make_runtime(output: Path):
         clock = FakeClock()
@@ -3510,6 +3524,105 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             raise AssertionError(
                 "bounded menu waiter did not forward defer=true with its deadline, prior owner and nonce ledger"
             )
+
+    # Regression #1552: scroll/ensure/wait routes enter the waiter with
+    # initial_root=None, so remaining must be initialized before the loop.
+    # Expired deadline: fail-closed timeout with zero dispatches. Live
+    # deadline: two fresh dispatches prove stable closure.
+    with TemporaryDirectory(prefix="nqv-menu-none-entry-expired-") as output_dir:
+        expired_ns, expired_routes, _ = make_runtime(Path(output_dir))
+        try:
+            expired_ns["wait_for_menu_observation_until_decisive"](
+                initial_root=None, target="none-entry-expired-deadline",
+                absolute_deadline=0.0, tracker=MenuStateObservationTracker(),
+                expected_state="open",
+                menu_retry_state={
+                    "fresh_nonce_retry_count": 0,
+                    "retry_kind": None,
+                    "failed_request_id": None,
+                    "absolute_deadline": 0.0,
+                },
+            )
+        except UiObservationUnavailableError:
+            pass
+        else:
+            raise AssertionError(
+                "None-entry waiter with an expired deadline did not time out fail-closed"
+            )
+        if expired_routes:
+            raise AssertionError(
+                "None-entry waiter dispatched a snapshot after its deadline had expired"
+            )
+    with TemporaryDirectory(prefix="nqv-menu-none-entry-live-") as output_dir:
+        live_ns, live_routes, _ = make_runtime(Path(output_dir))
+        state, root, samples = live_ns["wait_for_menu_observation_until_decisive"](
+            initial_root=None, target="none-entry-live-deadline",
+            absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
+            observation_deadline=10.0, expected_state="open",
+        )
+        if (
+            state != "closed"
+            or len(samples) != 2
+            or len(live_routes) != 2
+            or live_routes[0]["previousSnapshotRoot"] is not None
+            or live_routes[1]["previousSnapshotRoot"] is None
+            or any(item["provider"] != "app-view" for item in live_routes)
+        ):
+            raise AssertionError(
+                "None-entry waiter did not dispatch two fresh app-view samples "
+                "to stable closure: "
+                + repr((state, len(samples), len(live_routes)))
+            )
+
+    # Mutation: deleting the remaining initialization before the waiter loop
+    # must be rejected by the AST guard below (and would reintroduce the
+    # UnboundLocalError on every initial_root=None entry).
+    def waiter_remaining_initialized(candidate_source):
+        candidate_tree = ast.parse(candidate_source)
+        waiter_node = next(
+            (node for node in candidate_tree.body
+             if isinstance(node, ast.FunctionDef)
+             and node.name == "wait_for_menu_observation_until_decisive"),
+            None,
+        )
+        if waiter_node is None:
+            return False
+        loop_index = next(
+            (index for index, node in enumerate(waiter_node.body)
+             if isinstance(node, ast.While)),
+            None,
+        )
+        if loop_index is None:
+            return False
+        return any(
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "remaining"
+            and isinstance(node.value, ast.BinOp)
+            and isinstance(node.value.op, ast.Sub)
+            and isinstance(node.value.left, ast.Name)
+            and node.value.left.id == "deadline"
+            for node in waiter_node.body[:loop_index]
+        )
+
+    if not waiter_remaining_initialized(source):
+        raise AssertionError(
+            "menu waiter does not initialize remaining before its poll loop"
+        )
+    remaining_init_mutation = source.replace(
+        "    remaining = deadline - time.monotonic()\n\n"
+        "    # Deliberately do not put the deadline in the while condition.",
+        "    # Deliberately do not put the deadline in the while condition.",
+        1,
+    )
+    if (
+        remaining_init_mutation == source
+        or waiter_remaining_initialized(remaining_init_mutation)
+    ):
+        raise AssertionError(
+            "removing the waiter remaining initialization escaped its AST mutation"
+        )
 
     # The live classifier still recognizes MainActivity's actual Dialog markers as open.
     dialog_open = make_snapshot("app-native-view-plus-webview-dom", 33, 19, dialog_open=True)
