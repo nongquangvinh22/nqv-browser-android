@@ -1388,6 +1388,48 @@ def validate_navigation_reader_mksh_probe_contract(
     builder_source = ast.get_source_segment(source, builder) or ""
     classifier_source = ast.get_source_segment(source, classifier) or ""
     fixture_source = ast.get_source_segment(source, fixture) or ""
+    fixture_assignments = {}
+    for statement in fixture.body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    fixture_assignments[target.id] = statement.value
+    for name in ("missing_ls", "missing_cat", "partial_ls"):
+        expression = fixture_assignments.get(name)
+        if not (
+            isinstance(expression, ast.Call)
+            and isinstance(expression.func, ast.Attribute)
+            and expression.func.attr == "join"
+            and isinstance(expression.func.value, ast.Constant)
+            and expression.func.value.value == "\n"
+        ):
+            fail("navigation mksh fixture newline separators must be actual LF characters: " + name)
+    malformed_cat_expression = fixture_assignments.get("malformed_cat")
+    if not (
+        isinstance(malformed_cat_expression, ast.BinOp)
+        and isinstance(malformed_cat_expression.op, ast.Add)
+        and isinstance(malformed_cat_expression.left, ast.Name)
+        and malformed_cat_expression.left.id == "missing_cat"
+        and isinstance(malformed_cat_expression.right, ast.Constant)
+        and malformed_cat_expression.right.value == "\ncat: permission denied"
+    ):
+        fail("navigation mksh fixture newline separators must be actual LF characters: malformed_cat")
+    required_fixture_assertions = (
+        "len(missing_ls.splitlines()) != len(names)",
+        "len(missing_cat.splitlines()) != len(names)",
+        "len(partial_ls.splitlines()) != len(names)",
+        "len(malformed_cat.splitlines()) != len(names) + 1",
+        'malformed_cat.splitlines()[-1] != "cat: permission denied"',
+        'any(state != "read-error" for state in malformed_states.values())',
+    )
+    missing_fixture_assertions = [
+        marker for marker in required_fixture_assertions if marker not in fixture_source
+    ]
+    if missing_fixture_assertions:
+        fail(
+            "navigation mksh fixture must assert one output line per path and fail-closed unknown diagnostics: "
+            + repr(missing_fixture_assertions)
+        )
     path_return_nodes = [
         node for node in ast.walk(paths_function)
         if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)

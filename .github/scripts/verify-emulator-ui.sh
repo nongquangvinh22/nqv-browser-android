@@ -23928,10 +23928,10 @@ def _test_navigation_attempt_mksh_probe_fixtures():
             self.returncode = returncode
             self.stdout = stdout
 
-    missing_ls = "\\n".join(
+    missing_ls = "\n".join(
         "ls: " + path + ": No such file or directory" for path in names.values()
     )
-    missing_cat = "\\n".join(
+    missing_cat = "\n".join(
         "cat: " + path + ": No such file or directory" for path in names.values()
     )
     ls_states = _classify_navigation_attempt_missing_probe_result(
@@ -23940,17 +23940,25 @@ def _test_navigation_attempt_mksh_probe_fixtures():
     cat_states = _classify_navigation_attempt_missing_probe_result(
         nonce, "cat", ProbeResult(1, missing_cat)
     )
+    if (
+        len(missing_ls.splitlines()) != len(names)
+        or len(missing_cat.splitlines()) != len(names)
+    ):
+        raise AssertionError("mksh missing-file fixtures must emit one diagnostic line per path")
+
     if any(state != "missing" for state in ls_states.values()):
         raise AssertionError("mksh ls probe did not confirm all five missing files: " + repr(ls_states))
     if any(state != "missing" for state in cat_states.values()):
         raise AssertionError("mksh cat probe did not confirm all five missing files: " + repr(cat_states))
 
     # A present empty file must never be mistaken for a missing sidecar.
-    partial_ls = "\\n".join(
+    partial_ls = "\n".join(
         ["ls: " + path + ": No such file or directory"
          for key, path in names.items() if key != "receipt"]
         + [names["receipt"]]
     )
+    if len(partial_ls.splitlines()) != len(names):
+        raise AssertionError("mksh partial-ls fixture must emit separate lines for four missing paths and one present path")
     partial_states = _classify_navigation_attempt_missing_probe_result(
         nonce, "ls", ProbeResult(1, partial_ls)
     )
@@ -23964,11 +23972,19 @@ def _test_navigation_attempt_mksh_probe_fixtures():
     )
     if any(state == "missing" for state in empty_cat_states.values()):
         raise AssertionError("empty successful cat output was falsely classified as missing")
+    malformed_cat = missing_cat + "\ncat: permission denied"
+    if (
+        len(malformed_cat.splitlines()) != len(names) + 1
+        or malformed_cat.splitlines()[-1] != "cat: permission denied"
+    ):
+        raise AssertionError("mksh malformed-cat fixture must preserve its separate unknown diagnostic")
     malformed_states = _classify_navigation_attempt_missing_probe_result(
-        nonce, "cat", ProbeResult(1, missing_cat + "\\ncat: permission denied")
+        nonce, "cat", ProbeResult(1, malformed_cat)
     )
     if any(state == "missing" for state in malformed_states.values()):
         raise AssertionError("unclassified cat output was allowed to prove all files missing")
+    if any(state != "read-error" for state in malformed_states.values()):
+        raise AssertionError("unclassified cat diagnostics must fail closed as read-error")
 
     for invalid_command in ("sh", "bash", "shell -c"):
         try:
@@ -23987,7 +24003,7 @@ def _test_navigation_attempt_mksh_probe_fixtures():
     (out / "navigation-reader-mksh-fixtures.txt").write_text(
         "PASS: argv-only run-as ls -d/cat; all five nonce sidecars confirmed missing; "
         "present-empty, malformed output, shell-program and invalid nonce rejected; "
-        "per-command cap=350ms; total probe cap=1500ms.\\n",
+        "per-command cap=350ms; total probe cap=1500ms.\n",
         encoding="utf-8",
     )
     print(
