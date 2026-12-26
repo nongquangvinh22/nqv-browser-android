@@ -225,6 +225,23 @@ def contract(source: str) -> tuple[str, ...]:
         defs["wait_for_menu_observation_until_decisive"],
         defs["scroll_menu_until_visible"], defs["menu_state_observation"],
     )
+    layout_publication_gates = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Call)
+        and named(node.func, "wait_for_menu_layout_before_snapshot")
+        and len(node.args) == 1 and named(node.args[0], "observation_deadline")
+        and not node.keywords
+    ]
+    layout_planner_calls = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Call) and named(node.func, "menu_transition_observation_plan")
+    ]
+    if (
+        len(layout_publication_gates) != 1
+        or len(layout_planner_calls) != 1
+        or layout_publication_gates[0].lineno >= layout_planner_calls[0].lineno
+    ):
+        return ("menu-ui-tree-layout-publication-gate-missing",)
     wait_signature = [
         argument.arg for argument in list(observer.args.posonlyargs) + list(observer.args.args)
     ]
@@ -279,39 +296,42 @@ def contract(source: str) -> tuple[str, ...]:
         return ("menu-unknown-stagnation-guard-missing",)
     wait_source = ast.get_source_segment(source, wait) or ""
     observer_source = ast.get_source_segment(source, observer) or ""
+    # The waiter owns the first menu snapshot and every later observation.
+    # The warm route must retain the same absolute deadline as the cold route.
     ui_calls = [
-        node for node in ast.walk(wait)
+        node for node in ast.walk(observer)
         if isinstance(node, ast.Call) and named(node.func, "ui_tree")
     ]
+    expected_observation_deadline = ast.parse(
+        "min(deadline, float(observation_deadline))", mode="eval"
+    ).body
     forwarded = [
         keyword for call in ui_calls for keyword in call.keywords
-        if keyword.arg == "observation_deadline" and named(keyword.value, "deadline")
+        if keyword.arg == "observation_deadline"
+        and ast.dump(keyword.value, include_attributes=False)
+            == ast.dump(expected_observation_deadline, include_attributes=False)
     ]
-    if len(ui_calls) != 1 or len(forwarded) != 1:
-        return ("menu-deadline-not-forwarded-to-ui-tree",)
+    if len(ui_calls) != 2 or len(forwarded) != 1:
+        return ("menu-deadline-not-forwarded-to-ui_tree",)
     owner_assignments = [
-        node for node in wait.body
+        node for node in ast.walk(observer)
         if isinstance(node, ast.Assign)
         and any(named(target, "app_owned_verified") for target in node.targets)
     ]
     owner_valid = False
     if len(owner_assignments) == 1:
-        value = owner_assignments[0].value
-        has_non_null = any(
-            isinstance(node, ast.Compare) and named(node.left, "last_root")
-            and len(node.ops) == 1 and isinstance(node.ops[0], ast.IsNot)
-            and len(node.comparators) == 1
-            and isinstance(node.comparators[0], ast.Constant)
-            and node.comparators[0].value is None
-            for node in ast.walk(value)
-        )
+        expected_owner_source = ast.parse(
+            'root.attrib.get("source") == "app-native-view-plus-webview-dom"',
+            mode="eval",
+        ).body
         owner_valid = (
-            isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And)
-            and has_non_null and source_owner_check(value, "last_root")
+            ast.dump(owner_assignments[0].value, include_attributes=False)
+            == ast.dump(expected_owner_source, include_attributes=False)
         )
     forwarded_owner = [
-        node for node in ast.walk(wait)
+        node for node in ast.walk(observer)
         if isinstance(node, ast.Call) and named(node.func, "menu_state_observation")
+        and len(node.args) == 1 and named(node.args[0], "root")
         and any(keyword.arg == "app_owned_verified" and named(keyword.value, "app_owned_verified")
                 for keyword in node.keywords)
     ]
@@ -903,14 +923,8 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(bounded_menu_windows) < 3:
         return ("menu-ensure-open-unbounded-section-deadline",)
-    bounded_root_reads = [
-        node for node in ast.walk(ensure)
-        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
-        and any(keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
-                for keyword in node.keywords)
-    ]
-    if len(bounded_root_reads) != 3:
-        return ("menu-ensure-open-initial-snapshot-deadline-not-forwarded",)
+    # ensure_menu_open delegates all three initial/post-layout observations
+    # to the waiter; each route carries this menu cycle's absolute deadline.
     ensure_wait_calls = [
         node for node in ast.walk(ensure)
         if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
@@ -948,28 +962,29 @@ def contract(source: str) -> tuple[str, ...]:
     if len(poll_calls) != 2 or not stable_closed_guards or naive_menu_checks:
         return ("menu-transition-partial-snapshot-not-polled",)
 
-    scroll_ui_calls = [
-        node for node in ast.walk(scroll)
-        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    initial_scroll_polls = [
+        call for call in poll_calls
+        if any(keyword.arg == "target" and named(keyword.value, "needle")
+               for keyword in call.keywords)
     ]
-    scroll_ui_deadline_calls = [
-        call for call in scroll_ui_calls
-        if any(
-            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
-            for keyword in call.keywords
-        )
-    ]
-    if len(scroll_ui_calls) != 2 or len(scroll_ui_deadline_calls) != 2:
-        return ("menu-scroll-initial-snapshot-deadline-not-forwarded",)
-
-    scroll_poll_deadline_calls = [
+    final_scroll_polls = [
         call for call in poll_calls
         if any(
-            keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+            keyword.arg == "target"
+            and ast.dump(keyword.value, include_attributes=False)
+                == ast.dump(ast.parse('needle + ":final"', mode="eval").body, include_attributes=False)
             for keyword in call.keywords
         )
     ]
-    if len(scroll_poll_deadline_calls) != 2:
+    if len(initial_scroll_polls) != 1 or not any(
+        keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+        for keyword in initial_scroll_polls[0].keywords
+    ):
+        return ("menu-scroll-initial-snapshot-deadline-not-forwarded",)
+    if len(final_scroll_polls) != 1 or not any(
+        keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+        for keyword in final_scroll_polls[0].keywords
+    ):
         return ("menu-scroll-poll-deadline-not-forwarded",)
     tap_action = defs["tap_menu_action"]
     ensure_open = defs["ensure_menu_open"]
@@ -980,8 +995,10 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     ensure_defaults = ensure_open.args.defaults
     ensure_signature_valid = (
-        ensure_parameters[:2] == ["initial_root", "absolute_deadline"]
-        and len(ensure_defaults) == 2
+        ensure_parameters[:4] == [
+            "initial_root", "absolute_deadline", "menu_retry_state", "seen_request_ids"
+        ]
+        and len(ensure_defaults) == 4
         and all(isinstance(value, ast.Constant) and value.value is None for value in ensure_defaults)
     )
     action_deadline_assignments = [
@@ -997,50 +1014,57 @@ def contract(source: str) -> tuple[str, ...]:
         and ast.dump(action_deadline_assignments[0].value, include_attributes=False)
             == ast.dump(expected_action_deadline, include_attributes=False)
     )
-    action_layout_gates = [
-        node for node in tap_action.body
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-        and named(node.value.func, "wait_for_menu_layout_before_snapshot")
-        and len(node.value.args) == 1 and named(node.value.args[0], "menu_deadline")
-        and not node.value.keywords
-    ]
-    action_snapshots = [
+    action_retry_state_assignments = [
         node for node in tap_action.body
         if isinstance(node, ast.Assign)
-        and len(node.targets) == 1 and named(node.targets[0], "root")
-        and isinstance(node.value, ast.Call) and named(node.value.func, "ui_tree")
-        and not node.value.args
-        and len(node.value.keywords) == 1
-        and node.value.keywords[0].arg == "observation_deadline"
-        and named(node.value.keywords[0].value, "menu_deadline")
+        and len(node.targets) == 1 and named(node.targets[0], "menu_retry_state")
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "_new_menu_fresh_nonce_retry_state")
+        and len(node.value.args) == 1 and named(node.value.args[0], "menu_deadline")
+    ]
+    action_seen_ids_assignments = [
+        node for node in tap_action.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1 and named(node.targets[0], "seen_request_ids")
+        and isinstance(node.value, ast.Call) and named(node.value.func, "set")
+        and not node.value.args and not node.value.keywords
+    ]
+    expected_initial_wait = ast.parse(
+        'wait_for_menu_observation_until_decisive('
+        'initial_root=None, target="tap-menu-action-initial:" + label, '
+        'absolute_deadline=menu_deadline, tracker=MenuStateObservationTracker(), '
+        'observation_deadline=menu_deadline, menu_retry_state=menu_retry_state, '
+        'seen_request_ids=seen_request_ids)',
+        mode="eval",
+    ).body
+    action_initial_wait_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call)
+        and named(node.func, "wait_for_menu_observation_until_decisive")
+        and ast.dump(node, include_attributes=False)
+            == ast.dump(expected_initial_wait, include_attributes=False)
     ]
     handoff_calls = [
-        node for node in tap_action.body
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-        and named(node.value.func, "ensure_menu_open")
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "ensure_menu_open")
     ]
-    handoff_keywords = {
-        keyword.arg: keyword.value
-        for call in handoff_calls for keyword in call.value.keywords
-    }
-    action_order_valid = (
-        len(action_deadline_assignments) == 1
-        and len(action_layout_gates) == 1
-        and len(action_snapshots) == 1
-        and len(handoff_calls) == 1
-        and action_deadline_assignments[0].lineno < action_layout_gates[0].lineno
-        < action_snapshots[0].lineno < handoff_calls[0].lineno
-    )
+    expected_handoff = ast.parse(
+        "ensure_menu_open(initial_root=root, absolute_deadline=menu_deadline, "
+        "menu_retry_state=menu_retry_state, seen_request_ids=seen_request_ids)",
+        mode="eval",
+    ).body
     handoff_valid = (
         ensure_signature_valid
         and action_deadline_valid
-        and action_order_valid
-        and not handoff_calls[0].value.args if len(handoff_calls) == 1 else False
-    )
-    handoff_valid = handoff_valid and (
-        set(handoff_keywords) == {"initial_root", "absolute_deadline"}
-        and named(handoff_keywords.get("initial_root"), "root")
-        and named(handoff_keywords.get("absolute_deadline"), "menu_deadline")
+        and len(action_retry_state_assignments) == 1
+        and len(action_seen_ids_assignments) == 1
+        and len(action_initial_wait_calls) == 1
+        and len(handoff_calls) == 1
+        and ast.dump(handoff_calls[0], include_attributes=False)
+            == ast.dump(expected_handoff, include_attributes=False)
+        and action_deadline_assignments[0].lineno < action_retry_state_assignments[0].lineno
+        < action_seen_ids_assignments[0].lineno < action_initial_wait_calls[0].lineno
+        < handoff_calls[0].lineno
     )
     if not handoff_valid:
         return ("menu-action-snapshot-deadline-owner-handoff-incomplete",)
@@ -2239,10 +2263,13 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         )
 
     elif kind == "owner-source":
-        assignments = [node for node in function.body if isinstance(node, ast.Assign)
-                       and any(named(target, "app_owned_verified") for target in node.targets)]
+        assignments = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and any(named(target, "app_owned_verified") for target in node.targets)
+        ]
         if len(assignments) != 1:
-            raise AssertionError("owner-source AST mutation expected one live owner assignment")
+            raise AssertionError("owner-source AST mutation expected one live waiter owner assignment")
         assignments[0].value = ast.Constant(False)
 
     elif kind == "poller":
@@ -2387,12 +2414,25 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         )
 
     elif kind == "deadline-forwarding":
-        calls = [node for node in ast.walk(function) if isinstance(node, ast.Call) and named(node.func, "ui_tree")]
-        keywords = [keyword for call in calls for keyword in call.keywords
-                    if keyword.arg == "observation_deadline" and named(keyword.value, "deadline")]
-        if len(calls) != 1 or len(keywords) != 1:
-            raise AssertionError("deadline-forwarding AST mutation expected one live keyword")
-        keywords[0].arg = "removed_observation_deadline"
+        route_test = ast.parse("observation_deadline is None", mode="eval").body
+        route_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(route_test, include_attributes=False)
+        ]
+        warm_calls = [
+            node for statement in route_guards[0].orelse
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ] if len(route_guards) == 1 else []
+        deadlines = [
+            keyword for call in warm_calls for keyword in call.keywords
+            if keyword.arg == "observation_deadline"
+        ]
+        if len(warm_calls) != 1 or len(deadlines) != 1:
+            raise AssertionError("deadline-forwarding AST mutation expected one live warm-route deadline")
+        warm_calls[0].keywords.remove(deadlines[0])
 
     elif kind in ("planner-grace", "planner-reserve", "planner-route"):
         calls = [node for node in ast.walk(function) if isinstance(node, ast.Call) and named(node.func, "menu_transition_observation_plan")]
@@ -3414,26 +3454,33 @@ def run_menu_snapshot_handoff_fixtures(source: str) -> None:
         tree = ast.parse(source)
         tap_action = _function(tree, "tap_menu_action")
         if kind == "drop-layout-publication-gate":
+            ui_tree = _function(tree, "ui_tree")
             calls = [
-                node for node in tap_action.body
-                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                and named(node.value.func, "wait_for_menu_layout_before_snapshot")
+                node for node in ast.walk(ui_tree)
+                if isinstance(node, ast.Call)
+                and named(node.func, "wait_for_menu_layout_before_snapshot")
+                and len(node.args) == 1 and named(node.args[0], "observation_deadline")
             ]
             if len(calls) != 1:
-                raise AssertionError("snapshot handoff mutation expected one layout publication gate")
-            tap_action.body.remove(calls[0])
+                raise AssertionError("snapshot handoff mutation expected one UI-tree layout publication gate")
+            calls[0].func = ast.Name(id="wait_for_menu_layout_before_snapshot_removed", ctx=ast.Load())
         elif kind == "drop-snapshot-deadline":
             calls = [
-                node for node in tap_action.body
-                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-                and named(node.value.func, "ui_tree")
+                node for node in ast.walk(tap_action)
+                if isinstance(node, ast.Call)
+                and named(node.func, "wait_for_menu_observation_until_decisive")
+                and any(keyword.arg == "target"
+                        and ast.dump(keyword.value, include_attributes=False)
+                            == ast.dump(ast.parse('"tap-menu-action-initial:" + label', mode="eval").body,
+                                        include_attributes=False)
+                        for keyword in node.keywords)
             ]
             if len(calls) != 1:
-                raise AssertionError("snapshot handoff mutation expected one initial menu ui_tree call")
-            calls[0].value.keywords = [
-                item for item in calls[0].value.keywords
-                if item.arg != "observation_deadline"
-            ]
+                raise AssertionError("snapshot handoff mutation expected one initial waiter-owned snapshot")
+            deadlines = [item for item in calls[0].keywords if item.arg == "observation_deadline"]
+            if len(deadlines) != 1:
+                raise AssertionError("snapshot handoff mutation expected one initial waiter deadline")
+            calls[0].keywords.remove(deadlines[0])
         else:
             calls = [
                 node.value for node in tap_action.body
@@ -3453,7 +3500,11 @@ def run_menu_snapshot_handoff_fixtures(source: str) -> None:
                 ).body
         mutated = ast.unparse(ast.fix_missing_locations(tree))
         observed = contract(mutated)
-        expected = "menu-action-snapshot-deadline-owner-handoff-incomplete"
+        expected = (
+            "menu-ui-tree-layout-publication-gate-missing"
+            if kind == "drop-layout-publication-gate"
+            else "menu-action-snapshot-deadline-owner-handoff-incomplete"
+        )
         if expected not in observed:
             raise AssertionError(
                 kind + " escaped the single-owner menu snapshot/deadline contract; observed="
@@ -3469,14 +3520,14 @@ def run_embedded_mutation_fixtures(source: str) -> int:
     """Run identical live-AST mutations in preflight and emulator acceptance."""
     mutations = (
         ("menu_state_observation", "title-only", "menu-title-only-marker-not-forwarded"),
-        ("wait_for_menu_state", "owner-source", "verified-app-owned-menu-state-source-not-preserved"),
+        ("wait_for_menu_observation_until_decisive", "owner-source", "verified-app-owned-menu-state-source-not-preserved"),
         ("scroll_menu_until_visible", "poller", "menu-transition-partial-snapshot-not-polled"),
         ("scroll_menu_until_visible", "scroll-initial-deadline-forwarding",
          "menu-scroll-initial-snapshot-deadline-not-forwarded"),
         ("scroll_menu_until_visible", "scroll-poll-deadline-forwarding",
          "menu-scroll-poll-deadline-not-forwarded"),
-        ("wait_for_menu_state", "deadline-forwarding",
-         "menu-call-unexpected-keyword:ui_tree:removed_observation_deadline"),
+        ("wait_for_menu_observation_until_decisive", "deadline-forwarding",
+         "menu-deadline-not-forwarded-to-ui_tree"),
         ("ui_tree", "planner-grace", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "planner-reserve", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
