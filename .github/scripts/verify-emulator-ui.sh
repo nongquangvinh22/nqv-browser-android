@@ -376,6 +376,7 @@ from ui_observation_recovery import (
     app_view_owner_probe_attempt_timeout,
     app_view_owner_probe_deadline,
     app_view_snapshot_progress_timeout,
+    menu_destination_attempt_budget,
     menu_transition_observation_plan,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
@@ -23375,7 +23376,20 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
     action_kind, expected_activity, expected_dock_title, expected_modal_kind = action_contract
     if action_kind == "system-handoff":
         return wait_for_menu_external_handoff(label, deadline, baseline_dispatch_id)
-    dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)
+    # #1566: the callback wait must not burn the destination proof reserve.
+    # Cap it so a cold first sample (5.50s gate), the 4.40s warm
+    # second-sample reserve and the focus reserve still fit inside the
+    # original deadline.
+    destination_focus_reserve = (
+        _NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS
+        + _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS
+    )
+    dispatch_deadline = deadline - (
+        APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        + APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        + destination_focus_reserve
+    )
+    dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_deadline)
     if key not in MENU_DESTINATION_MARKER_GROUPS:
         raise ValueError("app-owned menu destination has no marker contract: " + repr(label))
     expected_focus_owner_kind = {
@@ -23395,29 +23409,63 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
     last_error = ""
     last_owner = None
     last_navigation = None
+    last_verified_root = None
+    ready_samples = 0
+    ready_signature = None
 
     while time.monotonic() < deadline:
         remaining_before = deadline - time.monotonic()
-        if remaining_before < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+        # #1566: bound each sample so it cannot burn the final-sample and
+        # focus reserve, and reuse the verified owner for the warm second
+        # sample instead of paying the cold readiness route twice.
+        attempt_budget = menu_destination_attempt_budget(
+            remaining_before,
+            last_verified_root is not None,
+            ready_samples,
+            destination_focus_reserve,
+        )
+        if attempt_budget is None:
             last_error = (
                 "fresh app-owned destination reserve exhausted; remaining="
-                + f"{remaining_before:.3f}s; required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.2f}s"
+                + f"{remaining_before:.3f}s; readySamples={ready_samples}; "
+                + f"verifiedPrevious={last_verified_root is not None}"
             )
             break
+        attempt_window, final_sample = attempt_budget
+        attempt_deadline = time.monotonic() + attempt_window
         try:
             root = ui_tree(
                 observation_chain_item="menu-destination:" + label,
-                observation_deadline=deadline,
+                observation_deadline=attempt_deadline,
                 require_web_dom=(action_kind == "home"),
+                previous_snapshot_root=last_verified_root,
+                seen_request_ids=seen_request_ids,
             )
         except UiObservationUnavailableError as error:
             last_error = repr(error)
+            last_state = "unverified"
+            last_reason = (
+                "destination-snapshot-unavailable:"
+                + str(getattr(error, "code", "") or "unknown")
+            )
             tracker.observe("unverified", None)
+            ready_samples = 0
+            ready_signature = None
+            if getattr(error, "code", "") == "warm_owner_identity_revalidation_failed":
+                # The destination Activity/process took over from the
+                # previous owner (e.g. PrivateActivity): drop the stale
+                # warm baseline and re-prove cold inside the deadline.
+                last_verified_root = None
+            attempts += 1
             remaining_after = deadline - time.monotonic()
-            if remaining_after < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+            if menu_destination_attempt_budget(
+                remaining_after,
+                last_verified_root is not None,
+                ready_samples,
+                destination_focus_reserve,
+            ) is None:
                 break
             retry_delay = min(0.06 * (2 ** min(attempts, 4)), remaining_after)
-            attempts += 1
             if retry_delay > 0:
                 time.sleep(retry_delay)
             continue
@@ -23457,9 +23505,13 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
             last_reason = "app-owned-snapshot-nonce-or-owner-mismatch"
             last_markers = ()
             last_owner = owner_values
+            last_verified_root = None
+            ready_samples = 0
+            ready_signature = None
             tracker.observe(last_state, None)
         else:
             last_owner = owner_values
+            last_verified_root = root
             current_menu_state = menu_state_observation(root, app_owned_verified=True)
             if action_kind == "home":
                 home_ready = current_menu_state == "closed" and start_page_is_active(root)
@@ -23477,6 +23529,15 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
                 )
 
             signature = (last_markers, last_owner)
+            if last_state == "ready":
+                if signature == ready_signature:
+                    ready_samples += 1
+                else:
+                    ready_signature = signature
+                    ready_samples = 1
+            else:
+                ready_samples = 0
+                ready_signature = None
             if last_state == "ready" and tracker.observe("ready", signature):
                 nav_remaining = deadline - time.monotonic()
                 nav_budget = min(
@@ -23487,6 +23548,8 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
                 if nav_budget <= 0.20:
                     last_state = "pending"
                     last_reason = "destination-ready-but-no-focus-verification-budget"
+                    ready_samples = 0
+                    ready_signature = None
                     tracker.observe("pending", None)
                 else:
                     try:
@@ -23513,6 +23576,8 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
                             return root
                         last_state = "pending"
                         last_reason = "destination-markers-ready-but-navigation-owner-or-focus-not-ready"
+                        ready_samples = 0
+                        ready_signature = None
                         tracker.observe("pending", None)
                     except RuntimeError as error:
                         if (
@@ -23523,6 +23588,8 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
                         last_state = "pending"
                         last_reason = "destination-markers-ready-but-focus-owner-not-ready"
                         last_error = repr(error)
+                        ready_samples = 0
+                        ready_signature = None
                         tracker.observe("pending", None)
             elif last_state == "ready":
                 print(
@@ -23540,10 +23607,16 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
             flush=True,
         )
         remaining = deadline - time.monotonic()
-        if remaining < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+        if menu_destination_attempt_budget(
+            remaining,
+            last_verified_root is not None,
+            ready_samples,
+            destination_focus_reserve,
+        ) is None:
             last_error = (
                 "fresh app-owned destination reserve exhausted; remaining="
-                + f"{remaining:.3f}s; required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.2f}s"
+                + f"{remaining:.3f}s; readySamples={ready_samples}; "
+                + f"verifiedPrevious={last_verified_root is not None}"
             )
             break
         retry_delay = min(0.06 * (2 ** min(attempts - 1, 4)), remaining)

@@ -279,6 +279,56 @@ def menu_transition_observation_plan(
         return ("app-view-warm", 0.0)
     return ("unavailable", 0.0)
 
+
+def menu_destination_attempt_budget(
+    remaining_seconds: float,
+    previous_snapshot_verified: bool,
+    ready_samples: int,
+    focus_reserve_seconds: float,
+) -> tuple[float, bool] | None:
+    """Bound one destination sample without burning the proof reserve (#1566).
+
+    The destination waiter previously gave every sample the whole remaining
+    deadline and never reused the verified owner, so each of the two
+    required samples paid the cold owner/readiness route (readiness alone
+    polls up to 8s) inside the original 25s tap deadline; a slow first
+    sample left no funded second sample or focus check and the evidence
+    stayed pending/destination-not-observed with zero processed samples.
+
+    Return (attempt_window, final_sample): the attempt deadline is
+    now+attempt_window. A non-final attempt must still leave the 4.40s
+    warm second-sample reserve plus the focus reserve after it; a final
+    attempt (one ready sample against a verified owner) must leave only
+    the focus reserve. Cold attempts keep the 5.50s direct gate and
+    verified-owner attempts the 4.40s warm reserve inside their window.
+    Below those floors return None (fail closed); no deadline is extended.
+    """
+    remaining = float(remaining_seconds)
+    focus_reserve = float(focus_reserve_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("menu destination remaining budget must be finite and non-negative")
+    if not math.isfinite(focus_reserve) or focus_reserve <= 0:
+        raise ValueError("menu destination focus reserve must be finite and positive")
+    if type(previous_snapshot_verified) is not bool:
+        raise TypeError("previous destination snapshot verification must be a boolean")
+    if type(ready_samples) is not int or ready_samples < 0:
+        raise TypeError("destination ready samples must be a non-negative integer")
+    if previous_snapshot_verified and ready_samples >= 1:
+        window = remaining - focus_reserve
+        if window >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS:
+            return (window, True)
+        return None
+    window = remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - focus_reserve
+    attempt_required = (
+        APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        if previous_snapshot_verified
+        else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+    )
+    if window >= attempt_required:
+        return (window, False)
+    return None
+
+
 def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     """Cap one foreground-owner read while preserving a separate marker-read window."""
     remaining = float(remaining_seconds)

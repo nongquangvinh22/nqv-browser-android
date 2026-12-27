@@ -22,6 +22,7 @@ from menu_state_observation_policy import (
     run_fixtures,
 )
 from menu_scroll_policy import menu_action_target_center
+from ui_observation_recovery import menu_destination_attempt_budget
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
 POLICY = Path(".github/scripts/menu_state_observation_policy.py")
@@ -1334,6 +1335,11 @@ def contract(source: str) -> tuple[str, ...]:
         return ("menu-destination-dispatch-wait-or-handoff-branch-missing",)
     if dispatch_wait_calls[0].lineno <= handoff_branches[0].lineno:
         return ("menu-destination-dispatch-wait-must-follow-system-handoff-branch",)
+    if not (
+        len(dispatch_wait_calls[0].args) == 3
+        and named(dispatch_wait_calls[0].args[2], "dispatch_deadline")
+    ):
+        return ("menu-destination-dispatch-reserve-not-capped",)
     if not any(
         isinstance(node, ast.Call) and named(node.func, "wait_for_menu_external_handoff")
         for node in ast.walk(destination_wait)
@@ -1346,11 +1352,29 @@ def contract(source: str) -> tuple[str, ...]:
     if (
         len(destination_ui_calls) != 1
         or not any(
-            keyword.arg == "observation_deadline" and named(keyword.value, "deadline")
+            keyword.arg == "observation_deadline" and named(keyword.value, "attempt_deadline")
             for keyword in destination_ui_calls[0].keywords
         )
     ):
         return ("menu-destination-poll-deadline-not-forwarded",)
+    if not (
+        any(
+            keyword.arg == "previous_snapshot_root"
+            and named(keyword.value, "last_verified_root")
+            for keyword in destination_ui_calls[0].keywords
+        )
+        and any(
+            keyword.arg == "seen_request_ids"
+            and named(keyword.value, "seen_request_ids")
+            for keyword in destination_ui_calls[0].keywords
+        )
+        and sum(
+            1 for node in ast.walk(destination_wait)
+            if isinstance(node, ast.Call)
+            and named(node.func, "menu_destination_attempt_budget")
+        ) == 3
+    ):
+        return ("menu-destination-attempt-budget-not-bound",)
     destination_tracker_constructors = [
         node for node in ast.walk(destination_wait)
         if isinstance(node, ast.Call) and named(node.func, "MenuDestinationObservationTracker")
@@ -2752,7 +2776,7 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         if len(calls) != 1:
             raise AssertionError("destination deadline mutation expected one live ui_tree call")
         deadlines = [keyword for keyword in calls[0].keywords
-                     if keyword.arg == "observation_deadline" and named(keyword.value, "deadline")]
+                     if keyword.arg == "observation_deadline" and named(keyword.value, "attempt_deadline")]
         if len(deadlines) != 1:
             raise AssertionError("destination deadline mutation expected one absolute deadline keyword")
         calls[0].keywords.remove(deadlines[0])
@@ -5879,7 +5903,7 @@ def mutate_tap_menu_action_ast(source: str, mutation: str) -> str:
 
 def run_destination_dispatch_contract_mutations(source: str) -> None:
     removed_dispatch_wait = source.replace(
-        "dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)",
+        "dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_deadline)",
         "dispatch_id = baseline_dispatch_id",
         1,
     )
@@ -6007,10 +6031,88 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
                 "Removing the exact " + diagnostic + " callback terminal marker escaped mutation"
             )
 
+    for mutated, diagnostic, label_text in (
+        (
+            source.replace(
+                "wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_deadline)",
+                "wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)",
+                1,
+            ),
+            "menu-destination-dispatch-reserve-not-capped",
+            "uncapped dispatch wait",
+        ),
+        (
+            source.replace(
+                "observation_deadline=attempt_deadline,",
+                "observation_deadline=deadline,",
+                1,
+            ),
+            "menu-destination-poll-deadline-not-forwarded",
+            "unbounded destination sample",
+        ),
+        (
+            source.replace(
+                "                previous_snapshot_root=last_verified_root,\n"
+                "                seen_request_ids=seen_request_ids,",
+                "                previous_snapshot_root=None,\n"
+                "                seen_request_ids=seen_request_ids,",
+                1,
+            ),
+            "menu-destination-attempt-budget-not-bound",
+            "cold second destination sample",
+        ),
+    ):
+        if mutated == source or diagnostic not in contract(mutated):
+            raise AssertionError(
+                "Destination budget mutation escaped: " + label_text
+            )
+
+    # #1566 budget fixture: menu-close worst case leaves ~15s of the 25s
+    # tap deadline; the cold sample window must leave the warm second
+    # sample plus focus reserve, and every floor fails closed below it.
+    focus_reserve = 1.80 + 0.55
+    budget_cases = (
+        ((15.0, False, 0, focus_reserve), (8.25, False)),
+        ((12.25, False, 0, focus_reserve), (5.50, False)),
+        ((12.24, False, 0, focus_reserve), None),
+        ((11.15, True, 0, focus_reserve), (4.40, False)),
+        ((11.14, True, 0, focus_reserve), None),
+        ((6.75, True, 1, focus_reserve), (4.40, True)),
+        ((6.74, True, 1, focus_reserve), None),
+        ((15.0, False, 1, focus_reserve), (8.25, False)),
+    )
+    for arguments, expected in budget_cases:
+        actual = menu_destination_attempt_budget(*arguments)
+        if expected is None:
+            if actual is not None:
+                raise AssertionError(
+                    "destination budget below floor must fail closed: "
+                    + repr((arguments, actual))
+                )
+        elif (
+            actual is None
+            or abs(actual[0] - expected[0]) > 1e-9
+            or actual[1] is not expected[1]
+        ):
+            raise AssertionError(
+                "destination attempt budget mismatch: "
+                + repr((arguments, actual, expected))
+            )
+    for invalid in ((-1.0, False, 0, focus_reserve), (15.0, False, 0, 0.0)):
+        try:
+            menu_destination_attempt_budget(*invalid)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(
+                "invalid destination budget accepted: " + repr(invalid)
+            )
+
     print(
         "[preflight][menu-destination-dispatch-mutations] PASS fresh dispatch wait; "
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
-        "stale ID rejection; typed failed/rejected markers; mutations=8/8",
+        "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
+        "bounded attempt window; warm second sample; budget fixture 8/8; mutations=11/11",
         flush=True,
     )
 
