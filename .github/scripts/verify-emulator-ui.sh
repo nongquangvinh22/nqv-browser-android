@@ -24070,9 +24070,6 @@ def tap_menu_action(label, attempts=8):
     # One absolute 25s operation deadline covers the original 10s menu-close
     # reserve and destination readiness; no menu action receives a reset deadline.
     destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)
-    menu_close_deadline = _menu_state_absolute_deadline(
-        min(destination_deadline, time.monotonic() + 10.0)
-    )
     action_contract = menu_destination_action_policy(label)
     if action_contract is None:
         raise RuntimeError("Refusing an unregistered menu action before tap: " + repr(label))
@@ -24080,20 +24077,31 @@ def tap_menu_action(label, attempts=8):
     action_kind = action_contract[0]
     print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y))
+    # #1574: the 10s menu-close window starts at the tap, not before the
+    # pre-tap dispatch-baseline logcat read (bounded 2.0s) that used to
+    # charge the close reserve before dismissal even began. The 25s
+    # destination deadline above is unchanged and still caps the window.
+    menu_close_deadline = _menu_state_absolute_deadline(
+        min(destination_deadline, time.monotonic() + 10.0)
+    )
     # A system-owned chooser can take focus within the onDismiss callback itself.
     # Its exact callback-complete marker is the dismissal proof for those actions.
     if action_kind != "system-handoff":
-        # #1568/#1572: confirm the post-dismiss callback first, but cap it
-        # so it cannot burn the menu-close sampling reserve: one warm
-        # first sample (4.40s), the poll interval and the final-sample
-        # floor (2.20s) must still fit inside the same 10s window, or the
-        # close waiter starts cold with samples=0. If confirmation does
-        # not land inside the cap, close sampling proceeds and the
-        # destination waiter re-checks the same marker with its own
-        # reserve cap; a failed/rejected marker still raises at once.
+        # #1568/#1572/#1574: confirm the post-dismiss callback first, but
+        # cap it so it cannot burn the menu-close recovery budget. The
+        # old reserve (warm sample + poll + final floor = 6.80s) only
+        # funded the path where sample one succeeds; when sample one is
+        # a proven non-observation (stall/identity/progress, 2-3.6s),
+        # the remaining budget fell below the 4.40s recovery floor and
+        # the close waiter died samples=0 (#1574 adblock section).
+        # Preserve two warm samples + poll (9.00s) so one
+        # non-observation recovery plus two closed samples still fit
+        # the same 10s window. If confirmation does not land inside
+        # the cap, close sampling proceeds and the destination waiter
+        # re-checks the same marker with its own reserve cap; a
+        # failed/rejected marker still raises at once.
         dispatch_confirm_deadline = menu_close_deadline - (
-            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-            + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
             + 0.2
         )
         try:
