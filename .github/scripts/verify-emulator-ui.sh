@@ -23823,7 +23823,7 @@ def _stamp_menu_snapshot_timing(root, started_monotonic, started_unix_ms, comple
 
 
 
-def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
+def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None, previous_snapshot_root=None):
     """Wait for the requested menu state with stable closure and one original deadline."""
     if type(expected_open) is not bool:
         raise TypeError("expected_open must be bool")
@@ -23846,6 +23846,7 @@ def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
         tracker=MenuStateObservationTracker(),
         observation_deadline=deadline,
         expected_state=expected_state,
+        previous_snapshot_root=previous_snapshot_root,
     )
     first_sample = samples[0] if samples else {}
     first_metadata = first_sample.get("snapshotRootMetadata", {})
@@ -24082,13 +24083,35 @@ def tap_menu_action(label, attempts=8):
     # A system-owned chooser can take focus within the onDismiss callback itself.
     # Its exact callback-complete marker is the dismissal proof for those actions.
     if action_kind != "system-handoff":
-        # #1568: confirm the post-dismiss callback first, inside the same
-        # 10s menu-close window. Menu-close sampling (stalls/final-sample
-        # routes) previously burned the destination dispatch reserve, so a
-        # completed action (new tab already active) still failed dispatch
-        # confirmation. The destination waiter re-checks the same marker.
-        wait_for_menu_action_dispatch(label, baseline_dispatch_id, menu_close_deadline)
-        wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
+        # #1568/#1572: confirm the post-dismiss callback first, but cap it
+        # so it cannot burn the menu-close sampling reserve: one warm
+        # first sample (4.40s), the poll interval and the final-sample
+        # floor (2.20s) must still fit inside the same 10s window, or the
+        # close waiter starts cold with samples=0. If confirmation does
+        # not land inside the cap, close sampling proceeds and the
+        # destination waiter re-checks the same marker with its own
+        # reserve cap; a failed/rejected marker still raises at once.
+        dispatch_confirm_deadline = menu_close_deadline - (
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            + 0.2
+        )
+        try:
+            wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_confirm_deadline)
+        except UiObservationUnavailableError:
+            print(
+                "[acceptance][menu-action-dispatch-confirm-deferred] "
+                f"label={label!r} reason=close-sampling-reserve-preserved",
+                flush=True,
+            )
+        # #1572: reuse the verified pre-tap owner so the first closed
+        # sample is warm same-owner, not a cold route with no sample yet.
+        previous_root = (
+            latest_root
+            if _verified_app_owned_snapshot_identity(latest_root) is not None
+            else None
+        )
+        wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline, previous_snapshot_root=previous_root)
     destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)
     return destination_root
 

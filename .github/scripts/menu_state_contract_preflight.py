@@ -1211,6 +1211,8 @@ def contract(source: str) -> tuple[str, ...]:
                for keyword in node.keywords)
         and any(keyword.arg == "timeout" and isinstance(keyword.value, ast.Constant)
                 and keyword.value.value == 10.0 for keyword in node.keywords)
+        and any(keyword.arg == "previous_snapshot_root" and named(keyword.value, "previous_root")
+                for keyword in node.keywords)
     ]
     destination_deadline_assignments = [
         node for node in tap_action.body
@@ -1317,15 +1319,24 @@ def contract(source: str) -> tuple[str, ...]:
         or baseline_assignments[0].lineno >= tap_calls[0].lineno
     ):
         return ("menu-action-dispatch-baseline-not-forwarded-to-destination-wait",)
-    # #1568: dispatch confirmation runs before menu-close sampling, inside
-    # the same menu_close_deadline, so sampling stalls cannot burn it.
+    # #1568/#1572: dispatch confirmation runs before menu-close sampling
+    # but is capped so it cannot burn the warm first sample + poll +
+    # final-sample reserve inside the same menu_close_deadline.
     dispatch_confirm_calls = [
         node for node in ast.walk(tap_action)
         if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_action_dispatch")
         and len(node.args) == 3
         and named(node.args[0], "label")
         and named(node.args[1], "baseline_dispatch_id")
-        and named(node.args[2], "menu_close_deadline")
+        and named(node.args[2], "dispatch_confirm_deadline")
+    ]
+    dispatch_confirm_assignments = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "dispatch_confirm_deadline") for target in node.targets)
+        and "menu_close_deadline - (APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS"
+            in ast.unparse(node.value)
+        and "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS" in ast.unparse(node.value)
     ]
     menu_close_calls = [
         node for node in ast.walk(tap_action)
@@ -1333,6 +1344,7 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if (
         len(dispatch_confirm_calls) != 1
+        or len(dispatch_confirm_assignments) != 1
         or len(menu_close_calls) != 1
         or dispatch_confirm_calls[0].lineno >= menu_close_calls[0].lineno
         or dispatch_confirm_calls[0].lineno <= tap_calls[0].lineno
@@ -6220,12 +6232,43 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "Checking destination nonce against the live seen set escaped mutation"
         )
 
+    # #1572 fixture: uncapped dispatch confirmation could poll logcat
+    # for nearly the whole 10s close window, leaving the cold close
+    # waiter samples=0 at 13.1s elapsed. The cap preserves the warm
+    # first sample + poll + final-sample reserve (6.80s), and the
+    # verified pre-tap owner makes sample one warm, not cold.
+    close_reserve = 4.40 + 0.2 + 2.20
+    if abs(close_reserve - 6.80) > 1e-9 or 10.0 - close_reserve < 3.0:
+        raise AssertionError("menu-close reserve fixture mismatch (#1572)")
+    for mutated, diagnostic, label_text in (
+        (
+            source.replace(
+                "wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_confirm_deadline)",
+                "wait_for_menu_action_dispatch(label, baseline_dispatch_id, menu_close_deadline)",
+                1,
+            ),
+            "menu-action-dispatch-confirm-not-before-menu-close",
+            "uncapped dispatch confirmation burning close reserve",
+        ),
+        (
+            source.replace(
+                "previous_snapshot_root=previous_root)",
+                "previous_snapshot_root=None)",
+                1,
+            ),
+            "menu-action-single-absolute-deadline-not-preserved",
+            "cold first menu-close sample",
+        ),
+    ):
+        if mutated == source or diagnostic not in contract(mutated):
+            raise AssertionError("Menu-close reserve mutation escaped: " + label_text)
+
     print(
         "[preflight][menu-destination-dispatch-mutations] PASS fresh dispatch wait; "
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
         "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
         "bounded attempt window; warm second sample; budget fixture 8/8; "
-        "nonce seen-snapshot fixture; mutations=13/13",
+        "nonce seen-snapshot fixture; close-reserve fixture; mutations=15/15",
         flush=True,
     )
 
