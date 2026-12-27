@@ -85,6 +85,19 @@ APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS = (
     APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
     + APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS
 )
+# #1563: cold stall (3.609s) + quiescence + sample1 (2.743s) + poll left
+# 3.007s, below the 4.40s reserve, so the budget gate terminally refused
+# the second sample before dispatch even though every step of a warm
+# dispatch is deadline-capped and a renewed stall fails closed at the
+# original deadline. The final-sample floor is the reserve minus the
+# Main-Looper watchdog: cushion + dispatch/receipt + poll tail +
+# result-read reserve. It only funds one last same-owner dispatch when
+# exactly one closed sample is already proven; the reserve itself, the
+# two-sample proof and owner revalidation are unchanged.
+APP_VIEW_FINAL_SAMPLE_MIN_SECONDS = (
+    APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    - APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+)
 
 
 def app_view_warm_snapshot_receipt_reconcile_timeout(remaining_seconds: float) -> float | None:
@@ -236,8 +249,15 @@ def ui_observation_plan(remaining_seconds: float, grace_available: bool = True) 
 def menu_transition_observation_plan(
     remaining_seconds: float,
     previous_snapshot_verified: bool = False,
+    final_sample_dispatch: bool = False,
 ) -> tuple[str, float]:
-    """Require 4.40s for a verified same-owner sample and 5.50s for a cold route."""
+    """Require 4.40s for a verified same-owner sample and 5.50s for a cold route.
+
+    #1563 final-sample exception: with one closed sample already proven
+    against a verified owner, a last warm dispatch may use the 2.20s
+    final-sample floor inside the original deadline; every step stays
+    deadline-capped and failure remains fail-closed.
+    """
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("menu transition observation budgets must be finite")
@@ -245,10 +265,18 @@ def menu_transition_observation_plan(
         raise ValueError("menu transition observation budget cannot be negative")
     if type(previous_snapshot_verified) is not bool:
         raise TypeError("previous menu snapshot verification must be a boolean")
+    if type(final_sample_dispatch) is not bool:
+        raise TypeError("final menu sample dispatch must be a boolean")
     if previous_snapshot_verified and remaining >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS:
         return ("app-view-warm", 0.0)
     if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
         return ("app-view", 0.0)
+    if (
+        final_sample_dispatch
+        and previous_snapshot_verified
+        and remaining >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+    ):
+        return ("app-view-warm", 0.0)
     return ("unavailable", 0.0)
 
 def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
@@ -3863,6 +3891,22 @@ def run_fixtures() -> int:
         4.243, previous_snapshot_verified=False
     ) == ("unavailable", 0.0)
     assert menu_transition_observation_plan(4.199) == ("unavailable", 0.0)
+    # #1563: stall+sample1 left 3.007s; only the proven final-sample
+    # route may dispatch warm below the 4.40s reserve, never below the
+    # 2.20s final-sample floor and never without a verified owner.
+    assert abs(APP_VIEW_FINAL_SAMPLE_MIN_SECONDS - 2.20) < 0.001
+    assert menu_transition_observation_plan(
+        3.007, previous_snapshot_verified=True, final_sample_dispatch=True
+    ) == ("app-view-warm", 0.0)
+    assert menu_transition_observation_plan(
+        3.007, previous_snapshot_verified=True
+    ) == ("unavailable", 0.0)
+    assert menu_transition_observation_plan(
+        3.007, previous_snapshot_verified=False, final_sample_dispatch=True
+    ) == ("unavailable", 0.0)
+    assert menu_transition_observation_plan(
+        2.199, previous_snapshot_verified=True, final_sample_dispatch=True
+    ) == ("unavailable", 0.0)
     try:
         menu_transition_observation_plan(4.50, previous_snapshot_verified=1)
     except TypeError:

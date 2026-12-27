@@ -370,6 +370,8 @@ from ui_observation_recovery import (
     app_view_warm_snapshot_receipt_reconcile_timeout,
     APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
     APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
+    APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+    APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS,
     app_view_owner_probe_timeout,
     app_view_owner_probe_attempt_timeout,
     app_view_owner_probe_deadline,
@@ -6259,6 +6261,7 @@ def application_ui_tree_snapshot(
     seen_request_ids=None,
     defer_start_stall_retry=False,
     menu_retry_state=None,
+    final_sample_dispatch=False,
 ):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     if menu_retry_state is not None:
@@ -6272,6 +6275,22 @@ def application_ui_tree_snapshot(
             "app-view warm snapshot rejected an incomplete prior owner/receiver receipt"
         )
     warm_candidate = previous_identity is not None
+    # #1563: one proven closed sample + verified owner may fund one last
+    # warm dispatch at the 2.20s final-sample floor inside the original
+    # deadline. Any missing proof keeps the full reserve gates.
+    final_sample = bool(
+        final_sample_dispatch
+        and warm_candidate
+        and absolute_deadline is not None
+        and defer_start_stall_retry
+        and menu_retry_state is not None
+    )
+    dispatch_floor = (
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS
+        if final_sample
+        else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+    )
     warm_snapshot = False
     started_at = time.monotonic()
     if not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
@@ -6298,11 +6317,14 @@ def application_ui_tree_snapshot(
         # For a menu transition, do not pre-charge owner-poll count, receiver
         # readiness timeout or a possible HWUI retry. Those steps get their own
         # deadline-capped calls; only the actual pre-broadcast gate requires one
-        # full snapshot attempt.
-        budget_ready = (
-            effective_timeout >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+        # full snapshot attempt. #1563 final sample: entry floor is the
+        # 2.20s cushion-inclusive final-sample minimum.
+        required = (
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            if final_sample
+            else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
         )
-        required = APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+        budget_ready = effective_timeout >= required
     if not budget_ready:
         remaining_ms = max(0, int(effective_timeout * 1000))
         min_required_ms = int(required * 1000)
@@ -6437,7 +6459,9 @@ def application_ui_tree_snapshot(
         process mismatches and non-menu callers stay terminal.
         """
         floor = (
-            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            if final_sample
+            else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
             if previous_identity is not None
             else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
         )
@@ -6528,7 +6552,7 @@ def application_ui_tree_snapshot(
         owner_probe_deadline = app_view_owner_probe_deadline(
             owner_probe_started,
             deadline,
-            result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
+            result_read_reserve_seconds=dispatch_floor,
         )
         owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
@@ -6538,7 +6562,7 @@ def application_ui_tree_snapshot(
         ):
             owner_remaining = min(
                 owner_probe_deadline - time.monotonic(),
-                deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
+                deadline - time.monotonic() - dispatch_floor,
             )
             owner_timeout = app_view_owner_probe_attempt_timeout(
                 owner_remaining,
@@ -6581,7 +6605,7 @@ def application_ui_tree_snapshot(
                 code="warm_owner_identity_revalidation_failed",
                 request_id="", terminal=True,
             )
-        readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+        readiness_deadline = deadline - dispatch_floor
         marker_remaining = readiness_deadline - time.monotonic()
         # Warm same-owner revalidation is bounded by the cushion plus slack
         # above the dispatch floor; the cold 2.75s marker window is not
@@ -6592,7 +6616,7 @@ def application_ui_tree_snapshot(
                 "warm app-view owner revalidation has no bounded marker window "
                 "inside the 4.40s reserve; "
                 f"remaining={max(0.0, marker_remaining):.3f}s "
-                f"dispatchFloor={APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:.3f}s",
+                f"dispatchFloor={dispatch_floor:.3f}s",
                 code="snapshot_marker_window_unavailable",
                 request_id="", terminal=True,
             )
@@ -6683,9 +6707,9 @@ def application_ui_tree_snapshot(
             "uiautomator-app-snapshot", deadline,
         )
     pre_dispatch_remaining = deadline - time.monotonic()
-    if pre_dispatch_remaining < APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:
+    if pre_dispatch_remaining < dispatch_floor:
         remaining_ms = max(0, int(pre_dispatch_remaining * 1000))
-        min_required_ms = int(APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS * 1000)
+        min_required_ms = int(dispatch_floor * 1000)
         raise UiObservationUnavailableError(
             "budget_gate_insufficient_time_before_dispatch: "
             f"remaining_ms={remaining_ms} min_required_ms={min_required_ms}",
@@ -6926,6 +6950,16 @@ def application_ui_tree_snapshot(
         deadline - progress_started,
         result_read_reserve_seconds=progress_result_read_reserve_seconds,
     )
+    if progress_timeout is None and final_sample:
+        # #1563: the final dispatch cannot fund watchdog+result reserve;
+        # cap the progress wait at the original deadline minus the
+        # result-read reserve. A renewed stall publishes nothing inside
+        # the cap and fails closed; no sample is manufactured.
+        final_progress_cap = (
+            deadline - progress_result_read_reserve_seconds - progress_started
+        )
+        if final_progress_cap >= 0.12:
+            progress_timeout = final_progress_cap
     if progress_timeout is None:
         raise UiObservationUnavailableError(
             "uiautomator-app-snapshot-progress-budget-unavailable: "
@@ -10361,10 +10395,15 @@ def _test_ui_observation_budget_1071():
         function = functions[0]
         if (
             [argument.arg for argument in function.args.args]
-                != ["remaining_seconds", "previous_snapshot_verified"]
-            or len(function.args.defaults) != 1
-            or not isinstance(function.args.defaults[0], ast.Constant)
-            or function.args.defaults[0].value is not False
+                != [
+                    "remaining_seconds", "previous_snapshot_verified",
+                    "final_sample_dispatch",
+                ]
+            or len(function.args.defaults) != 2
+            or not all(
+                isinstance(default, ast.Constant) and default.value is False
+                for default in function.args.defaults
+            )
         ):
             raise AssertionError(
                 "menu transition policy must accept the remaining deadline plus a default-false verified-owner proof"
@@ -10615,7 +10654,9 @@ def _test_ui_observation_budget_1071():
             "observation_deadline is not None", mode="eval"
         ).body
         expected_dispatch = ast.parse(
-            "fallback_remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+            "fallback_remaining >= ("
+            "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS if final_sample_dispatch "
+            "else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS)",
             mode="eval",
         ).body
         expected_warm_route = ast.parse(
@@ -10648,6 +10689,7 @@ def _test_ui_observation_budget_1071():
             ("independent marker window", APP_VIEW_MARKER_READ_MINIMUM_SECONDS, 2.75),
             ("verified warm snapshot", APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS, 4.40),
             ("warm/absolute-deadline dispatch", APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS, 4.20),
+            ("final-sample dispatch", APP_VIEW_FINAL_SAMPLE_MIN_SECONDS, 2.20),
         )
         incorrect = [
             (name, actual_value, expected_value)
@@ -11349,7 +11391,7 @@ def _test_ui_observation_budget_1071():
 
             normalized = " ".join(route_source.split())
             reserve_token = (
-                "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS"
+                "deadline - time.monotonic() - dispatch_floor"
                 if route_name == "warm"
                 else "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
             )
@@ -11376,9 +11418,9 @@ def _test_ui_observation_budget_1071():
             "warm",
             "app_view_owner_probe_deadline("
             "owner_probe_started, deadline, "
-            "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS)",
+            "result_read_reserve_seconds=dispatch_floor)",
             "min(owner_probe_deadline - time.monotonic(), "
-            "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS)",
+            "deadline - time.monotonic() - dispatch_floor)",
         )
         validate_route(
             "cold",
@@ -12956,7 +12998,11 @@ def _test_ui_observation_budget_1071():
     # Mutation 8c: weakening the transition dispatch floor must fail the live AST contract.
     mutated_transition_dispatch_floor = mutate_exactly_once(
         ui_tree_member,
-        "fallback_remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "fallback_remaining >= (\n"
+        "                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS\n"
+        "                if final_sample_dispatch\n"
+        "                else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS\n"
+        "            )",
         "fallback_remaining >= 4.0",
         "Absolute-deadline dispatch floor",
     )
@@ -18638,7 +18684,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False, menu_retry_state=None):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False, menu_retry_state=None, final_sample_dispatch=False):
     global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
@@ -18797,9 +18843,12 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         observation_route = menu_transition_observation_plan(
             transition_remaining,
             previous_snapshot_verified=previous_snapshot_identity is not None,
+            final_sample_dispatch=final_sample_dispatch,
         )
         if observation_route[0] == "unavailable":
             required_observation = APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+            if final_sample_dispatch:
+                required_observation = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
             raise UiObservationUnavailableError(
                 "TIMEOUT_UI_OBSERVATION: menu transition deadline cannot fund a complete "
                 "same-owner or cold app-view observation; "
@@ -18836,7 +18885,11 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         if observation_deadline is not None:
             fallback_remaining = min(fallback_remaining, max(0.0, float(observation_deadline) - time.monotonic()))
         fallback_budget_ready = (
-            fallback_remaining >= APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+            fallback_remaining >= (
+                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                if final_sample_dispatch
+                else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+            )
             if observation_deadline is not None
             else (
                 app_view_warm_snapshot_budget_ready(fallback_remaining)
@@ -18846,7 +18899,11 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         )
         if not fallback_budget_ready:
             required_fallback = (
-                APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+                (
+                    APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                    if final_sample_dispatch
+                    else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
+                )
                 if observation_deadline is not None
                 else (
                     APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
@@ -18883,6 +18940,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             seen_request_ids=seen_request_ids,
             defer_start_stall_retry=defer_start_stall_retry,
             menu_retry_state=menu_retry_state,
+            final_sample_dispatch=final_sample_dispatch,
         )
         app_view_node_count = sum(1 for _ in root.iter("node"))
         app_view_web_dom_node_count = sum(
@@ -20404,6 +20462,16 @@ def wait_for_menu_observation_until_decisive(
                     menu_retry_state=menu_retry_state,
                 )
             else:
+                # #1563: exactly one proven closed sample against a
+                # verified owner may fund one final warm dispatch at
+                # the 2.20s floor; two closed samples are still
+                # required and every identity check stays in force.
+                final_sample_dispatch = (
+                    len(samples) == 1
+                    and last_state == "closed"
+                    and expected_state in (None, "closed")
+                    and last_verified_root is not None
+                )
                 root = ui_tree(
                     observation_chain_item=target,
                     observation_deadline=min(deadline, float(observation_deadline)),
@@ -20411,6 +20479,7 @@ def wait_for_menu_observation_until_decisive(
                     seen_request_ids=seen_request_ids,
                     defer_start_stall_retry=observation_deadline is not None,
                     menu_retry_state=menu_retry_state,
+                    final_sample_dispatch=final_sample_dispatch,
                 )
             attempt_completed_at = time.monotonic()
             if root.attrib.get("source") == "app-native-view-plus-webview-dom":
@@ -21063,6 +21132,7 @@ def _test_menu_state_observation_hierarchy_fixtures():
         "menu_transition_observation_plan(\n"
         "            transition_remaining,\n"
         "            previous_snapshot_verified=previous_snapshot_identity is not None,\n"
+        "            final_sample_dispatch=final_sample_dispatch,\n"
         "        )"
     )
     duplicate_anchor_decoy = (
@@ -21673,8 +21743,8 @@ def _test_menu_deferred_hwui_retry_fixtures():
     if broken_hwui_state == embedded_program or shared_menu_retry_state_contract(broken_hwui_state):
         raise AssertionError("HWUI retry state split escaped the shared-state AST mutation")
     broken_ui_tree_forward = embedded_program.replace(
-        "menu_retry_state=menu_retry_state,\n        )",
-        "menu_retry_state=None,\n        )",
+        "menu_retry_state=menu_retry_state,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
+        "menu_retry_state=None,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
         1,
     )
     if broken_ui_tree_forward == embedded_program or shared_menu_retry_state_contract(broken_ui_tree_forward):
@@ -21899,6 +21969,30 @@ def _test_menu_deferred_hwui_retry_fixtures():
                     terminal=False,
                     next_allowed_at=time.monotonic(),
                 )
+            if action == "final-sample2":
+                # #1563 budget gate: below the 4.40s reserve the second
+                # sample may only dispatch through the proven
+                # final-sample route at/above the 2.20s floor.
+                final_remaining = (
+                    float(kwargs["observation_deadline"]) - time.monotonic()
+                    + (durations[action] if durations is not None else 0.0)
+                )
+                if (
+                    kwargs.get("final_sample_dispatch") is not True
+                    or final_remaining
+                        < APP_VIEW_FINAL_SAMPLE_MIN_SECONDS - 0.000001
+                ):
+                    raise UiObservationUnavailableError(
+                        "fixture: budget gate withheld final sample; "
+                        f"remainingMs={max(0, int(final_remaining * 1000))}",
+                        code="budget_gate_insufficient_time_before_dispatch",
+                        request_id="",
+                        terminal=True,
+                        remaining_ms=max(0, int(final_remaining * 1000)),
+                        min_required_ms=int(
+                            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS * 1000
+                        ),
+                    )
             sample_id = "nqv-view-1553" + str(len(dispatches) + 10)
             seen.add(sample_id)
             return closed_root(sample_id)
@@ -22487,6 +22581,69 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "reserve, not recover repeatedly"
         )
 
+    # Regression #1563 live numbers: attempt1 cold HWUI stall=
+    # 3609.354ms terminal=false (claim spent), quiescence=440.646ms,
+    # attempt2 returned-tree sample1 closed=2743.1ms, poll=200ms,
+    # attempt3 budget_gate_insufficient_time terminal in 0.477ms,
+    # samples=1. Remaining at attempt3 is 3.007s: below the 4.40s
+    # reserve but above the 2.20s final-sample floor. One final warm
+    # dispatch at the same 2743.1ms speed proves sample2 closed inside
+    # the original 10s deadline; below the floor it still fails closed.
+    live1563_clock = {}
+    (live1563_state, _, live1563_samples), live1563_dispatches = (
+        stall_sequence_waiter(
+            ["cold-deferred-stall", "sample1", "final-sample2"],
+            durations={
+                "cold-deferred-stall": 3.609354,
+                "sample1": 2.7431,
+                "final-sample2": 2.7431,
+            },
+            clock_log=live1563_clock,
+        )
+    )
+    live1563_remaining_at_final = 10.0 - (
+        3.609354 + 0.440646 + 2.7431 + 0.200
+    )
+    if (
+        live1563_state != "closed"
+        or len(live1563_samples) != 2
+        or live1563_dispatches != [
+            "cold-deferred-stall", "sample1", "final-sample2",
+        ]
+        or len(live1563_clock.get("sleeps", [])) != 2
+        or abs(live1563_clock["sleeps"][0] - 0.440646) > 0.000001
+        or abs(live1563_clock["sleeps"][1] - 0.200) > 0.000001
+        or abs(live1563_clock["elapsed"] - 9.7362) > 0.000001
+        or live1563_clock["elapsed"] >= live1563_clock["deadline"]
+        or not (
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            <= live1563_remaining_at_final
+            < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        )
+    ):
+        raise AssertionError(
+            "#1563 stall+sample1+final-sample2 did not prove stable "
+            "closure inside the original deadline: "
+            + repr((live1563_state, len(live1563_samples),
+                    live1563_dispatches, live1563_clock))
+        )
+    try:
+        stall_sequence_waiter(
+            ["cold-deferred-stall", "sample1", "final-sample2"],
+            durations={
+                "cold-deferred-stall": 3.609354,
+                "sample1": 3.600,
+                "final-sample2": 2.7431,
+            },
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "final sample below the 2.20s floor must fail closed at "
+            "the budget gate, not dispatch"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -22507,7 +22664,10 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "invalid-warm-identity=fail-closed "
         "#1561-live sample1=1506.106ms stall=2561.947ms "
         "progress-not-published-capped=400ms reserve-preserved=4400ms+50ms-guard "
-        "invalid-progress-owner=fail-closed persistent-progress=fail-closed",
+        "invalid-progress-owner=fail-closed persistent-progress=fail-closed "
+        "#1563-live cold-stall=3609.354ms sample1=2743.1ms "
+        "final-sample-floor=2200ms remaining=3007ms sample2=stable-closed "
+        "below-final-floor=fail-closed",
         flush=True,
     )
 

@@ -414,7 +414,8 @@ def contract(source: str) -> tuple[str, ...]:
         "previous_snapshot_root=last_verified_root, "
         "seen_request_ids=seen_request_ids, "
         "defer_start_stall_retry=observation_deadline is not None, "
-        "menu_retry_state=menu_retry_state)",
+        "menu_retry_state=menu_retry_state, "
+        "final_sample_dispatch=final_sample_dispatch)",
         mode="eval",
     ).body
     observer_route_shape_valid = (
@@ -2244,12 +2245,25 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
     # (cushion above the 4.20s dispatch floor); charging the reserve plus
     # the cold 2.75s marker window again terminally failed attempt3.
     required_snapshot_tokens = (
-        "result_read_reserve_seconds=APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
-        "deadline - time.monotonic() - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
-        "readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        "result_read_reserve_seconds=dispatch_floor",
+        "deadline - time.monotonic() - dispatch_floor",
+        "readiness_deadline = deadline - dispatch_floor",
         "if marker_remaining <= 0.0:",
+        # #1563: final-sample floor only with proven closed sample +
+        # verified owner; progress wait capped at deadline-result.
+        "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS",
+        "final_progress_cap = (",
     )
     if any(token not in snapshot_source for token in required_snapshot_tokens):
+        return ("menu-warm-revalidation-double-charges-reserve",)
+    if any(
+        token not in waiter_source
+        for token in (
+            "final_sample_dispatch=final_sample_dispatch",
+            "len(samples) == 1",
+            'last_state == "closed"',
+        )
+    ):
         return ("menu-warm-revalidation-double-charges-reserve",)
     # #1555: a cold first dispatch has no prior sample, so its exact HWUI
     # stall must defer to the waiter under the 5.50s cold-route floor
@@ -2328,8 +2342,8 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "ui-tree-state-forwarding-removed",
-            "menu_retry_state=menu_retry_state,\n        )",
-            "menu_retry_state=None,\n        )",
+            "menu_retry_state=menu_retry_state,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
+            "menu_retry_state=None,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
             "menu-shared-fresh-nonce-retry-ui-tree-snapshot-forwarding-missing",
         ),
         (
@@ -2364,7 +2378,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "warm-revalidation-double-charge-restored",
-            "readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+            "readiness_deadline = deadline - dispatch_floor",
             "readiness_deadline = deadline - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
             "menu-warm-revalidation-double-charges-reserve",
         ),
@@ -2459,6 +2473,18 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
         (
+            "final-sample-forwarding-removed",
+            "menu_retry_state=menu_retry_state,\n                    final_sample_dispatch=final_sample_dispatch,",
+            "menu_retry_state=menu_retry_state,\n                    final_sample_dispatch=False",
+            "menu-warm-revalidation-double-charges-reserve",
+        ),
+        (
+            "final-sample-progress-cap-removed",
+            "final_progress_cap = (",
+            "final_progress_cap_removed = (",
+            "menu-warm-revalidation-double-charges-reserve",
+        ),
+        (
             "receipt-missing-result-guard-removed",
             "result_code in (None, 100)",
             "result_code in (None, 0, 100)",
@@ -2476,7 +2502,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress=26/26",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample=28/28",
         flush=True,
     )
 
@@ -3613,6 +3639,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             seen_request_ids=None,
             defer_start_stall_retry=False,
             menu_retry_state=None,
+            final_sample_dispatch=False,
         ):
             nonlocal snapshot_number
             if defer_start_stall_retry and observation_deadline is None:
@@ -4381,6 +4408,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         seen_request_ids=None,
         defer_start_stall_retry=False,
         menu_retry_state=None,
+        final_sample_dispatch=False,
     ):
         if defer_start_stall_retry and observation_deadline is None:
             raise AssertionError("scroll fixture enabled deferred HWUI retry without an observation deadline")
