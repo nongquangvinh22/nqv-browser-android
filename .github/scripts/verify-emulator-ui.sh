@@ -6364,7 +6364,15 @@ def application_ui_tree_snapshot(
             _menu_fresh_nonce_retry_count(menu_retry_state)
             if menu_retry_state is not None else None
         )
-        required = floor if retry_count == 0 else floor + 0.45
+        # Identity-not-consistent is a pre-dispatch wait: the readiness
+        # poll itself already waited for the Activity to resume, so a
+        # spent-claim identity failure needs only the untouched floor,
+        # not floor+cooldown double-charged (#1560 attempt3 terminal).
+        required = (
+            floor
+            if retry_count == 0 or transport_kind == "identity-not-consistent"
+            else floor + 0.45
+        )
         if (
             defer_start_stall_retry
             and menu_retry_state is not None
@@ -6435,7 +6443,17 @@ def application_ui_tree_snapshot(
         )
         effective_external_deadline = readiness_external_deadline
         if defer_start_stall_retry and menu_retry_state is not None:
-            identity_deadline = deadline - floor - 0.45
+            # Claim unspent: reserve the 0.45s cooldown margin after the
+            # poll. Claim already spent (e.g. HWUI stall #1560): this
+            # dispatch attempt is the funded retry, so the identity poll
+            # may use all slack above the untouched floor; charging the
+            # margin again left a ~0s poll window and terminal failure.
+            identity_margin = (
+                0.45
+                if _menu_fresh_nonce_retry_count(menu_retry_state) == 0
+                else 0.0
+            )
+            identity_deadline = deadline - floor - identity_margin
             if effective_external_deadline is None:
                 effective_external_deadline = identity_deadline
             else:
@@ -6453,6 +6471,22 @@ def application_ui_tree_snapshot(
                 error.recovery_context, dict
             ) else {}
             problems = context.get("problems") or []
+            # Hard wrong-owner problems raise separately inside the
+            # readiness poll and never reach here; every remaining
+            # validation problem is a transient generation/resume
+            # state, and empty problems means the poll cap expired or
+            # markers were unreadable before any validation (#1560
+            # attempt3, 65ms, terminal). All are non-observations:
+            # defer and let the retry re-prove owner/readiness, with
+            # the sample still bound to the previous owner.
+            hard_identity_problems = {
+                "receiver-process-mismatch",
+                "receiver-expected-Activity-mismatch",
+                "activity-process-mismatch",
+                "activity-owner-mismatch",
+                "receiver-thread-mismatch",
+                "receiver-class-mismatch",
+            }
             soft_identity_problems = {
                 "activity-not-resumed",
                 "activity-not-foreground",
@@ -6460,10 +6494,17 @@ def application_ui_tree_snapshot(
                 "activity-instance-invalid",
                 "receiver-not-ready",
                 "activity-marker-not-fresh-for-receiver-generation",
+                "receiver-pid-not-live",
+                "activity-pid-not-live",
+                "receiver-activity-pid-mismatch",
+                "process-instance-mismatch",
+                "application-start-time-missing",
+                "application-start-generation-mismatch",
+                "receiver-ready-time-invalid",
             }
             if (
                 error.code != "acceptance_identity_not_consistent"
-                or not problems
+                or set(problems).intersection(hard_identity_problems)
                 or not set(problems).issubset(soft_identity_problems)
                 or not defer_start_stall_retry
             ):
@@ -20428,9 +20469,17 @@ def wait_for_menu_observation_until_decisive(
                         if last_verified_root is not None
                         else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
                     )
+                    # Identity failure already waited in the readiness
+                    # poll; only dispatch-involved transport failures
+                    # need the extra 0.45s cooldown above the floor.
+                    transport_cooldown_margin = (
+                        0.0
+                        if error.code == "snapshot_identity_not_consistent"
+                        else 0.45
+                    )
                     deferred_transport_cooldown = (
                         deferred_transport_retry_remaining + 0.000001
-                            >= transport_floor + 0.45
+                            >= transport_floor + transport_cooldown_margin
                         and _menu_dispatch_transport_context_valid(
                             error, last_verified_root, seen_request_ids,
                             deferred_transport_retry_remaining, 0.50,
@@ -21672,6 +21721,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 "cold-receipt-transport",
                 "identity-paused", "identity-paused-2",
                 "invalid-identity-paused",
+                "warm-identity-paused", "invalid-warm-identity-paused",
             ):
                 transport_id = "nqv-view-1556" + str(len(dispatches) + 20)
                 seen.add(transport_id)
@@ -21701,6 +21751,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 elif action in (
                     "identity-paused", "identity-paused-2",
                     "invalid-identity-paused",
+                    "warm-identity-paused", "invalid-warm-identity-paused",
                 ):
                     # #1557: paused/not-foreground Activity before any
                     # dispatch; readiness may not be claimed.
@@ -21709,7 +21760,19 @@ def _test_menu_deferred_hwui_retry_fixtures():
                         transport_kind="identity-not-consistent",
                         readiness=None, previous_identity=None,
                     )
-                    if action == "invalid-identity-paused":
+                    if action in (
+                        "warm-identity-paused",
+                        "invalid-warm-identity-paused",
+                    ):
+                        # #1560: warm identity failure after sample1,
+                        # bound to the previous sample's exact owner.
+                        transport_context["previous_identity"] = dict(
+                            previous_identity
+                        )
+                    if action in (
+                        "invalid-identity-paused",
+                        "invalid-warm-identity-paused",
+                    ):
                         transport_context["expected_activity"] = "PrivateActivity"
                 raise UiObservationUnavailableError(
                     "fixture: proven dispatch transport non-observation",
@@ -22148,6 +22211,93 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "identity deferral with mismatched Activity must fail closed"
         )
 
+    # Regression #1560 live numbers: sample1=1384.651ms closed, poll
+    # 200ms, attempt2 HWUI start-stall=2555.008ms (claim spent),
+    # quiescence=900ms, attempt3 identity-not-consistent=65.489ms
+    # terminal, samples=1. The identity poll cap charged floor+0.45
+    # again after the stall claim and transient/empty identity
+    # problems were not deferrable. Warm identity after the stall is
+    # a proven non-observation: cooldown at the untouched floor, then
+    # sample2 proves stable closure. Boundary variant: identity wait
+    # 500ms leaves remaining 4.460s (floor <= remaining < floor+0.45)
+    # and must still recover; mismatched warm Activity fails closed.
+    live1560_clock = {}
+    (live1560_state, _, live1560_samples), live1560_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "warm-identity-paused", "sample2"],
+            durations={
+                "sample1": 1.384651,
+                "deferred-stall": 2.555008,
+                "warm-identity-paused": 0.065489,
+                "sample2": 1.384651,
+            },
+            clock_log=live1560_clock,
+        )
+    )
+    live1560_remaining_at_identity = 10.0 - (
+        1.384651 + 0.200 + 2.555008 + 0.900 + 0.065489
+    )
+    if (
+        live1560_state != "closed"
+        or len(live1560_samples) != 2
+        or live1560_dispatches != [
+            "sample1", "deferred-stall", "warm-identity-paused", "sample2",
+        ]
+        or abs(live1560_clock["elapsed"] - 6.534651) > 0.000001
+        or live1560_clock["elapsed"] >= live1560_clock["deadline"]
+        or live1560_remaining_at_identity
+            < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    ):
+        raise AssertionError(
+            "#1560 sample1+stall+warm-identity+sample2 did not prove "
+            "stable closure inside the original deadline: "
+            + repr((live1560_state, len(live1560_samples),
+                    live1560_dispatches, live1560_clock))
+        )
+    boundary1560_clock = {}
+    (boundary1560_state, _, boundary1560_samples), boundary1560_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "warm-identity-paused", "sample2"],
+            durations={
+                "sample1": 1.384651,
+                "deferred-stall": 2.555008,
+                "warm-identity-paused": 0.500,
+                "sample2": 1.384651,
+            },
+            clock_log=boundary1560_clock,
+        )
+    )
+    boundary1560_remaining = 10.0 - (
+        1.384651 + 0.200 + 2.555008 + 0.900 + 0.500
+    )
+    if (
+        boundary1560_state != "closed"
+        or len(boundary1560_samples) != 2
+        or not (
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            <= boundary1560_remaining
+            < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45
+        )
+        or boundary1560_clock["elapsed"] >= boundary1560_clock["deadline"]
+    ):
+        raise AssertionError(
+            "#1560 boundary warm-identity at floor<=remaining<floor+0.45 "
+            "did not recover without a new claim: "
+            + repr((boundary1560_state, len(boundary1560_samples),
+                    boundary1560_dispatches, boundary1560_clock))
+        )
+    try:
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall",
+             "invalid-warm-identity-paused", "sample2"]
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "warm identity deferral with mismatched Activity must fail closed"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -22162,7 +22312,10 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "#1556-live sample1=1312.931ms receipt-transport=860.224ms fresh-nonce-sample2=stable-closed "
         "transport-second=bounded-cooldown owner-probe+cold-receipt=shared-claim invalid-owner=fail-closed "
         "#1557-live identity-paused=bounded-deferral+shared-claim paused-then-resumed=stable-closed/2-samples "
-        "paused-forever=claim+cooldown-then-fail-closed invalid-identity=fail-closed",
+        "paused-forever=claim+cooldown-then-fail-closed invalid-identity=fail-closed "
+        "#1560-live sample1=1384.651ms stall=2555.008ms warm-identity=65.489ms "
+        "claim-spent-identity=floor-only-cooldown boundary-floor-to-floor+450ms=recovered "
+        "invalid-warm-identity=fail-closed",
         flush=True,
     )
 

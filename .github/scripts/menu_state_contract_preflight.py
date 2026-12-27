@@ -2229,6 +2229,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "_menu_dispatch_transport_context_valid(",
         "transport_quiescence_seconds = min(",
         "time.sleep(transport_quiescence_seconds)",
+        "transport_cooldown_margin = (",
     )
     if any(token not in waiter_source for token in required_waiter_tokens):
         return ("menu-proven-nonobservation-streak-preservation-missing",)
@@ -2266,8 +2267,12 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         # helper; its poll is capped at slack above floor+cooldown.
         '"identity-not-consistent", ""',
         "def _readiness_with_identity_deferral(",
-        "identity_deadline = deadline - floor - 0.45",
+        "identity_deadline = deadline - floor - identity_margin",
         "set(problems).issubset(soft_identity_problems)",
+        "set(problems).intersection(hard_identity_problems)",
+        # #1560: claim-spent identity poll/cooldown charge only the
+        # untouched floor, never floor+0.45 double-charged.
+        "transport_kind == \"identity-not-consistent\"",
         "receipt_missing_transport = (",
         "result_code in (None, 100)",
         "outcome=receipt-read-timeout",
@@ -2414,7 +2419,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "identity-poll-cap-removed",
-            "identity_deadline = deadline - floor - 0.45",
+            "identity_deadline = deadline - floor - identity_margin",
             "identity_deadline = deadline",
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
@@ -2422,6 +2427,18 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "identity-soft-guard-removed",
             "set(problems).issubset(soft_identity_problems)",
             "True",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "identity-claim-spent-margin-restored",
+            "identity_deadline = deadline - floor - identity_margin",
+            "identity_deadline = deadline - floor - 0.45",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "identity-hard-guard-removed",
+            "set(problems).intersection(hard_identity_problems)",
+            "set()",
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
         (
@@ -2442,7 +2459,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity=22/22",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity=24/24",
         flush=True,
     )
 
