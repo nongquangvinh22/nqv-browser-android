@@ -3854,6 +3854,7 @@ def wait_for_launcher_observation_readiness(label):
                 "input-inbound-queue-not-empty",
                 "input-dispatch-disabled",
                 "input-dispatch-frozen",
+                "input-dispatch-state-unreported",
             }
             if record["status"] in retryable_transient_statuses:
                 if stable_count > 0:

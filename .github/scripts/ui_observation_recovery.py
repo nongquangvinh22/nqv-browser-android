@@ -500,14 +500,24 @@ def _launcher_dispatch_state(
 ) -> str:
     """Distinguish explicit dispatcher state from missing or ambiguous dump fields."""
     def parse_boolean(values: list[str]) -> bool | None:
-        if len(values) != 1:
+        # dumpsys input may report the dispatcher fields once per display/
+        # section. Unanimous duplicates are explicit evidence (live #1559:
+        # DispatchEnabled true/true, DispatchFrozen false/false); missing,
+        # unrecognized or conflicting values remain unreported.
+        if not values:
             return None
-        value = str(values[0]).strip().casefold()
-        if value in ("1", "true"):
-            return True
-        if value in ("0", "false"):
-            return False
-        return None
+        parsed = []
+        for raw in values:
+            value = str(raw).strip().casefold()
+            if value in ("1", "true"):
+                parsed.append(True)
+            elif value in ("0", "false"):
+                parsed.append(False)
+            else:
+                return None
+        if len(set(parsed)) != 1:
+            return None
+        return parsed[0]
 
     dispatch_enabled = parse_boolean(dispatch_enabled_values)
     dispatch_frozen = parse_boolean(dispatch_frozen_values)
@@ -1483,6 +1493,7 @@ def validate_launcher_readiness_contract() -> None:
             "input-inbound-queue-not-empty",
             "input-dispatch-disabled",
             "input-dispatch-frozen",
+            "input-dispatch-state-unreported",
         }
         if (
             len(transient_bindings) != 1
@@ -2261,7 +2272,7 @@ def validate_launcher_readiness_contract() -> None:
                         stable_before_last = 1
                     previous_pid = item["pid"]
                     previous_signature = item["signature"]
-                elif item["status"] in (active, conflict, pending, inbound, dispatch_disabled, dispatch_frozen):
+                elif item["status"] in (active, conflict, pending, inbound, dispatch_disabled, dispatch_frozen, unreported_dispatch):
                     stable_before_last = 0
                     previous_pid = ""
                     previous_signature = ""
@@ -2272,7 +2283,7 @@ def validate_launcher_readiness_contract() -> None:
                     stable_after += 1
                 else:
                     stable_after = 1
-            elif last["status"] in (active, conflict, pending, inbound, dispatch_disabled, dispatch_frozen):
+            elif last["status"] in (active, conflict, pending, inbound, dispatch_disabled, dispatch_frozen, unreported_dispatch):
                 stable_after = 0
             touch_state = (
                 "active" if last["status"] == active else
@@ -2315,6 +2326,7 @@ def validate_launcher_readiness_contract() -> None:
             (conflict, "ready-active-idle-conflict-ready-ready", "conflicting touch-state"),
             (dispatch_disabled, "ready-dispatch-disabled-ready-ready", "explicitly disabled input dispatcher"),
             (dispatch_frozen, "ready-dispatch-frozen-ready-ready", "explicitly frozen input dispatcher"),
+            (unreported_dispatch, "ready-dispatch-unreported-ready-ready", "unreported dispatcher state (non-observation)"),
         ):
             sequence = [ready_a, transient_status, ready_a, ready_a]
             record, calls, elapsed, error = execute_case(sequence)
@@ -2341,15 +2353,30 @@ def validate_launcher_readiness_contract() -> None:
                 + case_evidence("persistent-active-until-reserve-exhausted", persistent_sequence, calls, elapsed, error)
             )
 
-        unreported_sequence = [unreported_dispatch]
+        # Live #1559 shape: first probe unreported with deadline/samples
+        # remaining must poll (non-observation), then reacquire two stable
+        # ready samples within the unchanged reserve.
+        unreported_sequence = [unreported_dispatch, ready_a, ready_a]
         record, calls, elapsed, error = execute_case(unreported_sequence)
+        if error is not None or record is None or calls != 3:
+            raise AssertionError(
+                "unreported dispatcher state with reserve remaining must poll until two stable ready samples; "
+                + case_evidence("unreported-then-ready-ready", unreported_sequence, calls, elapsed, error)
+            )
+        persistent_unreported = [unreported_dispatch]
+        record, calls, elapsed, error = execute_case(persistent_unreported)
         if (
-            record is not None or error is None or calls != 1
-            or "terminal Launcher readiness failure" not in error
+            record is not None or error is None or calls < 3 or elapsed >= 4.5
+            or not any(
+                marker in error for marker in (
+                    "launcher readiness could not reserve a complete",
+                    "insufficient remaining budget for the next complete",
+                )
+            )
         ):
             raise AssertionError(
-                "missing or ambiguous dispatcher state must remain immediately fail-closed; "
-                + case_evidence("unreported-dispatch-state", unreported_sequence, calls, elapsed, error)
+                "persistent unreported dispatcher state must fail closed only when the reserve cannot fit two complete probes; "
+                + case_evidence("persistent-unreported-until-reserve-exhausted", persistent_unreported, calls, elapsed, error)
             )
 
         invalid_after_stable_sequence = [
@@ -2473,20 +2500,56 @@ def validate_launcher_readiness_contract() -> None:
                 "input-dispatch-state-unreported",
             ),
             (
-                "dispatch-enabled-duplicate",
+                "dispatch-enabled-duplicate-conflicting",
                 input_state.replace(
                     "DispatchEnabled: 1",
-                    "DispatchEnabled: 1\nDispatchEnabled: 1",
+                    "DispatchEnabled: 1\nDispatchEnabled: 0",
                 ),
                 "input-dispatch-state-unreported",
+            ),
+            (
+                "dispatch-frozen-duplicate-conflicting",
+                input_state.replace(
+                    "DispatchFrozen: 0",
+                    "DispatchFrozen: 0\nDispatchFrozen: 1",
+                ),
+                "input-dispatch-state-unreported",
+            ),
+            (
+                "dispatch-disabled-duplicate-unanimous",
+                input_state.replace(
+                    "DispatchEnabled: 1",
+                    "DispatchEnabled: 0\nDispatchEnabled: false",
+                ),
+                "input-dispatch-disabled",
+            ),
+            (
+                "dispatch-frozen-duplicate-unanimous",
+                input_state.replace(
+                    "DispatchFrozen: 0",
+                    "DispatchFrozen: 1\nDispatchFrozen: true",
+                ),
+                "input-dispatch-frozen",
             ),
         ):
             assert_case(
                 case_name, expected_status,
                 readiness(**{**common, "input_dump": api_input}, window_dump=focus),
                 api_input,
-                reason="only exact, unique dispatcher boolean fields may establish readiness or a transient state",
+                reason="only exact, unanimous dispatcher boolean fields may establish readiness or a transient state; conflicting duplicates fail closed",
             )
+        # Live #1559 exact evidence: enabled true/true, frozen false/false.
+        live_1559_input = input_state.replace(
+            "DispatchEnabled: 1\nDispatchFrozen: 0",
+            "DispatchEnabled: true\nDispatchEnabled: true\n"
+            "DispatchFrozen: false\nDispatchFrozen: false",
+        )
+        assert_case(
+            "live-1559-duplicate-unanimous-dispatch", "ready",
+            readiness(**{**common, "input_dump": live_1559_input}, window_dump=focus),
+            live_1559_input, require_signature=True,
+            reason="unanimous duplicate dispatcher fields are explicit enabled/unfrozen evidence",
+        )
 
         modern_idle_input = input_state.replace(
             "TouchStatesByDisplay:\n  0: <no touched windows>",
@@ -2779,6 +2842,47 @@ def validate_launcher_readiness_contract() -> None:
         "transient conflicting touch-state after a ready sample must reset stability and reacquire two samples",
     )
     track("touch-conflict-polling")
+
+    def mutate_wait_transient_unreported(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and node.value == "input-dispatch-state-unreported"
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Launcher unreported-dispatch polling mutation must identify one retryable status")
+        return replace_ast_node(source, matches[0], '"input-dispatch-state-terminal"')
+
+    expect_mutation_rejected(
+        wait_src,
+        mutate_wait_transient_unreported,
+        lambda changed: launcher_wait_behavior_contract(changed, sample_src, probe_budget_src),
+        "remove transient Launcher unreported-dispatch polling",
+        "transient unreported dispatcher state (non-observation) after a ready sample must reset stability and reacquire two samples",
+    )
+    track("dispatch-unreported-polling")
+
+    def mutate_dispatch_unanimity(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ast.parse("len(set(parsed)) != 1", mode="eval").body, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Launcher dispatch unanimity mutation expected one guard")
+        return replace_ast_node(source, matches[0].test, "False")
+
+    expect_mutation_rejected(
+        policy,
+        mutate_dispatch_unanimity,
+        readiness_behavior_contract,
+        "accept conflicting duplicate dispatcher fields",
+        "only exact, unanimous dispatcher boolean fields may establish readiness or a transient state; conflicting duplicates fail closed",
+    )
+    track("dispatch-duplicate-unanimity")
 
     def mutate_shell_literal(source, contains, replacement):
         tree = ast.parse(source)
@@ -3132,6 +3236,7 @@ def validate_launcher_readiness_contract() -> None:
         "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection",
         "foreign-dialog-focus", "touch-active-rejected", "touch-active-polling",
         "transient-after-ready-reset", "touch-conflict-polling",
+        "dispatch-unreported-polling", "dispatch-duplicate-unanimity",
     }
     if set(mutations) != expected_mutations or len(mutations) != len(expected_mutations):
         raise AssertionError("Launcher AST mutation coverage incomplete: " + repr(mutations))
