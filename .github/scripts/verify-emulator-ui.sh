@@ -6935,6 +6935,31 @@ def application_ui_tree_snapshot(
             code="snapshot_progress_budget_unavailable",
             request_id=request_id, terminal=True,
         )
+    # #1561: after the shared claim is spent, this dispatch is funded by
+    # the untouched reserve. Waiting the full Main-Looper watchdog for a
+    # nonce that never publishes burns that reserve and leaves nothing
+    # for another sample (attempt3 progress-not-published 2692ms,
+    # samples=1). Cap this one progress wait so the full reserve stays
+    # intact for one fresh-nonce redispatch; the abandoned nonce is
+    # never reused and its late publication is ignored by nonce binding.
+    if (
+        defer_start_stall_retry
+        and menu_retry_state is not None
+        and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
+        and not menu_retry_state.get("progress_fallback_preserved", False)
+    ):
+        progress_fallback_floor = (
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            if warm_candidate
+            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        )
+        # 50ms guard so poll/raise overhead cannot dip below the floor.
+        progress_fallback_cap = (
+            deadline - progress_fallback_floor - 0.05 - progress_started
+        )
+        if 0.12 <= progress_fallback_cap < progress_timeout:
+            progress_timeout = progress_fallback_cap
+            menu_retry_state["progress_fallback_preserved"] = True
     progress_deadline = progress_started + progress_timeout
 
     def read_app_owned_progress(_remaining):
@@ -7272,9 +7297,30 @@ def application_ui_tree_snapshot(
             progress_output = first_progress_wait["progressOutput"]
             progress_state = first_progress_wait["state"]
             progress_problems = first_progress_wait["problems"]
-            # Typed terminal: a plain RuntimeError here lost its code at the
+            # Typed error: a plain RuntimeError here lost its code at the
             # ui_tree fallback boundary and was mislabelled
             # app_view_snapshot_terminal (Emulator #1555, samples=0).
+            # Transient progress states (missing/queued/started/stale) are
+            # a proven non-observation in the bounded menu waiter: the
+            # nonce never published, so it neither confirms nor
+            # contradicts the previous sample. Defer through the shared
+            # claim/cooldown while the reserve still funds a redispatch;
+            # owner-invalid/mismatch/write-failed stays terminal.
+            progress_floor = (
+                APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                if warm_candidate
+                else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+            )
+            progress_deferrable = (
+                defer_start_stall_retry
+                and menu_retry_state is not None
+                and seen_request_ids is not None
+                and progress_state in (
+                    "progress-missing", "queued-not-started",
+                    "started-not-finished", "stale-progress-nonce",
+                )
+                and deadline - time.monotonic() + 0.000001 >= progress_floor
+            )
             raise UiObservationUnavailableError(
                 "uiautomator-ui-tree-" + progress_state + ": "
                 f"request={request_id}; progressWaitElapsedMs={first_progress_wait['elapsedMs']}; "
@@ -7283,7 +7329,30 @@ def application_ui_tree_snapshot(
                 f"lastReadError={first_progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={owner_line!r}",
                 code="app_view_snapshot_progress_not_published",
                 request_id=request_id,
-                terminal=True,
+                terminal=not progress_deferrable,
+                next_allowed_at=(
+                    time.monotonic() if progress_deferrable else None
+                ),
+                remaining_ms=max(
+                    0, int((deadline - time.monotonic()) * 1000)
+                ),
+                min_required_ms=int(progress_floor * 1000),
+                recovery_context=(
+                    {
+                        "transport_kind": "progress-not-published",
+                        "progress_state": progress_state,
+                        "readiness": readiness,
+                        "expected_activity": expected_activity,
+                        "expected_process": expected_process,
+                        "owner_kind": owner_kind,
+                        "previous_identity": (
+                            dict(previous_identity)
+                            if previous_identity is not None else None
+                        ),
+                        "request_id": request_id,
+                    }
+                    if progress_deferrable else None
+                ),
             )
     progress = progress_wait["progress"]
     progress_output = progress_wait["progressOutput"]
@@ -19683,6 +19752,7 @@ def _new_menu_fresh_nonce_retry_state(absolute_deadline):
         "retry_kind": None,
         "failed_request_id": None,
         "absolute_deadline": deadline,
+        "progress_fallback_preserved": False,
     }
 
 
@@ -19699,6 +19769,8 @@ def _menu_fresh_nonce_retry_count(retry_state, absolute_deadline=None):
         raise ValueError("menu retry state lost its absolute deadline")
     if not math.isfinite(state_deadline) or type(count) is not int or count not in (0, 1):
         raise ValueError("menu retry state count/deadline is invalid")
+    if type(retry_state.get("progress_fallback_preserved", False)) is not bool:
+        raise ValueError("menu retry state progress fallback flag is invalid")
     if count == 0 and (kind is not None or failed_request_id is not None):
         raise ValueError("unused menu retry state cannot contain a consumed retry receipt")
     if count == 1 and (
@@ -19887,6 +19959,7 @@ def _menu_dispatch_transport_context_valid(
         "snapshot_dispatch_receipt_unavailable",
         "snapshot_owner_probe_unavailable",
         "snapshot_identity_not_consistent",
+        "app_view_snapshot_progress_not_published",
     ):
         return False
     if error.terminal is not False or not isinstance(seen_request_ids, set):
@@ -19928,6 +20001,7 @@ def _menu_dispatch_transport_context_valid(
         "cold-receipt-missing",
         "owner-probe-unavailable",
         "identity-not-consistent",
+        "progress-not-published",
     ):
         return False
     if error.code == "snapshot_owner_probe_unavailable" and (
@@ -19939,7 +20013,18 @@ def _menu_dispatch_transport_context_valid(
     ):
         return False
     if error.code == "snapshot_dispatch_receipt_unavailable" and (
-        transport_kind in ("owner-probe-unavailable", "identity-not-consistent")
+        transport_kind in (
+            "owner-probe-unavailable", "identity-not-consistent",
+            "progress-not-published",
+        )
+    ):
+        return False
+    if error.code == "app_view_snapshot_progress_not_published" and (
+        transport_kind != "progress-not-published"
+        or context.get("progress_state") not in (
+            "progress-missing", "queued-not-started",
+            "started-not-finished", "stale-progress-nonce",
+        )
     ):
         return False
     readiness = context.get("readiness")
@@ -19989,7 +20074,10 @@ def _menu_dispatch_transport_context_valid(
         return expected_activity is None and expected_process is None
     if previous_identity is not None:
         return (
-            transport_kind in ("warm-receipt-unavailable", "warm-receipt-missing")
+            transport_kind in (
+                "warm-receipt-unavailable", "warm-receipt-missing",
+                "progress-not-published",
+            )
             and request_id != previous_identity.get("requestId")
             and expected_activity == previous_identity.get("activity")
             and expected_process == previous_identity.get("processName")
@@ -19999,7 +20087,7 @@ def _menu_dispatch_transport_context_valid(
             )
         )
     return (
-        transport_kind == "cold-receipt-missing"
+        transport_kind in ("cold-receipt-missing", "progress-not-published")
         and (owner_kind, expected_activity, expected_process) in (
             ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
             ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
@@ -20446,6 +20534,7 @@ def wait_for_menu_observation_until_decisive(
                 "snapshot_dispatch_receipt_unavailable",
                 "snapshot_owner_probe_unavailable",
                 "snapshot_identity_not_consistent",
+                "app_view_snapshot_progress_not_published",
             ):
                 deferred_transport_retry_remaining = deadline - time.monotonic()
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 0:
@@ -20474,7 +20563,10 @@ def wait_for_menu_observation_until_decisive(
                     # need the extra 0.45s cooldown above the floor.
                     transport_cooldown_margin = (
                         0.0
-                        if error.code == "snapshot_identity_not_consistent"
+                        if error.code in (
+                            "snapshot_identity_not_consistent",
+                            "app_view_snapshot_progress_not_published",
+                        )
                         else 0.45
                     )
                     deferred_transport_cooldown = (
@@ -20553,6 +20645,7 @@ def wait_for_menu_observation_until_decisive(
                 "snapshot_dispatch_receipt_unavailable",
                 "snapshot_owner_probe_unavailable",
                 "snapshot_identity_not_consistent",
+                "app_view_snapshot_progress_not_published",
             ):
                 retry_remaining = deferred_transport_retry_remaining
                 if deferred_transport_granted or deferred_transport_cooldown:
@@ -21722,6 +21815,8 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 "identity-paused", "identity-paused-2",
                 "invalid-identity-paused",
                 "warm-identity-paused", "invalid-warm-identity-paused",
+                "progress-not-published", "progress-not-published-2",
+                "invalid-progress-not-published",
             ):
                 transport_id = "nqv-view-1556" + str(len(dispatches) + 20)
                 seen.add(transport_id)
@@ -21774,6 +21869,21 @@ def _test_menu_deferred_hwui_retry_fixtures():
                         "invalid-warm-identity-paused",
                     ):
                         transport_context["expected_activity"] = "PrivateActivity"
+                elif action in (
+                    "progress-not-published", "progress-not-published-2",
+                    "invalid-progress-not-published",
+                ):
+                    # #1561: capped progress wait never published; proven
+                    # non-observation bound to previous owner/readiness.
+                    transport_code = "app_view_snapshot_progress_not_published"
+                    transport_context.update(
+                        transport_kind="progress-not-published",
+                        progress_state="queued-not-started",
+                    )
+                    if action == "invalid-progress-not-published":
+                        transport_context["readiness"] = dict(
+                            readiness, pid=pid + 1
+                        )
                 raise UiObservationUnavailableError(
                     "fixture: proven dispatch transport non-observation",
                     code=transport_code,
@@ -22298,6 +22408,85 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "warm identity deferral with mismatched Activity must fail closed"
         )
 
+    # Regression #1561 live numbers: sample1=1506.106ms closed, poll
+    # 200ms, attempt2 HWUI stall=2561.947ms (claim spent), quiescence
+    # 881.947ms, attempt3 progress-not-published terminal=2692.134ms,
+    # samples=1. The uncapped progress wait burned the reserve. Capped
+    # at 400ms it leaves the 4.40s reserve + 50ms guard, defers as a
+    # proven non-observation (no new claim), and sample2 closes.
+    live1561_clock = {}
+    (live1561_state, _, live1561_samples), live1561_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "progress-not-published",
+             "sample2"],
+            durations={
+                "sample1": 1.506106,
+                "deferred-stall": 2.561947,
+                "progress-not-published": 0.400,
+                "sample2": 1.506106,
+            },
+            clock_log=live1561_clock,
+        )
+    )
+    live1561_remaining_at_progress = 10.0 - (
+        1.506106 + 0.200 + 2.561947 + 0.881947 + 0.400
+    )
+    if (
+        live1561_state != "closed"
+        or len(live1561_samples) != 2
+        or live1561_dispatches != [
+            "sample1", "deferred-stall", "progress-not-published",
+            "sample2",
+        ]
+        or len(live1561_clock.get("sleeps", [])) != 2
+        or abs(live1561_clock["sleeps"][0] - 0.200) > 0.000001
+        or abs(live1561_clock["sleeps"][1] - 0.881947) > 0.000001
+        or abs(live1561_clock["elapsed"] - 7.056106) > 0.000001
+        or live1561_clock["elapsed"] >= live1561_clock["deadline"]
+        or abs(
+            live1561_remaining_at_progress
+            - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.05
+        ) > 0.000001
+    ):
+        raise AssertionError(
+            "#1561 sample1+stall+capped-progress+sample2 did not prove "
+            "stable closure inside the original deadline: "
+            + repr((live1561_state, len(live1561_samples),
+                    live1561_dispatches, live1561_clock))
+        )
+    try:
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall",
+             "invalid-progress-not-published", "sample2"]
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "progress-not-published with changed readiness owner must "
+            "fail closed, not preserve the closed streak"
+        )
+    # Persistent progress-not-published: second capped failure leaves
+    # less than the reserve and fails closed, never a third recovery.
+    try:
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "progress-not-published",
+             "progress-not-published-2", "sample2"],
+            durations={
+                "sample1": 1.506106,
+                "deferred-stall": 2.561947,
+                "progress-not-published": 0.400,
+                "progress-not-published-2": 0.400,
+            },
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "persistent progress-not-published must fail closed at the "
+            "reserve, not recover repeatedly"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -22315,7 +22504,10 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "paused-forever=claim+cooldown-then-fail-closed invalid-identity=fail-closed "
         "#1560-live sample1=1384.651ms stall=2555.008ms warm-identity=65.489ms "
         "claim-spent-identity=floor-only-cooldown boundary-floor-to-floor+450ms=recovered "
-        "invalid-warm-identity=fail-closed",
+        "invalid-warm-identity=fail-closed "
+        "#1561-live sample1=1506.106ms stall=2561.947ms "
+        "progress-not-published-capped=400ms reserve-preserved=4400ms+50ms-guard "
+        "invalid-progress-owner=fail-closed persistent-progress=fail-closed",
         flush=True,
     )
 

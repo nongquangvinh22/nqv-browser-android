@@ -2273,6 +2273,11 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         # #1560: claim-spent identity poll/cooldown charge only the
         # untouched floor, never floor+0.45 double-charged.
         "transport_kind == \"identity-not-consistent\"",
+        # #1561: capped progress wait preserves the reserve and a
+        # transient progress-not-published defers like transport.
+        '"progress-not-published",',
+        '"progress_fallback_preserved"',
+        "progress_timeout = progress_fallback_cap",
         "receipt_missing_transport = (",
         "result_code in (None, 100)",
         "outcome=receipt-read-timeout",
@@ -2442,6 +2447,18 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
         (
+            "progress-fallback-cap-removed",
+            "            progress_timeout = progress_fallback_cap",
+            "            pass",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "progress-deferral-kind-removed",
+            '"transport_kind": "progress-not-published",',
+            '"transport_kind": "progress-terminal",',
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
             "receipt-missing-result-guard-removed",
             "result_code in (None, 100)",
             "result_code in (None, 0, 100)",
@@ -2459,7 +2476,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity=24/24",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress=26/26",
         flush=True,
     )
 
