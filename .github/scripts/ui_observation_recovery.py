@@ -395,6 +395,7 @@ def app_view_snapshot_start_stall_retry_allowed(
     expected_process: str,
     remaining_seconds: float,
     retry_count: int = 0,
+    final_sample_floor: bool = False,
 ) -> bool:
     """Allow one fresh-nonce retry only for the measured foreground HWUI start stall."""
     remaining = float(remaining_seconds)
@@ -451,7 +452,10 @@ def app_view_snapshot_start_stall_retry_allowed(
     if progress.get("processInstanceId") != readiness.get("processInstanceId"):
         return False
     required_retry_budget = (
-        APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+        # #1565: proven final sample + bounded cooldown.
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS + 0.45
+        if final_sample_floor
+        else APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
         + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
         + APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS
         + APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS

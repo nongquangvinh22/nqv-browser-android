@@ -6377,14 +6377,20 @@ def application_ui_tree_snapshot(
             else "snapshot_dispatch_receipt_unavailable"
         )
         remaining = deadline - time.monotonic()
-        floor = (
-            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-            if previous_identity is not None
-            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
-        )
         retry_count = (
             _menu_fresh_nonce_retry_count(menu_retry_state)
             if menu_retry_state is not None else None
+        )
+        # #1565: claim spent + proven closed sample1: the recovery
+        # dispatch is the final sample, so its floor is the 2.20s
+        # final-sample minimum, not the full 4.40s reserve. Claim
+        # unspent keeps the reserve (the waiter claim requires it).
+        floor = (
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            if final_sample and retry_count == 1
+            else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            if previous_identity is not None
+            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
         )
         # Identity-not-consistent is a pre-dispatch wait: the readiness
         # poll itself already waited for the Activity to resume, so a
@@ -6991,6 +6997,16 @@ def application_ui_tree_snapshot(
         progress_fallback_cap = (
             deadline - progress_fallback_floor - 0.05 - progress_started
         )
+        if progress_fallback_cap < 0.12 and final_sample:
+            # #1565: quiescence + pre-progress overhead already spent
+            # the slack above the reserve, so the reserve cap had no
+            # room and the uncapped watchdog burned 2857ms terminal.
+            # Cap instead at the 2.20s final-sample floor + guard so
+            # one final dispatch still fits the original deadline.
+            progress_fallback_floor = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            progress_fallback_cap = (
+                deadline - progress_fallback_floor - 0.05 - progress_started
+            )
         if 0.12 <= progress_fallback_cap < progress_timeout:
             progress_timeout = progress_fallback_cap
             menu_retry_state["progress_fallback_preserved"] = True
@@ -7034,6 +7050,11 @@ def application_ui_tree_snapshot(
             expected_process,
             retry_remaining,
             retry_count=0,
+            final_sample_floor=(
+                final_sample
+                and menu_retry_state is not None
+                and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
+            ),
         )
         if defer_start_stall_retry:
             deferred_remaining = deadline - time.monotonic()
@@ -7080,7 +7101,11 @@ def application_ui_tree_snapshot(
                 and menu_retry_state is not None
                 and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
                 and deferred_remaining + 0.000001
-                    >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45
+                    >= (
+                        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                        if final_sample
+                        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                    ) + 0.45
             ):
                 # Second consecutive proven stall: the one fresh-nonce claim
                 # is already spent, so make no new claim. Hand the waiter a
@@ -7097,7 +7122,11 @@ def application_ui_tree_snapshot(
                     terminal=False,
                     next_allowed_at=time.monotonic() + 0.45,
                     remaining_ms=max(0, int(deferred_remaining * 1000)),
-                    min_required_ms=int(APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS * 1000),
+                    min_required_ms=int((
+                        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                        if final_sample
+                        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                    ) * 1000),
                     recovery_context={
                         "progress": first_progress_wait.get("progress"),
                         "readiness": readiness,
@@ -7341,7 +7370,11 @@ def application_ui_tree_snapshot(
             # claim/cooldown while the reserve still funds a redispatch;
             # owner-invalid/mismatch/write-failed stays terminal.
             progress_floor = (
-                APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                if final_sample
+                and menu_retry_state is not None
+                and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
+                else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                 if warm_candidate
                 else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
             )
@@ -19878,7 +19911,7 @@ def _menu_consume_fresh_nonce_retry(
 
 def _menu_hwui_stall_context_valid(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
-    max_next_allowed_delay_seconds,
+    max_next_allowed_delay_seconds, final_sample_floor=False,
 ):
     """Prove a foreground HWUI start stall produced no observation.
 
@@ -19899,9 +19932,16 @@ def _menu_hwui_stall_context_valid(
         max_delay = float(max_next_allowed_delay_seconds)
     except (TypeError, ValueError):
         return False
+    # #1565: proven closed sample1 + verified owner may fund the
+    # recovery at the 2.20s final-sample floor; otherwise reserve.
+    stall_floor = (
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        if final_sample_floor and previous_snapshot_root is not None
+        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    )
     if (
         not math.isfinite(remaining)
-        or remaining + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        or remaining + 0.000001 < stall_floor
         or not math.isfinite(next_allowed_at)
         or not math.isfinite(max_delay)
         or max_delay < 0.0
@@ -19961,6 +20001,7 @@ def _menu_hwui_stall_context_valid(
         context.get("progress"), readiness, expected_activity, expected_process,
         remaining,
         retry_count=0,
+        final_sample_floor=final_sample_floor,
     )
 
 
@@ -19998,7 +20039,7 @@ def _menu_deferred_hwui_retry_context_allowed(
 
 def _menu_dispatch_transport_context_valid(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
-    max_next_allowed_delay_seconds,
+    max_next_allowed_delay_seconds, final_sample_floor=False,
 ):
     """Prove a dispatch/owner transport failure produced no observation.
 
@@ -20028,9 +20069,14 @@ def _menu_dispatch_transport_context_valid(
         max_delay = float(max_next_allowed_delay_seconds)
     except (TypeError, ValueError):
         return False
+    transport_floor = (
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        if final_sample_floor and previous_snapshot_root is not None
+        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    )
     if (
         not math.isfinite(remaining)
-        or remaining + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        or remaining + 0.000001 < transport_floor
         or not math.isfinite(next_allowed_at)
         or not math.isfinite(max_delay)
         or max_delay < 0.0
@@ -20594,6 +20640,12 @@ def wait_for_menu_observation_until_decisive(
                     and _menu_hwui_stall_context_valid(
                         error, last_verified_root, seen_request_ids,
                         deadline - time.monotonic(), 0.50,
+                        final_sample_floor=(
+                            len(samples) == 1
+                            and last_state == "closed"
+                            and expected_state in (None, "closed")
+                            and last_verified_root is not None
+                        ),
                     )
                 )
             deferred_transport_granted = False
@@ -20622,8 +20674,18 @@ def wait_for_menu_observation_until_decisive(
                     # Claim already spent: a further proven transport
                     # non-observation takes a bounded cooldown, no new
                     # claim, only while cooldown + reserve still fit.
+                    # #1565: proven closed sample1 funds the final
+                    # dispatch at the 2.20s floor once claim is spent.
+                    final_sample_proven = (
+                        len(samples) == 1
+                        and last_state == "closed"
+                        and expected_state in (None, "closed")
+                        and last_verified_root is not None
+                    )
                     transport_floor = (
-                        APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                        if final_sample_proven
+                        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                         if last_verified_root is not None
                         else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
                     )
@@ -20644,6 +20706,7 @@ def wait_for_menu_observation_until_decisive(
                         and _menu_dispatch_transport_context_valid(
                             error, last_verified_root, seen_request_ids,
                             deferred_transport_retry_remaining, 0.50,
+                            final_sample_floor=final_sample_proven,
                         )
                     )
                     proven_nonobservation_recovery = deferred_transport_cooldown
@@ -20744,6 +20807,24 @@ def wait_for_menu_observation_until_decisive(
                         transport_quiescence_seconds = min(
                             transport_quiescence_seconds, 0.45,
                         )
+                        if (
+                            len(samples) == 1
+                            and last_state == "closed"
+                            and retry_remaining
+                                < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                        ):
+                            # Final-sample recovery: sleep only the
+                            # cooldown margin above the 2.20s floor
+                            # + 50ms guard, never into the floor.
+                            transport_quiescence_seconds = min(
+                                transport_cooldown_margin,
+                                max(
+                                    0.0,
+                                    retry_remaining
+                                    - APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                                    - 0.05,
+                                ),
+                            )
                     print(
                         "[acceptance][menu-deferred-transport-retry] "
                         f"code={error.code} "
@@ -20787,13 +20868,19 @@ def wait_for_menu_observation_until_decisive(
                 break
             next_allowed_at = float(next_allowed_at)
             retry_reserve = (
-                APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
+                and len(samples) == 1
+                and last_state == "closed"
+                and expected_state in (None, "closed")
+                and last_verified_root is not None
+                else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
                 else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
             )
             if (
                 not math.isfinite(next_allowed_at)
-                or next_allowed_at + retry_reserve > deadline
+                or next_allowed_at + retry_reserve > deadline + 0.000001
             ):
                 terminal_error = UiObservationUnavailableError(
                     "menu confirmation cooldown cannot leave enough time for one fresh snapshot",
@@ -22561,24 +22648,30 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "fail closed, not preserve the closed streak"
         )
     # Persistent progress-not-published: second capped failure leaves
-    # less than the reserve and fails closed, never a third recovery.
-    try:
+    # 4.05s, below the reserve but above the #1565 final-sample
+    # floor, so one final dispatch still proves sample2; below that
+    # floor it fails closed (see #1565 persistent case).
+    (persistent_state, _, persistent_samples), persistent_dispatches = (
         stall_sequence_waiter(
             ["sample1", "deferred-stall", "progress-not-published",
-             "progress-not-published-2", "sample2"],
+             "progress-not-published-2", "final-sample2"],
             durations={
                 "sample1": 1.506106,
                 "deferred-stall": 2.561947,
                 "progress-not-published": 0.400,
                 "progress-not-published-2": 0.400,
+                "final-sample2": 1.506106,
             },
         )
-    except UiObservationUnavailableError:
-        pass
-    else:
+    )
+    if (
+        persistent_state != "closed"
+        or len(persistent_samples) != 2
+        or persistent_dispatches[-1] != "final-sample2"
+    ):
         raise AssertionError(
-            "persistent progress-not-published must fail closed at the "
-            "reserve, not recover repeatedly"
+            "persistent progress-not-published above the final-sample "
+            "floor must recover to the final sample"
         )
 
     # Regression #1563 live numbers: attempt1 cold HWUI stall=
@@ -22644,6 +22737,113 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "the budget gate, not dispatch"
         )
 
+
+    # Regression #1565 live numbers: sample1=1243.128ms closed, poll
+    # 200ms, attempt2 stall=2779.476ms (claim spent), quiescence
+    # 900ms, attempt3 progress-not-published burned 2857.831ms
+    # terminal, samples=1: pre-progress overhead left no room for the
+    # reserve cap. Capped at the 2.20s final-sample floor + 50ms
+    # guard, attempt3 lasts 2627.396ms, defers as a proven
+    # non-observation, and the final dispatch proves sample2.
+    live1565_clock = {}
+    (live1565_state, _, live1565_samples), live1565_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "progress-not-published",
+             "final-sample2"],
+            durations={
+                "sample1": 1.243128,
+                "deferred-stall": 2.779476,
+                "progress-not-published": 2.627396,
+                "final-sample2": 1.243128,
+            },
+            clock_log=live1565_clock,
+        )
+    )
+    if (
+        live1565_state != "closed"
+        or len(live1565_samples) != 2
+        or live1565_dispatches != [
+            "sample1", "deferred-stall", "progress-not-published",
+            "final-sample2",
+        ]
+        or len(live1565_clock.get("sleeps", [])) != 2
+        or abs(live1565_clock["sleeps"][1] - 0.900) > 0.000001
+        or live1565_clock["elapsed"] >= live1565_clock["deadline"]
+    ):
+        raise AssertionError(
+            "#1565 sample1+stall+final-floor-capped-progress+final-sample2 "
+            "did not prove stable closure inside the original deadline: "
+            + repr((live1565_state, len(live1565_samples),
+                    live1565_dispatches, live1565_clock))
+        )
+    # Same final-floor window: identity, receipt-transport and second
+    # stall non-observations also recover to one final dispatch;
+    # changed owner and persistent progress still fail closed.
+    for final_action, final_duration in (
+        ("warm-identity-paused", 2.627396),
+        ("receipt-transport", 2.227396),
+        ("cooldown-stall", 2.226396),
+    ):
+        (final_state, _, final_samples), final_dispatches = (
+            stall_sequence_waiter(
+                ["sample1", "deferred-stall", final_action,
+                 "final-sample2"],
+                durations={
+                    "sample1": 1.243128,
+                    "deferred-stall": 2.779476,
+                    final_action: final_duration,
+                    "final-sample2": 1.243128,
+                },
+            )
+        )
+        if (
+            final_state != "closed"
+            or len(final_samples) != 2
+            or final_dispatches[-1] != "final-sample2"
+        ):
+            raise AssertionError(
+                "#1565 final-floor " + final_action + " did not recover "
+                "to the final sample: "
+                + repr((final_state, len(final_samples), final_dispatches))
+            )
+    try:
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall",
+             "invalid-progress-not-published", "final-sample2"],
+            durations={
+                "sample1": 1.243128,
+                "deferred-stall": 2.779476,
+                "invalid-progress-not-published": 2.627396,
+                "final-sample2": 1.243128,
+            },
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "#1565 progress-not-published with changed owner at the "
+            "final-sample floor must fail closed"
+        )
+    try:
+        stall_sequence_waiter(
+            ["sample1", "deferred-stall", "progress-not-published",
+             "progress-not-published-2", "final-sample2"],
+            durations={
+                "sample1": 1.243128,
+                "deferred-stall": 2.779476,
+                "progress-not-published": 2.627396,
+                "progress-not-published-2": 1.000,
+                "final-sample2": 1.243128,
+            },
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "#1565 persistent progress-not-published below the "
+            "final-sample floor must fail closed"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -22667,7 +22867,12 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "invalid-progress-owner=fail-closed persistent-progress=fail-closed "
         "#1563-live cold-stall=3609.354ms sample1=2743.1ms "
         "final-sample-floor=2200ms remaining=3007ms sample2=stable-closed "
-        "below-final-floor=fail-closed",
+        "below-final-floor=fail-closed "
+        "#1565-live sample1=1243.128ms stall=2779.476ms "
+        "progress-final-floor-capped=2627.396ms final-sample2=stable-closed "
+        "identity/receipt/stall-final-floor=recovered "
+        "invalid-progress-owner-final=fail-closed "
+        "persistent-progress-final=fail-closed",
         flush=True,
     )
 

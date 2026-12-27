@@ -1970,20 +1970,24 @@ def contract(source: str) -> tuple[str, ...]:
         and len(node.targets) == 1
         and named(node.targets[0], "retry_reserve")
         and isinstance(node.value, ast.IfExp)
-        and ast.dump(node.value.test, include_attributes=False)
-            == ast.dump(ast.parse(
-                "_menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1",
-                mode="eval",
-            ).body, include_attributes=False)
-        and named(node.value.body, "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS")
-        and named(node.value.orelse, "APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS")
+        # #1565: proven final sample reserves only its 2.20s floor.
+        and named(node.value.body, "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS")
+        and isinstance(node.value.orelse, ast.IfExp)
+        and named(
+            node.value.orelse.body,
+            "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+        )
+        and named(
+            node.value.orelse.orelse,
+            "APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS",
+        )
     ]
     required_reserve_guards = [
         node for node in ast.walk(observer)
         if isinstance(node, ast.If)
         and ast.dump(node.test, include_attributes=False)
             == ast.dump(ast.parse(
-                "not math.isfinite(next_allowed_at) or next_allowed_at + retry_reserve > deadline",
+                "not math.isfinite(next_allowed_at) or next_allowed_at + retry_reserve > deadline + 0.000001",
                 mode="eval",
             ).body, include_attributes=False)
         and any(isinstance(statement, ast.Break) for statement in node.body)
@@ -2231,6 +2235,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "transport_quiescence_seconds = min(",
         "time.sleep(transport_quiescence_seconds)",
         "transport_cooldown_margin = (",
+        "final_sample_floor=final_sample_proven,",
     )
     if any(token not in waiter_source for token in required_waiter_tokens):
         return ("menu-proven-nonobservation-streak-preservation-missing",)
@@ -2238,7 +2243,8 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
     if (
         '"app_view_snapshot_start_stall_cooldown"' not in snapshot_source
         or "next_allowed_at=time.monotonic() + 0.45" not in snapshot_source
-        or "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.45" not in snapshot_source
+        or "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS" not in snapshot_source
+        or ") + 0.45" not in snapshot_source
     ):
         return ("menu-second-hwui-stall-cooldown-not-bounded-by-reserve",)
     # #1554: warm owner/marker revalidation lives inside the 4.40s reserve
@@ -2291,6 +2297,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         # transient progress-not-published defers like transport.
         '"progress-not-published",',
         '"progress_fallback_preserved"',
+        "progress_fallback_floor = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS",
         "progress_timeout = progress_fallback_cap",
         "receipt_missing_transport = (",
         "result_code in (None, 100)",
@@ -2485,6 +2492,18 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-warm-revalidation-double-charges-reserve",
         ),
         (
+            "progress-final-floor-cap-removed",
+            "            progress_fallback_floor = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS",
+            "            progress_fallback_floor = APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "final-cooldown-floor-removed",
+            "final_sample_floor=final_sample_proven,",
+            "final_sample_floor=False,",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
             "receipt-missing-result-guard-removed",
             "result_code in (None, 100)",
             "result_code in (None, 0, 100)",
@@ -2502,7 +2521,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample=28/28",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample=30/30",
         flush=True,
     )
 
