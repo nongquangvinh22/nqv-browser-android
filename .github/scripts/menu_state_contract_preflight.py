@@ -708,13 +708,13 @@ def contract(source: str) -> tuple[str, ...]:
             == ast.dump(expected_warm_owner_guard, include_attributes=False)
     ]
     expected_live_warm_readiness = ast.parse(
-        "wait_for_acceptance_channel_ready("
+        "_readiness_with_identity_deferral("
         "owner_kind, "
         "'PrivateActivity' if owner_kind == 'private' else 'MainActivity', "
         "package + (':private' if owner_kind == 'private' else ''), "
-        "timeout=min(8.0, marker_remaining), "
-        "label='uiautomator-app-snapshot-owner-revalidation', "
-        "external_deadline=readiness_deadline)",
+        "min(8.0, marker_remaining), "
+        "'uiautomator-app-snapshot-owner-revalidation', "
+        "readiness_deadline)",
         mode="eval",
     ).body
     warm_readiness_assignments = [
@@ -722,7 +722,7 @@ def contract(source: str) -> tuple[str, ...]:
         if isinstance(node, ast.Assign)
         and any(named(target, "readiness") for target in node.targets)
         and isinstance(node.value, ast.Call)
-        and named(node.value.func, "wait_for_acceptance_channel_ready")
+        and named(node.value.func, "_readiness_with_identity_deferral")
     ] if len(warm_owner_guards) == 1 and warm_owner_guards[0].body else []
     warm_readiness_valid = (
         len(warm_readiness_assignments) == 1
@@ -749,7 +749,7 @@ def contract(source: str) -> tuple[str, ...]:
     live_readiness_assignments = [
         node for node in readiness_assignments
         if isinstance(node.value, ast.Call)
-        and named(node.value.func, "wait_for_acceptance_channel_ready")
+        and named(node.value.func, "_readiness_with_identity_deferral")
     ]
     owner_resolution_calls = [
         node for node in ast.walk(snapshot_fn)
@@ -2223,6 +2223,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         # streak only through the shared claim or bounded cooldown.
         '"snapshot_dispatch_receipt_unavailable"',
         '"snapshot_owner_probe_unavailable"',
+        '"snapshot_identity_not_consistent"',
         "deferred_transport_granted",
         "deferred_transport_cooldown",
         "_menu_dispatch_transport_context_valid(",
@@ -2261,6 +2262,12 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         '"warm-receipt-unavailable", request_id,',
         '"warm-receipt-missing" if warm_snapshot else "cold-receipt-missing"',
         '"owner-probe-unavailable"',
+        # #1557: paused/not-foreground identity defers through the same
+        # helper; its poll is capped at slack above floor+cooldown.
+        '"identity-not-consistent", ""',
+        "def _readiness_with_identity_deferral(",
+        "identity_deadline = deadline - floor - 0.45",
+        "set(problems).issubset(soft_identity_problems)",
         "receipt_missing_transport = (",
         "result_code in (None, 100)",
         "outcome=receipt-read-timeout",
@@ -2400,6 +2407,24 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
         (
+            "identity-deferral-removed",
+            '"identity-not-consistent", ""',
+            '"identity-terminal", ""',
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "identity-poll-cap-removed",
+            "identity_deadline = deadline - floor - 0.45",
+            "identity_deadline = deadline",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "identity-soft-guard-removed",
+            "set(problems).issubset(soft_identity_problems)",
+            "True",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
             "receipt-missing-result-guard-removed",
             "result_code in (None, 100)",
             "result_code in (None, 0, 100)",
@@ -2417,7 +2442,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport=19/19",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity=22/22",
         flush=True,
     )
 
@@ -2909,7 +2934,7 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         calls = [
             node for node in ast.walk(function)
             if isinstance(node, ast.Call)
-            and named(node.func, "wait_for_acceptance_channel_ready")
+            and named(node.func, "_readiness_with_identity_deferral")
         ]
         warm_calls = [
             call for call in calls
@@ -2930,7 +2955,7 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError(
                 "warm readiness forwarding mutation expected one guarded live readiness read"
             )
-        warm_calls[0].func.id = "wait_for_acceptance_channel_ready_removed"
+        warm_calls[0].func.id = "_readiness_with_identity_deferral_removed"
 
     elif kind == "warm-snapshot-dispatch-budget":
         warm_guards = [

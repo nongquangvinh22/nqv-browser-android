@@ -5841,11 +5841,26 @@ def wait_for_acceptance_channel_ready(
         if remaining > 0:
             sleeper(min(0.14, remaining))
 
-    raise RuntimeError(
+    # #1557: a paused/not-yet-foreground Activity (fullscreen restore /
+    # Activity transition) is a typed identity non-observation, not a plain
+    # terminal RuntimeError. The menu waiter may defer it through the shared
+    # fresh-nonce/cooldown budget and re-resolve the owner; every other
+    # caller still fails closed on this RuntimeError subclass.
+    validation = last.get("validation") if isinstance(last.get("validation"), dict) else {}
+    raise UiObservationUnavailableError(
         "acceptance-channel-not-ready: refusing dispatch until a fresh current-process "
         "receiver marker and resumed Activity marker are both observed; "
         f"owner={owner_kind}; expectedActivity={expected_activity}; expectedProcess={expected_process}; "
-        f"timeoutMs={int(timeout * 1000)}; observed={last!r}"
+        f"timeoutMs={int(timeout * 1000)}; observed={last!r}",
+        code="acceptance_identity_not_consistent",
+        request_id="", terminal=True,
+        recovery_context={
+            "problems": list(validation.get("problems") or []),
+            "attempts": last.get("attempts"),
+            "activity_state": last.get("activityState"),
+            "receiver_state": last.get("receiverState"),
+            "last_error": last.get("lastError"),
+        },
     )
 
 
@@ -6334,6 +6349,8 @@ def application_ui_tree_snapshot(
         code = (
             "snapshot_owner_probe_unavailable"
             if transport_kind == "owner-probe-unavailable"
+            else "snapshot_identity_not_consistent"
+            if transport_kind == "identity-not-consistent"
             else "snapshot_dispatch_receipt_unavailable"
         )
         remaining = deadline - time.monotonic()
@@ -6392,6 +6409,72 @@ def application_ui_tree_snapshot(
             remaining_ms=max(0, int(remaining * 1000)),
             min_required_ms=int(floor * 1000),
         )
+
+    def _readiness_with_identity_deferral(
+        readiness_owner_kind, readiness_activity, readiness_process,
+        readiness_timeout, readiness_label, readiness_external_deadline,
+    ):
+        """Poll readiness without burning the whole menu deadline (#1557).
+
+        Cold readiness previously polled a paused Activity for the full
+        10s menu deadline (26 attempts, samples=0), leaving no reserve to
+        dispatch even if the Activity resumed late, and never re-resolved
+        the foreground owner during an Activity transition. In the bounded
+        menu waiter, cap the identity poll at the slack above the route
+        floor (warm 4.40s / cold 5.50s) plus the 0.45s cooldown margin,
+        then defer a soft paused/not-foreground identity through the
+        shared claim/cooldown so the retry re-probes the owner and still
+        funds its dispatch inside the original deadline. Hard owner/
+        process mismatches and non-menu callers stay terminal.
+        """
+        floor = (
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            if previous_identity is not None
+            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        )
+        effective_external_deadline = readiness_external_deadline
+        if defer_start_stall_retry and menu_retry_state is not None:
+            identity_deadline = deadline - floor - 0.45
+            if effective_external_deadline is None:
+                effective_external_deadline = identity_deadline
+            else:
+                effective_external_deadline = min(
+                    float(effective_external_deadline), identity_deadline,
+                )
+        try:
+            return wait_for_acceptance_channel_ready(
+                readiness_owner_kind, readiness_activity, readiness_process,
+                timeout=readiness_timeout, label=readiness_label,
+                external_deadline=effective_external_deadline,
+            )
+        except UiObservationUnavailableError as error:
+            context = error.recovery_context if isinstance(
+                error.recovery_context, dict
+            ) else {}
+            problems = context.get("problems") or []
+            soft_identity_problems = {
+                "activity-not-resumed",
+                "activity-not-foreground",
+                "receiver-instance-invalid",
+                "activity-instance-invalid",
+                "receiver-not-ready",
+                "activity-marker-not-fresh-for-receiver-generation",
+            }
+            if (
+                error.code != "acceptance_identity_not_consistent"
+                or not problems
+                or not set(problems).issubset(soft_identity_problems)
+                or not defer_start_stall_retry
+            ):
+                raise
+            raise _dispatch_transport_error(
+                "uiautomator-app-snapshot-identity-not-consistent: "
+                f"reason={reason!r}; problems={problems!r}; "
+                f"attempts={context.get('attempts')!r}; "
+                f"activityState={context.get('activity_state')!r}",
+                "identity-not-consistent", "",
+                readiness_activity, readiness_process,
+            ) from error
 
     if warm_candidate:
         owner_probe_started = time.monotonic()
@@ -6472,13 +6555,13 @@ def application_ui_tree_snapshot(
                 request_id="", terminal=True,
             )
         if owner_kind == previous_identity["ownerKind"]:
-            readiness = wait_for_acceptance_channel_ready(
+            readiness = _readiness_with_identity_deferral(
                 owner_kind,
                 'PrivateActivity' if owner_kind == 'private' else 'MainActivity',
                 package + (':private' if owner_kind == 'private' else ''),
-                timeout=min(8.0, marker_remaining),
-                label='uiautomator-app-snapshot-owner-revalidation',
-                external_deadline=readiness_deadline,
+                min(8.0, marker_remaining),
+                'uiautomator-app-snapshot-owner-revalidation',
+                readiness_deadline,
             )
             warm_snapshot = _app_view_snapshot_identity_matches_readiness(
                 previous_identity, owner_kind, readiness
@@ -6552,10 +6635,10 @@ def application_ui_tree_snapshot(
                 code="snapshot_marker_window_unavailable",
                 request_id="", terminal=True,
             )
-        readiness = wait_for_acceptance_channel_ready(
+        readiness = _readiness_with_identity_deferral(
             owner_kind, expected_activity, expected_process,
-            timeout=min(8.0, marker_remaining),
-            label="uiautomator-app-snapshot", external_deadline=deadline,
+            min(8.0, marker_remaining),
+            "uiautomator-app-snapshot", deadline,
         )
     pre_dispatch_remaining = deadline - time.monotonic()
     if pre_dispatch_remaining < APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS:
@@ -10336,7 +10419,7 @@ def _test_ui_observation_budget_1071():
                 node for node in ast.walk(route)
                 if isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id == "wait_for_acceptance_channel_ready"
+                and node.func.id == "_readiness_with_identity_deferral"
             ]
             fail_closed_raises = [
                 statement for gate in gates for statement in gate.body
@@ -12459,8 +12542,12 @@ def _test_ui_observation_budget_1071():
         "cold relaunch must await a focused current-process snapshot before navigation",
     )
     require_call_count(
-        fallback_member, "wait_for_acceptance_channel_ready", 2,
+        fallback_member, "_readiness_with_identity_deferral", 2,
         "app-owned warm and cold snapshot routes must each wait for the current resumed receiver/Activity",
+    )
+    require_call_count(
+        fallback_member, "wait_for_acceptance_channel_ready", 1,
+        "identity deferral helper must poll the live receiver/Activity readiness exactly once",
     )
     owner_probe_member = require_app_view_owner_probe_contract(fallback_member)
     require_app_view_owner_probe_deadline_policy(owner_probe_deadline_policy)
@@ -14642,7 +14729,7 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "wait_for_acceptance_channel_ready"
+            and node.func.id == "_readiness_with_identity_deferral"
         ]
         warm_readiness_guard_test = ast.parse(
             'owner_kind == previous_identity["ownerKind"]', mode="eval"
@@ -14672,24 +14759,24 @@ def _test_app_owned_ui_snapshot_recovery_contract():
                 and node.targets[0].id == "readiness"
                 and isinstance(node.value, ast.Call)
                 and isinstance(node.value.func, ast.Name)
-                and node.value.func.id == "wait_for_acceptance_channel_ready"
+                and node.value.func.id == "_readiness_with_identity_deferral"
             ]
 
         expected_warm_readiness = ast.parse(
-            "wait_for_acceptance_channel_ready("
+            "_readiness_with_identity_deferral("
             "owner_kind, "
             "'PrivateActivity' if owner_kind == 'private' else 'MainActivity', "
             "package + (':private' if owner_kind == 'private' else ''), "
-            "timeout=min(8.0, marker_remaining), "
-            "label='uiautomator-app-snapshot-owner-revalidation', "
-            "external_deadline=readiness_deadline)",
+            "min(8.0, marker_remaining), "
+            "'uiautomator-app-snapshot-owner-revalidation', "
+            "readiness_deadline)",
             mode="eval",
         ).body
         expected_cold_readiness = ast.parse(
-            "wait_for_acceptance_channel_ready("
+            "_readiness_with_identity_deferral("
             "owner_kind, expected_activity, expected_process, "
-            "timeout=min(8.0, marker_remaining), "
-            "label='uiautomator-app-snapshot', external_deadline=deadline)",
+            "min(8.0, marker_remaining), "
+            "'uiautomator-app-snapshot', deadline)",
             mode="eval",
         ).body
         warm_readiness_assignments = (
@@ -14990,11 +15077,11 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             and node.targets[0].id == "readiness"
             and isinstance(node.value, ast.Call)
             and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "wait_for_acceptance_channel_ready"
+            and node.value.func.id == "_readiness_with_identity_deferral"
         ]
         if len(assignments) != 1:
             raise AssertionError("Owner readiness route mutation expected one guarded live readiness call")
-        assignments[0].value.func.id = "wait_for_acceptance_channel_ready_removed"
+        assignments[0].value.func.id = "_readiness_with_identity_deferral_removed"
         ast.fix_missing_locations(mutation_tree)
         return ast.unparse(mutation_tree)
 
@@ -15097,7 +15184,7 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     extended_deadline_mutation = mutate_metadata_callsite_deadline(
         normal_snapshot_member, "deadline"
     )
-    if "external_deadline=deadline" not in extended_deadline_mutation:
+    if '"uiautomator-app-snapshot", deadline' not in extended_deadline_mutation:
         raise AssertionError(
             "Normal deadline mutation changed the foreground-owner readiness deadline decoy"
         )
@@ -19757,6 +19844,7 @@ def _menu_dispatch_transport_context_valid(
     if error.code not in (
         "snapshot_dispatch_receipt_unavailable",
         "snapshot_owner_probe_unavailable",
+        "snapshot_identity_not_consistent",
     ):
         return False
     if error.terminal is not False or not isinstance(seen_request_ids, set):
@@ -19797,14 +19885,19 @@ def _menu_dispatch_transport_context_valid(
         "warm-receipt-missing",
         "cold-receipt-missing",
         "owner-probe-unavailable",
+        "identity-not-consistent",
     ):
         return False
     if error.code == "snapshot_owner_probe_unavailable" and (
         transport_kind != "owner-probe-unavailable"
     ):
         return False
+    if error.code == "snapshot_identity_not_consistent" and (
+        transport_kind != "identity-not-consistent"
+    ):
+        return False
     if error.code == "snapshot_dispatch_receipt_unavailable" and (
-        transport_kind == "owner-probe-unavailable"
+        transport_kind in ("owner-probe-unavailable", "identity-not-consistent")
     ):
         return False
     readiness = context.get("readiness")
@@ -19822,6 +19915,25 @@ def _menu_dispatch_transport_context_valid(
         )
     ):
         return False
+    if transport_kind == "identity-not-consistent":
+        # No dispatch happened and no readiness may be claimed: the
+        # Activity was paused/not foreground. The retry re-probes the
+        # foreground owner from scratch; warm retries must still target
+        # the previous sample's exact owner, cold retries must name a
+        # determinate owner pair. Paused-forever exhausts the shared
+        # claim + bounded cooldown and fails closed at the reserve.
+        if readiness is not None:
+            return False
+        if previous_identity is not None:
+            return (
+                expected_activity == previous_identity.get("activity")
+                and expected_process == previous_identity.get("processName")
+                and owner_kind == previous_identity.get("ownerKind")
+            )
+        return (owner_kind, expected_activity, expected_process) in (
+            ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+            ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
+        )
     if transport_kind == "owner-probe-unavailable":
         # No dispatch happened: no readiness/owner may be claimed, and a
         # warm retry must still target the previous sample's exact owner.
@@ -20291,6 +20403,7 @@ def wait_for_menu_observation_until_decisive(
             if error.code in (
                 "snapshot_dispatch_receipt_unavailable",
                 "snapshot_owner_probe_unavailable",
+                "snapshot_identity_not_consistent",
             ):
                 deferred_transport_retry_remaining = deadline - time.monotonic()
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 0:
@@ -20389,6 +20502,7 @@ def wait_for_menu_observation_until_decisive(
             if error.code in (
                 "snapshot_dispatch_receipt_unavailable",
                 "snapshot_owner_probe_unavailable",
+                "snapshot_identity_not_consistent",
             ):
                 retry_remaining = deferred_transport_retry_remaining
                 if deferred_transport_granted or deferred_transport_cooldown:
@@ -21555,6 +21669,8 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 "receipt-transport", "receipt-transport-2",
                 "invalid-receipt-transport", "owner-transport",
                 "cold-receipt-transport",
+                "identity-paused", "identity-paused-2",
+                "invalid-identity-paused",
             ):
                 transport_id = "nqv-view-1556" + str(len(dispatches) + 20)
                 seen.add(transport_id)
@@ -21581,6 +21697,19 @@ def _test_menu_deferred_hwui_retry_fixtures():
                         transport_kind="cold-receipt-missing",
                         previous_identity=None,
                     )
+                elif action in (
+                    "identity-paused", "identity-paused-2",
+                    "invalid-identity-paused",
+                ):
+                    # #1557: paused/not-foreground Activity before any
+                    # dispatch; readiness may not be claimed.
+                    transport_code = "snapshot_identity_not_consistent"
+                    transport_context.update(
+                        transport_kind="identity-not-consistent",
+                        readiness=None, previous_identity=None,
+                    )
+                    if action == "invalid-identity-paused":
+                        transport_context["expected_activity"] = "PrivateActivity"
                 raise UiObservationUnavailableError(
                     "fixture: proven dispatch transport non-observation",
                     code=transport_code,
@@ -21957,6 +22086,67 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "were not fail-closed"
         )
 
+    # Regression #1557: cold menu-closed wait, Activity paused/not
+    # foreground (identity poll burned 26 attempts to the deadline,
+    # samples=0). Bounded identity deferral + shared claim, then the
+    # Activity resumes and two fresh closed samples prove closure.
+    # Identity window is slack above the 5.50s cold floor + 0.45s
+    # cooldown margin: 10 - 5.50 - 0.45 = 4.05s poll, quiescence spends
+    # only slack above floor+margin (0s here), retry at remaining 5.95s.
+    live1557_clock = {}
+    (live1557_state, _, live1557_samples), live1557_dispatches = (
+        stall_sequence_waiter(
+            ["identity-paused", "sample1", "sample2"],
+            durations={
+                "identity-paused": 4.050,
+                "sample1": 1.083908,
+                "sample2": 1.083908,
+            },
+            clock_log=live1557_clock,
+        )
+    )
+    if (
+        live1557_state != "closed"
+        or len(live1557_samples) != 2
+        or live1557_dispatches != ["identity-paused", "sample1", "sample2"]
+        or abs(live1557_clock["elapsed"] - (4.050 + 1.083908 + 0.200 + 1.083908)) > 0.000001
+        or live1557_clock["elapsed"] >= live1557_clock["deadline"]
+    ):
+        raise AssertionError(
+            "#1557 paused-then-resumed identity did not prove stable "
+            "closure inside the original deadline: "
+            + repr((live1557_state, len(live1557_samples),
+                    live1557_dispatches, live1557_clock))
+        )
+    # Paused forever: claim + one bounded cooldown, then fail closed
+    # with the reserve intact instead of polling to the deadline.
+    try:
+        stall_sequence_waiter(
+            ["identity-paused", "identity-paused-2", "identity-paused"],
+            durations={
+                "identity-paused": 4.050,
+                "identity-paused-2": 0.500,
+            },
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "paused-forever identity must fail closed after the shared "
+            "claim + bounded cooldown, not poll to the deadline"
+        )
+    # Mismatched expected Activity for the owner kind fails closed.
+    try:
+        stall_sequence_waiter(
+            ["invalid-identity-paused", "sample1", "sample2"]
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "identity deferral with mismatched Activity must fail closed"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -21969,7 +22159,9 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "invalid-cooldown-owner=fail-closed quiescence=slack-above-4400ms-reserve+450ms-revalidation-margin "
         "#1554-live sample1=1083.908ms stall=2485.687ms attempt3=26.126ms bounded-in-reserve-marker-gate "
         "#1556-live sample1=1312.931ms receipt-transport=860.224ms fresh-nonce-sample2=stable-closed "
-        "transport-second=bounded-cooldown owner-probe+cold-receipt=shared-claim invalid-owner=fail-closed",
+        "transport-second=bounded-cooldown owner-probe+cold-receipt=shared-claim invalid-owner=fail-closed "
+        "#1557-live identity-paused=bounded-deferral+shared-claim paused-then-resumed=stable-closed/2-samples "
+        "paused-forever=claim+cooldown-then-fail-closed invalid-identity=fail-closed",
         flush=True,
     )
 
