@@ -1621,6 +1621,7 @@ jobs:
               "snapshot_dispatch_receipt_unavailable",
               "snapshot_owner_probe_unavailable",
               "snapshot_identity_not_consistent",
+              "app_view_snapshot_progress_not_published",
               "menu_retry_state, \"dispatch-transport\", error.request_id,",
               "next_allowed_at=getattr(fallback_error, ",
               "terminal=bool(getattr(fallback_error, ",
