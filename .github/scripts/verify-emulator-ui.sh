@@ -23443,6 +23443,12 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
             break
         attempt_window, final_sample = attempt_budget
         attempt_deadline = time.monotonic() + attempt_window
+        # #1570: snapshot dispatch registers its nonce in seen_request_ids
+        # before broadcast, so checking the live set afterwards rejects
+        # every destination sample as unverified. Bind freshness to the
+        # set as it was before this attempt; a nonce from an earlier
+        # attempt is still rejected.
+        seen_before_attempt = set(seen_request_ids)
         try:
             root = ui_tree(
                 observation_chain_item="menu-destination:" + label,
@@ -23494,7 +23500,7 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
             root.attrib.get("source") == "app-native-view-plus-webview-dom"
             and bool(request_id)
             and request_id == receipt_request_id
-            and request_id not in seen_request_ids
+            and request_id not in seen_before_attempt
             and all(owner_values)
             and menu_destination_activity_process_owner_valid(
                 root.attrib.get("activity", ""),

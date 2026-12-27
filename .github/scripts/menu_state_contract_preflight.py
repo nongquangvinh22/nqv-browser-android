@@ -1398,6 +1398,41 @@ def contract(source: str) -> tuple[str, ...]:
         ) == 3
     ):
         return ("menu-destination-attempt-budget-not-bound",)
+    # #1570: dispatch registers the nonce in seen_request_ids before
+    # broadcast; freshness must bind to the pre-attempt snapshot of the
+    # set, never the live set (which rejects every sample).
+    seen_snapshot_assignments = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "seen_before_attempt") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "set")
+        and len(node.value.args) == 1
+        and named(node.value.args[0], "seen_request_ids")
+    ]
+    nonce_freshness_checks = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Compare)
+        and named(node.left, "request_id")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotIn)
+        and len(node.comparators) == 1
+        and named(node.comparators[0], "seen_before_attempt")
+    ]
+    stale_nonce_checks = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Compare)
+        and named(node.left, "request_id")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotIn)
+        and len(node.comparators) == 1
+        and named(node.comparators[0], "seen_request_ids")
+    ]
+    if (
+        len(seen_snapshot_assignments) != 1
+        or seen_snapshot_assignments[0].lineno >= destination_ui_calls[0].lineno
+        or len(nonce_freshness_checks) != 1
+        or stale_nonce_checks
+    ):
+        return ("menu-destination-nonce-seen-check-not-bound",)
     destination_tracker_constructors = [
         node for node in ast.walk(destination_wait)
         if isinstance(node, ast.Call) and named(node.func, "MenuDestinationObservationTracker")
@@ -6164,11 +6199,33 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
                 "invalid destination budget accepted: " + repr(invalid)
             )
 
+    # #1570 fixture: dispatch registers the nonce in the live seen set
+    # before broadcast, so freshness binds to the pre-attempt snapshot;
+    # a nonce from an earlier attempt stays rejected (fail closed).
+    seen_live = {"nqv-view-earlier"}
+    seen_before = set(seen_live)
+    seen_live.add("nqv-view-current")
+    if "nqv-view-current" in seen_before or "nqv-view-earlier" not in seen_before:
+        raise AssertionError("destination nonce freshness fixture mismatch (#1570)")
+    live_seen_check = source.replace(
+        "and request_id not in seen_before_attempt",
+        "and request_id not in seen_request_ids",
+        1,
+    )
+    if (
+        live_seen_check == source
+        or "menu-destination-nonce-seen-check-not-bound" not in contract(live_seen_check)
+    ):
+        raise AssertionError(
+            "Checking destination nonce against the live seen set escaped mutation"
+        )
+
     print(
         "[preflight][menu-destination-dispatch-mutations] PASS fresh dispatch wait; "
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
         "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
-        "bounded attempt window; warm second sample; budget fixture 8/8; mutations=12/12",
+        "bounded attempt window; warm second sample; budget fixture 8/8; "
+        "nonce seen-snapshot fixture; mutations=13/13",
         flush=True,
     )
 
