@@ -2588,7 +2588,7 @@ jobs:
               "def mutate_tap_menu_action_ast(source: str, mutation: str) -> str",
               'if mutation == "destination-baseline-forwarding":',
               'elif mutation == "baseline-reader-assignment":',
-              "mutations=12/12",
+              "mutations=13/13",
               "mutations=16/16",
               "scroll_ui_deadline_calls = [",
               "scroll_poll_deadline_calls = [",
