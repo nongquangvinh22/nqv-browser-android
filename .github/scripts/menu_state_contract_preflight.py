@@ -1258,6 +1258,7 @@ def contract(source: str) -> tuple[str, ...]:
              if isinstance(node, ast.Call) and named(node.func, "menu_destination_dispatch_label")]) != 1
         or len([node for node in ast.walk(baseline_reader)
                 if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")]) != 1
+        or "logcat -d -s NQV-Menu:I | grep -F MENU_ACTION_" not in ast.unparse(baseline_reader)
     ):
         return ("menu-action-dispatch-baseline-reader-incomplete",)
 
@@ -1282,6 +1283,7 @@ def contract(source: str) -> tuple[str, ...]:
             and node.keywords[0].value.value == ""
         ]) != 1
         or "re.escape(encoded_label)" not in ast.unparse(dispatch_waiter)
+        or "logcat -d -s NQV-Menu:I | grep -F MENU_ACTION_" not in ast.unparse(dispatch_waiter)
     ):
         return ("menu-post-dismiss-dispatch-wait-contract-incomplete",)
 
@@ -1315,6 +1317,27 @@ def contract(source: str) -> tuple[str, ...]:
         or baseline_assignments[0].lineno >= tap_calls[0].lineno
     ):
         return ("menu-action-dispatch-baseline-not-forwarded-to-destination-wait",)
+    # #1568: dispatch confirmation runs before menu-close sampling, inside
+    # the same menu_close_deadline, so sampling stalls cannot burn it.
+    dispatch_confirm_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_action_dispatch")
+        and len(node.args) == 3
+        and named(node.args[0], "label")
+        and named(node.args[1], "baseline_dispatch_id")
+        and named(node.args[2], "menu_close_deadline")
+    ]
+    menu_close_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_state")
+    ]
+    if (
+        len(dispatch_confirm_calls) != 1
+        or len(menu_close_calls) != 1
+        or dispatch_confirm_calls[0].lineno >= menu_close_calls[0].lineno
+        or dispatch_confirm_calls[0].lineno <= tap_calls[0].lineno
+    ):
+        return ("menu-action-dispatch-confirm-not-before-menu-close",)
 
     destination_wait = defs["wait_for_menu_destination"]
     dispatch_wait_calls = [
@@ -3613,6 +3636,27 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             candidate, app_owned_verified=True
         ) != "closed":
             raise AssertionError("Verified native snapshot without a Dialog must prove closed state")
+    # #1568: retained dismissed-Dialog decor (visible-to-user=false) with
+    # menu markers/quick actions must not prove the menu is still open;
+    # the same markers visible must still prove open (fail closed).
+    invisible_menu = ET.fromstring(
+        '<hierarchy><node text="" content-desc="Danh sách thao tác trong menu" '
+        'visible-to-user="false" />'
+        + "".join(
+            f'<node text="" content-desc="Menu nhanh: {index}" visible-to-user="false" />'
+            for index in range(5)
+        )
+        + "</hierarchy>"
+    )
+    if native_fixture_ns["menu_is_open"](invisible_menu):
+        raise AssertionError("Invisible retained menu decor proved the menu open (#1568)")
+    visible_menu = ET.fromstring(
+        ET.tostring(invisible_menu, encoding="unicode").replace(
+            'visible-to-user="false"', 'visible-to-user="true"'
+        )
+    )
+    if not native_fixture_ns["menu_is_open"](visible_menu):
+        raise AssertionError("Visible menu markers no longer prove the menu open")
     drift_signature = native_fixture_ns["menu_closed_evidence_signature"](
         app_closed_webdom_drift, app_owned_verified=True
     )
@@ -5972,6 +6016,18 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     ):
         raise AssertionError("Accepting a stale callback dispatch id escaped mutation")
 
+    unfiltered_helper = helper.replace(
+        '"shell", "logcat -d -s NQV-Menu:I | grep -F MENU_ACTION_"',
+        '"logcat", "-d", "-s", "NQV-Menu:I"',
+        1,
+    )
+    unfiltered = source[:helper_start] + unfiltered_helper + source[helper_end:]
+    if (
+        unfiltered_helper == helper
+        or "menu-post-dismiss-dispatch-wait-contract-incomplete" not in contract(unfiltered)
+    ):
+        raise AssertionError("Reverting to the unfiltered logcat dump escaped mutation")
+
     waiter_tree = ast.parse(helper)
     waiter_functions = [
         node for node in waiter_tree.body
@@ -6112,7 +6168,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         "[preflight][menu-destination-dispatch-mutations] PASS fresh dispatch wait; "
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
         "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
-        "bounded attempt window; warm second sample; budget fixture 8/8; mutations=11/11",
+        "bounded attempt window; warm second sample; budget fixture 8/8; mutations=12/12",
         flush=True,
     )
 

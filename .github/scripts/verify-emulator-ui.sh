@@ -19686,7 +19686,14 @@ def menu_observation_nodes(root):
 
 def menu_is_open(root=None):
     root = root if root is not None else ui_tree()
-    nodes = menu_observation_nodes(root)
+    # #1568: a dismissed Dialog's retained decor can stay in the snapshot
+    # with visible-to-user=false while the action already created its tab;
+    # invisible markers must not prove the menu is still open. Nodes with
+    # no visibility attribute (app-owned snapshot) still count.
+    nodes = tuple(
+        node for node in menu_observation_nodes(root)
+        if node.attrib.get("visible-to-user", "").lower() != "false"
+    )
     visible = " ".join(
         value
         for node in nodes
@@ -23233,9 +23240,12 @@ def latest_menu_action_dispatch_id(label, absolute_deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0.05:
         raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: no dispatch baseline budget")
+    # #1568: filter on-device; a full NQV-Menu dump (geometry diagnostics)
+    # can exceed the per-poll budget on the emulator, so every poll timed
+    # out and the already-published completion marker was never read.
     log_output = bounded_adb_command(
-        ["logcat", "-d", "-s", "NQV-Menu:I"],
-        timeout=min(0.70, remaining),
+        ["shell", "logcat -d -s NQV-Menu:I | grep -F MENU_ACTION_"],
+        timeout=min(2.0, remaining),
         check=False,
     )
     encoded_label = quote(dispatch_label, safe="")
@@ -23282,8 +23292,8 @@ def wait_for_menu_action_dispatch(label, baseline_dispatch_id, absolute_deadline
             break
         try:
             last_log = bounded_adb_command(
-                ["logcat", "-d", "-s", "NQV-Menu:I"],
-                timeout=min(0.70, remaining),
+                ["shell", "logcat -d -s NQV-Menu:I | grep -F MENU_ACTION_"],
+                timeout=min(2.0, remaining),
                 check=False,
             )
             candidate_ids = [
@@ -24066,6 +24076,12 @@ def tap_menu_action(label, attempts=8):
     # A system-owned chooser can take focus within the onDismiss callback itself.
     # Its exact callback-complete marker is the dismissal proof for those actions.
     if action_kind != "system-handoff":
+        # #1568: confirm the post-dismiss callback first, inside the same
+        # 10s menu-close window. Menu-close sampling (stalls/final-sample
+        # routes) previously burned the destination dispatch reserve, so a
+        # completed action (new tab already active) still failed dispatch
+        # confirmation. The destination waiter re-checks the same marker.
+        wait_for_menu_action_dispatch(label, baseline_dispatch_id, menu_close_deadline)
         wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
     destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)
     return destination_root
