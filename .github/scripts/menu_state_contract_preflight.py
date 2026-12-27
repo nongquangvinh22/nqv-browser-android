@@ -1361,6 +1361,16 @@ def contract(source: str) -> tuple[str, ...]:
         or menu_close_assignments[0].lineno <= tap_calls[0].lineno
     ):
         return ("menu-action-dispatch-confirm-not-before-menu-close",)
+    # No-sample recovery: quiescence must preserve the two-sample
+    # reserve, a spent claim with a verified owner may dispatch at
+    # the final-sample floor, and every dismiss path reuses its
+    # verified pre-dismiss owner instead of a cold first sample.
+    if (
+        "recovery_dispatch_no_sample =" not in source
+        or source.count("two_sample_reserve =") < 2
+        or source.count("previous_snapshot_root=previous_root") < 3
+    ):
+        return ("menu-close-no-sample-recovery-not-bound",)
 
     destination_wait = defs["wait_for_menu_destination"]
     dispatch_wait_calls = [
@@ -6244,20 +6254,23 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         )
 
     # #1572/#1574 fixture: dispatch confirmation is capped to the
-    # slack above the recovery budget (two warm samples + poll =
-    # 9.00s, confirm window 1.00s) inside the 10s close window that
-    # starts at the tap. Old reserve 6.80s: confirm 3.20 + stall
-    # sample one 2.80 left 4.00s, below the 4.40s recovery floor,
-    # so the waiter died samples=0 (#1574). New timeline: confirm
-    # 1.00 + stall 2.80 + quiescence 0.90 + sample1 1.30 + poll 0.20
-    # + sample2 1.30 = 7.50s, two closed samples inside the window.
-    close_reserve = 2 * 4.40 + 0.2
-    if abs(close_reserve - 9.00) > 1e-9 or abs(10.0 - close_reserve - 1.00) > 1e-9:
+    # slack above the recovery budget (two warm samples + poll +
+    # margin = 9.50s, confirm window 0.50s) inside the 10s close
+    # window that starts at the tap. Two proven non-observations
+    # before any sample (stall 2.555 + progress 2.692) plus the old
+    # quiescence sleep left samples=0; with quiescence preserving
+    # the two-sample reserve and the spent-claim recovery dispatch
+    # at the final-sample floor: confirm 0.50 + stall 2.555 +
+    # progress 2.692 + sample1 1.385 + poll 0.20 + sample2 1.385
+    # = 8.717s, two closed samples inside the window. A third
+    # non-observation still fails closed at the deadline.
+    close_reserve = 2 * 4.40 + 0.7
+    if abs(close_reserve - 9.50) > 1e-9 or abs(10.0 - close_reserve - 0.50) > 1e-9:
         raise AssertionError("menu-close reserve fixture mismatch (#1574)")
-    if 10.0 - (3.20 + 2.80) >= 4.40:
-        raise AssertionError("old close reserve unexpectedly funds recovery (#1574)")
-    if 1.00 + 2.80 + 0.90 + 1.30 + 0.20 + 1.30 >= 10.0:
-        raise AssertionError("recovery timeline exceeds close window (#1574)")
+    if 0.50 + 2.555 + 2.692 + 1.385 + 0.20 + 1.385 >= 10.0:
+        raise AssertionError("two-nonobservation timeline exceeds close window")
+    if 10.0 - (0.50 + 2.555 + 2.692) >= 4.40:
+        raise AssertionError("recovery dispatch unexpectedly above warm reserve")
     for mutated, diagnostic, label_text in (
         (
             source.replace(
@@ -6279,8 +6292,10 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ),
         (
             source.replace(
-                "2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
-                "APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS"
+                "dispatch_confirm_deadline = menu_close_deadline - (\n"
+                "            2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS",
+                "dispatch_confirm_deadline = menu_close_deadline - (\n"
+                "            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS"
                 " + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS",
                 1,
             ),
@@ -6296,6 +6311,33 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "menu-action-dispatch-confirm-not-before-menu-close",
             "menu-close window widened past 10s",
         ),
+        (
+            source.replace(
+                "recovery_dispatch_no_sample =",
+                "recovery_dispatch_no_sample_removed =",
+                1,
+            ),
+            "menu-close-no-sample-recovery-not-bound",
+            "no-sample recovery dispatch removed",
+        ),
+        (
+            source.replace(
+                "two_sample_reserve =",
+                "two_sample_reserve_removed =",
+                1,
+            ),
+            "menu-close-no-sample-recovery-not-bound",
+            "pre-sample quiescence two-sample reserve removed",
+        ),
+        (
+            source.replace(
+                "False, timeout=8.0, previous_snapshot_root=previous_root",
+                "False, timeout=8.0, previous_snapshot_root=None",
+                1,
+            ),
+            "menu-close-no-sample-recovery-not-bound",
+            "dismiss path cold first sample",
+        ),
     ):
         if mutated == source or diagnostic not in contract(mutated):
             raise AssertionError("Menu-close reserve mutation escaped: " + label_text)
@@ -6305,7 +6347,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
         "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
         "bounded attempt window; warm second sample; budget fixture 8/8; "
-        "nonce seen-snapshot fixture; close-reserve fixture; mutations=17/17",
+        "nonce seen-snapshot fixture; close-reserve fixture; mutations=20/20",
         flush=True,
     )
 

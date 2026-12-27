@@ -20520,11 +20520,28 @@ def wait_for_menu_observation_until_decisive(
                 # verified owner may fund one final warm dispatch at
                 # the 2.20s floor; two closed samples are still
                 # required and every identity check stays in force.
-                final_sample_dispatch = (
-                    len(samples) == 1
-                    and last_state == "closed"
+                # No sample yet but the shared claim is spent and the
+                # pre-tap owner is verified: two proven
+                # non-observations can leave less than the 4.40s warm
+                # reserve while two real samples (~1.3s each) still
+                # fit. Fund the recovery dispatch at the final-sample
+                # floor; every step stays deadline-capped, owner
+                # revalidation is unchanged, and a renewed stall
+                # still fails closed at the original deadline.
+                recovery_dispatch_no_sample = (
+                    len(samples) == 0
                     and expected_state in (None, "closed")
                     and last_verified_root is not None
+                    and _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
+                )
+                final_sample_dispatch = (
+                    (
+                        len(samples) == 1
+                        and last_state == "closed"
+                        and expected_state in (None, "closed")
+                        and last_verified_root is not None
+                    )
+                    or recovery_dispatch_no_sample
                 )
                 root = ui_tree(
                     observation_chain_item=target,
@@ -20649,10 +20666,12 @@ def wait_for_menu_observation_until_decisive(
                         error, last_verified_root, seen_request_ids,
                         deadline - time.monotonic(), 0.50,
                         final_sample_floor=(
-                            len(samples) == 1
-                            and last_state == "closed"
-                            and expected_state in (None, "closed")
+                            expected_state in (None, "closed")
                             and last_verified_root is not None
+                            and (
+                                (len(samples) == 1 and last_state == "closed")
+                                or len(samples) == 0
+                            )
                         ),
                     )
                 )
@@ -20685,10 +20704,12 @@ def wait_for_menu_observation_until_decisive(
                     # #1565: proven closed sample1 funds the final
                     # dispatch at the 2.20s floor once claim is spent.
                     final_sample_proven = (
-                        len(samples) == 1
-                        and last_state == "closed"
-                        and expected_state in (None, "closed")
+                        expected_state in (None, "closed")
                         and last_verified_root is not None
+                        and (
+                            (len(samples) == 1 and last_state == "closed")
+                            or len(samples) == 0
+                        )
                     )
                     transport_floor = (
                         APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
@@ -20746,6 +20767,16 @@ def wait_for_menu_observation_until_decisive(
                         # Cold stall (#1555): the retry dispatch is the
                         # complete cold route, so quiescence may only spend
                         # slack above its 5.50s floor plus the same margin.
+                        # With no sample yet the proof still needs two
+                        # samples + poll, so quiescence must not spend
+                        # into that two-sample reserve either; sleeping
+                        # here is what left samples=0 after a second
+                        # proven non-observation.
+                        two_sample_reserve = (
+                            2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.2
+                            if last_verified_root is not None
+                            else 0.0
+                        )
                         hwui_quiescence_seconds = min(
                             hwui_quiescence_seconds,
                             max(
@@ -20753,6 +20784,8 @@ def wait_for_menu_observation_until_decisive(
                                 retry_remaining
                                 - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,
                             ),
+                            max(0.0, retry_remaining - two_sample_reserve - 0.45)
+                            if two_sample_reserve else hwui_quiescence_seconds,
                         )
                     print(
                         "[acceptance][menu-deferred-hwui-retry] "
@@ -20803,6 +20836,13 @@ def wait_for_menu_observation_until_decisive(
                         ),
                     )
                     if not samples:
+                        # No sample yet: preserve the two-sample proof
+                        # reserve (see HWUI quiescence above).
+                        two_sample_reserve = (
+                            2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.2
+                            if last_verified_root is not None
+                            else 0.0
+                        )
                         transport_quiescence_seconds = min(
                             transport_quiescence_seconds,
                             max(
@@ -20810,14 +20850,19 @@ def wait_for_menu_observation_until_decisive(
                                 retry_remaining
                                 - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,
                             ),
+                            max(0.0, retry_remaining - two_sample_reserve - 0.45)
+                            if two_sample_reserve else transport_quiescence_seconds,
                         )
                     if deferred_transport_cooldown:
                         transport_quiescence_seconds = min(
                             transport_quiescence_seconds, 0.45,
                         )
                         if (
-                            len(samples) == 1
-                            and last_state == "closed"
+                            (
+                                (len(samples) == 1 and last_state == "closed")
+                                or len(samples) == 0
+                            )
+                            and last_verified_root is not None
                             and retry_remaining
                                 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                         ):
@@ -24102,7 +24147,7 @@ def tap_menu_action(label, attempts=8):
         # failed/rejected marker still raises at once.
         dispatch_confirm_deadline = menu_close_deadline - (
             2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-            + 0.2
+            + 0.7
         )
         try:
             wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_confirm_deadline)
@@ -28764,7 +28809,17 @@ def dismiss_navigation_modal_if_known(root, snapshot):
     if kind == "menu" or menu_is_open(root):
         print("[acceptance][url-modal] closing verified NQV menu and waiting for removal", flush=True)
         adb("shell", "input", "keyevent", "4")
-        wait_for_menu_state(False, timeout=8.0)
+        # Reuse the verified pre-dismiss owner so the first closed
+        # sample is warm same-owner; a cold first dispatch inside
+        # this 8s window dies samples=0 after one stall.
+        previous_root = (
+            root
+            if _verified_app_owned_snapshot_identity(root) is not None
+            else None
+        )
+        wait_for_menu_state(
+            False, timeout=8.0, previous_snapshot_root=previous_root
+        )
         return True
 
     allowed_buttons = {
@@ -37491,9 +37546,11 @@ def visual_capture_web_dock():
     )
     checkpoint("visual-" + visual_theme_name + "-web-full-bleed-dock-passed")
 
-def visual_close_menu():
+def visual_close_menu(previous_root=None):
     adb("shell", "input", "keyevent", "4")
-    wait_for_menu_state(False, timeout=8.0)
+    wait_for_menu_state(
+        False, timeout=8.0, previous_snapshot_root=previous_root
+    )
 
 def visual_run_theme(dark_mode):
     visual_ensure_theme(dark_mode)
@@ -37520,10 +37577,15 @@ def visual_run_theme(dark_mode):
     )
     tap("Xong")
     tap("Menu")
-    if not menu_is_open(ui_tree()):
+    visual_menu_root = ui_tree()
+    if not menu_is_open(visual_menu_root):
         raise AssertionError("More menu did not open for the visual audit")
     visual_capture("menu", "Menu", expected="Danh sách thao tác trong menu")
-    visual_close_menu()
+    visual_close_menu(
+        visual_menu_root
+        if _verified_app_owned_snapshot_identity(visual_menu_root) is not None
+        else None
+    )
     
     # Settings at the top and bottom of its real scroll viewport.
     tap("Menu")
