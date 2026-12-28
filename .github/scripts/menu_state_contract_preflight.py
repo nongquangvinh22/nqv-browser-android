@@ -1367,6 +1367,8 @@ def contract(source: str) -> tuple[str, ...]:
     # verified pre-dismiss owner instead of a cold first sample.
     if (
         "recovery_dispatch_no_sample =" not in source
+        or "recovery_dispatch_partial_sample =" not in source
+        or source.count("_closed_samples_still_needed() == 2") < 2
         or source.count("two_sample_reserve =") < 2
         or source.count("previous_snapshot_root=previous_root") < 3
     ):
@@ -6307,6 +6309,21 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         raise AssertionError("two-nonobservation timeline exceeds close window")
     if 10.0 - (0.50 + 2.555 + 2.692) >= 4.40:
         raise AssertionError("recovery dispatch unexpectedly above warm reserve")
+    # #1581 live timeline: samples=1, lastState=unknown (title-only
+    # partial) with 4.39s left, below the 4.40s warm reserve. The
+    # final-sample floor (2.20s) funds one deadline-capped dispatch;
+    # a fast closed sample (1.385s) + poll (0.20s) leaves 2.805s, so
+    # the second closed sample also fits the floor. Without the
+    # partial-sample recovery the gate refuses and samples stays 1.
+    partial_remaining = 4.39
+    if not partial_remaining < 4.40:
+        raise AssertionError("partial-sample fixture must sit below warm reserve")
+    if partial_remaining - 1.385 - 0.20 < 2.20:
+        raise AssertionError("partial-sample recovery cannot fund second sample")
+    # Quiescence after a partial sample must preserve two samples:
+    # sleeping slack above only 4.40+0.45 would leave < 9.0s proof.
+    if 9.45 - 0.90 >= 2 * 4.40 + 0.2:
+        raise AssertionError("partial-sample quiescence fixture mismatch")
     for mutated, diagnostic, label_text in (
         (
             source.replace(
@@ -6374,6 +6391,24 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "menu-close-no-sample-recovery-not-bound",
             "dismiss path cold first sample",
         ),
+        (
+            source.replace(
+                "recovery_dispatch_partial_sample =",
+                "recovery_dispatch_partial_sample_removed =",
+                1,
+            ),
+            "menu-close-no-sample-recovery-not-bound",
+            "partial-sample recovery dispatch removed",
+        ),
+        (
+            source.replace(
+                "_closed_samples_still_needed() == 2",
+                "not samples",
+                1,
+            ),
+            "menu-close-no-sample-recovery-not-bound",
+            "partial-sample quiescence two-sample reserve removed",
+        ),
     ):
         if mutated == source or diagnostic not in contract(mutated):
             raise AssertionError("Menu-close reserve mutation escaped: " + label_text)
@@ -6383,7 +6418,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
         "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
         "bounded attempt window; warm second sample; budget fixture 8/8; "
-        "nonce seen-snapshot fixture; close-reserve fixture; mutations=20/20",
+        "nonce seen-snapshot fixture; close-reserve fixture; mutations=22/22",
         flush=True,
     )
 

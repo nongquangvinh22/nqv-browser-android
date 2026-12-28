@@ -20293,6 +20293,21 @@ def wait_for_menu_observation_until_decisive(
         last_state = "unknown"
         stable_state = "unknown"
 
+    def _closed_samples_still_needed():
+        # #1581: a partial (title-only/unknown) or still-open sample resets
+        # the closed streak, so the proof still needs two closed samples;
+        # only a trailing proven closed sample needs one more.
+        if expected_state not in (None, "closed"):
+            return 0
+        if last_state != "closed":
+            return 2
+        streak = 0
+        for sample in reversed(samples):
+            if sample.get("rawState") != "closed":
+                break
+            streak += 1
+        return max(0, 2 - streak)
+
     # Entry with initial_root=None (scroll/ensure/wait routes) must still have a
     # bound remaining budget before the first loop check; never read it unbound.
     remaining = deadline - time.monotonic()
@@ -20534,6 +20549,20 @@ def wait_for_menu_observation_until_decisive(
                     and last_verified_root is not None
                     and _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
                 )
+                # #1581: one partial title-only sample (samples=1,
+                # lastState=unknown) left less than the 4.40s warm reserve,
+                # so the budget gate refused every further dispatch and the
+                # deadline exhausted with no second sample. The owner is
+                # verified and each dispatch stays deadline-capped, so fund
+                # the recovery dispatch at the final-sample floor exactly
+                # like the no-sample case; two closed samples, owner
+                # revalidation and fail-closed deadline are unchanged.
+                recovery_dispatch_partial_sample = (
+                    len(samples) >= 1
+                    and last_state in ("unknown", "open")
+                    and expected_state in (None, "closed")
+                    and last_verified_root is not None
+                )
                 final_sample_dispatch = (
                     (
                         len(samples) == 1
@@ -20542,6 +20571,7 @@ def wait_for_menu_observation_until_decisive(
                         and last_verified_root is not None
                     )
                     or recovery_dispatch_no_sample
+                    or recovery_dispatch_partial_sample
                 )
                 root = ui_tree(
                     observation_chain_item=target,
@@ -20671,6 +20701,10 @@ def wait_for_menu_observation_until_decisive(
                             and (
                                 (len(samples) == 1 and last_state == "closed")
                                 or len(samples) == 0
+                                or (
+                                    len(samples) >= 1
+                                    and last_state in ("unknown", "open")
+                                )
                             )
                         ),
                     )
@@ -20709,6 +20743,10 @@ def wait_for_menu_observation_until_decisive(
                         and (
                             (len(samples) == 1 and last_state == "closed")
                             or len(samples) == 0
+                            or (
+                                len(samples) >= 1
+                                and last_state in ("unknown", "open")
+                            )
                         )
                     )
                     transport_floor = (
@@ -20763,7 +20801,7 @@ def wait_for_menu_observation_until_decisive(
                             retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
                         ),
                     )
-                    if not samples:
+                    if _closed_samples_still_needed() == 2:
                         # Cold stall (#1555): the retry dispatch is the
                         # complete cold route, so quiescence may only spend
                         # slack above its 5.50s floor plus the same margin.
@@ -20835,7 +20873,7 @@ def wait_for_menu_observation_until_decisive(
                             - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
                         ),
                     )
-                    if not samples:
+                    if _closed_samples_still_needed() == 2:
                         # No sample yet: preserve the two-sample proof
                         # reserve (see HWUI quiescence above).
                         two_sample_reserve = (
@@ -20861,6 +20899,10 @@ def wait_for_menu_observation_until_decisive(
                             (
                                 (len(samples) == 1 and last_state == "closed")
                                 or len(samples) == 0
+                                or (
+                                    len(samples) >= 1
+                                    and last_state in ("unknown", "open")
+                                )
                             )
                             and last_verified_root is not None
                             and retry_remaining
@@ -20923,8 +20965,13 @@ def wait_for_menu_observation_until_decisive(
             retry_reserve = (
                 APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
-                and len(samples) == 1
-                and last_state == "closed"
+                and (
+                    (len(samples) == 1 and last_state == "closed")
+                    or (
+                        len(samples) >= 1
+                        and last_state in ("unknown", "open")
+                    )
+                )
                 and expected_state in (None, "closed")
                 and last_verified_root is not None
                 else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
