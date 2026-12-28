@@ -9,6 +9,7 @@ import re
 import symtable
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from validate_debug_ui_snapshot_contract import validate_contract as validate_debug_ui_snapshot_contract
@@ -1813,6 +1814,101 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
         fail("exact rev9->rev10 coalescing policy fixture is missing")
 
 
+def _tab_grid_modal_dismiss_violations(source: str) -> tuple[str, ...]:
+    """#1580: staged grid render + 'Xong' dismiss labels must stay wired."""
+    violations = []
+    for token in (
+        "tab_grid_deadline = time.monotonic() + 12.0",
+        "_tab_grid_observation(tab_grid)",
+        "close_deadline = time.monotonic() + 8.0",
+        "for node in ime_dismissed_grid.iter(\"node\")",
+        '"tabs": ("Xong", "Đóng")',
+        '"settings": ("Xong", "Đóng", "Hủy")',
+        '"history": ("Xong", "Đóng")',
+        '"bookmarks": ("Xong", "Đóng")',
+        '"downloads": ("Xong", "Đóng")',
+        "point = _exact_visible_accessibility_center(root, label)",
+        "fresh_point = _exact_visible_accessibility_center(fresh_root, selected_label)",
+    ):
+        if token not in source:
+            violations.append("tab-grid-modal-dismiss-missing:" + token)
+    if "point = visible_accessibility_center(root, label)" in source:
+        violations.append("modal-dismiss-substring-lookup-restored")
+    return tuple(violations)
+
+
+def validate_tab_grid_preview_and_modal_dismiss_contract(source: str) -> None:
+    violations = _tab_grid_modal_dismiss_violations(source)
+    if violations:
+        fail("tab-grid preview/modal-dismiss contract broken: " + repr(violations))
+    # Mutations: each regression must be caught, never silently accepted.
+    mutations = (
+        source.replace('"tabs": ("Xong", "Đóng")', '"tabs": ("Đóng",)', 1),
+        source.replace(
+            "point = _exact_visible_accessibility_center(root, label)",
+            "visible_accessibility_center(root, label)", 1),
+        source.replace("tab_grid_deadline = time.monotonic() + 12.0",
+                       "tab_grid_deadline = time.monotonic()", 1),
+        source.replace("for node in ime_dismissed_grid.iter(\"node\")",
+                       "for node in full_grid.iter(\"node\")"),
+    )
+    for mutated in mutations:
+        if not _tab_grid_modal_dismiss_violations(mutated):
+            fail("tab-grid preview/modal-dismiss mutation was not caught")
+    # Behavioural fixture from the live sequence: first tree is the staged
+    # dialog window (no cards/previews), a later tree is the full grid.
+    parsed = ast.parse(source, filename=str(HARNESS))
+    helpers = [
+        node for node in parsed.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("_tab_grid_observation", "_exact_visible_accessibility_center")
+    ]
+    if len(helpers) != 2:
+        fail("tab-grid observation/exact-center helpers are missing")
+    namespace = {
+        "__builtins__": __builtins__,
+        "re": re,
+        "ui_text": lambda root: " ".join(
+            value for node in root.iter("node")
+            for value in (node.attrib.get("text", ""), node.attrib.get("content-desc", ""))
+            if value
+        ),
+        "adb": lambda *args, **kwargs: "Physical size: 1080x2400",
+        "parse_wm_size": lambda output: (1080, 2400),
+        "_accessibility_center_is_safe": lambda bounds, width, height: True,
+    }
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), str(HARNESS), "exec"),
+         namespace, namespace)
+    staged = ET.fromstring('<hierarchy><node text="Tab đã mở · 2" bounds="[0,0][1080,2400]" /></hierarchy>')
+    staged_state = namespace["_tab_grid_observation"](staged)
+    if staged_state["ready"] or staged_state["cards"] != 0 or staged_state["previews"]:
+        fail("staged empty grid tree must not read as ready")
+    full = ET.fromstring(
+        '<hierarchy>'
+        '<node content-desc="Chuyển đến tab A, tab 1" bounds="[0,100][500,700]" />'
+        '<node content-desc="Chuyển đến tab B, tab 2" bounds="[520,100][1020,700]" />'
+        '<node content-desc="Ảnh xem trước tab A" bounds="[0,200][500,500]" />'
+        '<node content-desc="Ảnh xem trước tab B" bounds="[520,200][1020,500]" />'
+        '<node content-desc="Biểu tượng trang A" bounds="[0,100][60,160]" />'
+        '<node content-desc="Đóng tab B" bounds="[900,100][1020,220]" />'
+        '<node text="XONG" bounds="[700,2200][1000,2350]" visible-to-user="true" />'
+        '</hierarchy>'
+    )
+    full_state = namespace["_tab_grid_observation"](full)
+    if not full_state["ready"] or full_state["cards"] != 2 or len(full_state["previews"]) != 2:
+        fail("full grid tree must read as ready with two cards/previews")
+    exact = namespace["_exact_visible_accessibility_center"]
+    if exact(full, "Đóng") is not None:
+        fail("exact dismiss lookup must not resolve 'Đóng' to 'Đóng tab B'")
+    if exact(full, "Xong") != (850, 2275):
+        fail("exact dismiss lookup must resolve the real XONG button")
+    print(
+        "[preflight][tab-grid-preview-modal-dismiss] PASS staged-grid-not-ready; "
+        "full-grid=2-cards/2-previews; exact-Xong; Dong-tab-rejected; mutations=4/4",
+        flush=True,
+    )
+
+
 def main() -> None:
     validate_debug_ui_snapshot_contract(ROOT)
     source = embedded_python_source()
@@ -1822,6 +1918,7 @@ def main() -> None:
     validate_terminal_publication_reader_contract(source)
     validate_immutable_cache_navigation_publication_contract()
     validate_network_final_gate(source)
+    validate_tab_grid_preview_and_modal_dismiss_contract(source)
     validate_owner_lifecycle_rebase_source()
     validate_missing_dependency_mutations(source)
     module = selected_fixture_module(source)

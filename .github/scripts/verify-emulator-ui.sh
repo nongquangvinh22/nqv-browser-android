@@ -24275,6 +24275,59 @@ def open_tabs_grid():
     print("[acceptance] open top-toolbar tab grid through live accessibility bounds", flush=True)
     tap("Mở trình quản lý tab")
 
+def _tab_grid_observation(root):
+    """Classify one tab-grid tree; a just-opened dialog may render in stages."""
+    text = ui_text(root)
+    previews = [
+        node.attrib.get("content-desc", "")
+        for node in root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Ảnh xem trước tab ")
+    ]
+    cards = sum(
+        1 for node in root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+    )
+    labels = ("Biểu tượng trang", "Ảnh xem trước tab", "Đóng tab", "Chuyển đến tab")
+    missing = [label for label in labels if label.casefold() not in text.casefold()]
+    return {
+        "text": text,
+        "previews": previews,
+        "cards": cards,
+        "missingLabels": missing,
+        "ready": not missing and len(previews) >= 2 and cards >= 2,
+    }
+
+def _exact_visible_accessibility_center(root, label):
+    """Exact-label variant: 'Đóng' must never resolve to 'Đóng tab …'."""
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        return None
+    screen_width, screen_height = screen_size
+    candidates = []
+    for node in root.iter("node"):
+        parts = (
+            node.attrib.get("content-desc", "").strip(),
+            node.attrib.get("text", "").strip(),
+        )
+        if not any(part.casefold() == label.casefold() for part in parts):
+            continue
+        if node.attrib.get("visible-to-user", "").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        x1, y1, x2, y2 = bounds
+        if x2 <= x1 or y2 <= y1:
+            continue
+        if not _accessibility_center_is_safe((x1, y1, x2, y2), screen_width, screen_height):
+            continue
+        candidates.append(((x2 - x1) * (y2 - y1), (x1 + x2) // 2, (y1 + y2) // 2))
+    if not candidates:
+        return None
+    _, x, y = min(candidates)
+    return x, y
+
 def locate_visible(needle, allow_explicit_hidden=False, exact_only=False, root=None):
     # WebView accessibility can expose off-screen DOM descendants. By default,
     # only accept a control whose own node is visible-to-user and fully inside
@@ -28822,12 +28875,15 @@ def dismiss_navigation_modal_if_known(root, snapshot):
         )
         return True
 
+    # The tabs dialog and dock pages (Settings/History/Bookmarks/Downloads)
+    # dismiss through "Xong", not "Đóng"; recovery that only knew "Đóng"
+    # could never close them and kept dispatching into stacked modals.
     allowed_buttons = {
-        "downloads": ("Đóng",),
-        "settings": ("Đóng", "Hủy"),
-        "tabs": ("Đóng",),
-        "history": ("Đóng",),
-        "bookmarks": ("Đóng",),
+        "downloads": ("Xong", "Đóng"),
+        "settings": ("Xong", "Đóng", "Hủy"),
+        "tabs": ("Xong", "Đóng"),
+        "history": ("Xong", "Đóng"),
+        "bookmarks": ("Xong", "Đóng"),
         "dialog": ("Đóng", "Hủy", "Tôi đã hiểu"),
     }
     labels = allowed_buttons.get(kind)
@@ -28839,7 +28895,7 @@ def dismiss_navigation_modal_if_known(root, snapshot):
     selected = None
     selected_label = None
     for label in labels:
-        point = visible_accessibility_center(root, label)
+        point = _exact_visible_accessibility_center(root, label)
         if point is not None:
             selected, selected_label = point, label
             break
@@ -28852,7 +28908,7 @@ def dismiss_navigation_modal_if_known(root, snapshot):
     fresh_snapshot = request_app_navigation_snapshot(timeout=2.0)
     if snapshot.get("tabId") != fresh_snapshot.get("tabId") or not (fresh_snapshot.get("modalKinds") or []):
         return True
-    fresh_point = visible_accessibility_center(fresh_root, selected_label)
+    fresh_point = _exact_visible_accessibility_center(fresh_root, selected_label)
     if fresh_point is None:
         raise RuntimeError(
             f"Modal dismiss control {selected_label!r} disappeared before tap; current UI=" +
@@ -31700,17 +31756,25 @@ capture("46-page-viewport.png")
 capture("02-tab-preview-page.png")
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 open_tabs_grid()
-time.sleep(1)
-tab_grid = ui_tree()
-tab_grid_text = ui_text(tab_grid)
-for label in ("Biểu tượng trang", "Ảnh xem trước tab", "Đóng tab", "Chuyển đến tab"):
-    if label.casefold() not in tab_grid_text.casefold():
-        raise AssertionError("Tab grid missing " + label)
-real_preview_nodes = [
-    node.attrib.get("content-desc", "")
-    for node in tab_grid.iter("node")
-    if node.attrib.get("content-desc", "").startswith("Ảnh xem trước tab ")
-]
+# #1580: the grid dialog renders in stages on a slow emulator; one tree
+# sampled ~1s after the tap can show the dialog window with no cards,
+# previews or dock yet (preview/grid/cards=0, chrome all absent). Poll
+# fresh trees inside the same 12s window already budgeted for thumbnail
+# capture evidence; the label/preview/card assertions below are unchanged
+# and still fail closed at the deadline.
+tab_grid_deadline = time.monotonic() + 12.0
+tab_grid = None
+tab_grid_observation = None
+while True:
+    tab_grid = ui_tree()
+    tab_grid_observation = _tab_grid_observation(tab_grid)
+    if tab_grid_observation["ready"] or time.monotonic() >= tab_grid_deadline:
+        break
+    time.sleep(0.35)
+tab_grid_text = tab_grid_observation["text"]
+for label in tab_grid_observation["missingLabels"]:
+    raise AssertionError("Tab grid missing " + label)
+real_preview_nodes = tab_grid_observation["previews"]
 active_thumbnail_snapshot = request_app_navigation_snapshot(timeout=3.0)
 thumbnail_active_tab_id = str(active_thumbnail_snapshot.get("tabId") or "")
 thumbnail_active_url = str(active_thumbnail_snapshot.get("webViewUrl") or "")
@@ -31858,17 +31922,24 @@ if ime_dismissed_count != 2:
 # close-button accessibility description rather than a stale hard-coded title.
 close_targets = [
     node.attrib.get("content-desc", "")
-    for node in full_grid.iter("node")
+    for node in ime_dismissed_grid.iter("node")
     if node.attrib.get("content-desc", "").startswith("Đóng tab COSMETIC_PASS")
     and "COOKIE_NEW" in node.attrib.get("content-desc", "")
 ]
 if len(close_targets) != 1:
     raise AssertionError("Expected one close action for the fixture tab; found " + repr(close_targets))
 tap(close_targets[0])
-time.sleep(1)
-tab_grid_after_close = ui_tree()
-remaining = sum(1 for node in tab_grid_after_close.iter("node")
-                if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
+# The grid re-renders after closeTab(); one tree ~1s later can still show
+# the pre-close cards or a transitional empty grid. Poll fresh trees for
+# the same one-card end state, fail closed at the deadline.
+close_deadline = time.monotonic() + 8.0
+remaining = None
+while True:
+    tab_grid_after_close = ui_tree()
+    remaining = _tab_grid_observation(tab_grid_after_close)["cards"]
+    if remaining == 1 or time.monotonic() >= close_deadline:
+        break
+    time.sleep(0.35)
 if remaining != 1:
     raise AssertionError("Closing the fixture tab should leave one tab; found " + str(remaining))
 capture("03-tab-closed.png")
