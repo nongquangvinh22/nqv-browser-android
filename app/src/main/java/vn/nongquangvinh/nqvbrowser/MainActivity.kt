@@ -3757,6 +3757,11 @@ open class MainActivity : android.app.Activity() {
             focusObserver = null
             restoreUnderlyingWebViewAccessibility(dialog)
             if (shouldTrack) acceptanceModalDialogs.remove(dialog)
+            // Publish the live modal-identity removal immediately, like the
+            // cancel path. Waiting for the post-animation focus refresh left
+            // the readiness marker naming a dismissed dialog (e.g. the tab
+            // grid) when focus never returned to the WebView.
+            scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + dismissedKind)
             runCatching { onDismiss?.invoke() }.onFailure { error ->
                 android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$dismissedKind", error)
             }
@@ -12514,6 +12519,10 @@ open class MainActivity : android.app.Activity() {
             switchTo(tabs.last())
         }
         updateHeader()
+        // Publish the closed tab's live-identity removal (tab count/active
+        // tab) even when closing a non-active tab from the grid, where no
+        // switch/page event follows to refresh the snapshot cache.
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("tab-closed")
     }
 
     private fun closeActiveTab() {

@@ -5836,6 +5836,7 @@ def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
     listener_required = (
         "restoreUnderlyingWebViewAccessibility(dialog)",
         "if (shouldTrack) acceptanceModalDialogs.remove(dialog)",
+        'scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + dismissedKind)',
         "runCatching { onDismiss?.invoke() }",
         "val dismissedResumeGeneration = activityResumeGeneration",
     )
@@ -5846,6 +5847,24 @@ def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
     generation_index = listener.find("val dismissedResumeGeneration =")
     if not (0 <= callback_index < generation_index):
         return ("dismiss-dispatch-callback-must-run-inside-dismiss-listener",)
+    removal_index = listener.find("acceptanceModalDialogs.remove(dialog)")
+    publish_index = listener.find(
+        'scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + dismissedKind)'
+    )
+    if not (0 <= removal_index < publish_index < callback_index):
+        return ("dismiss-dispatch-live-identity-removal-must-publish-before-action",)
+    close_start = source.find("    private fun closeTab(tab: BrowserTab) {")
+    close_end = source.find("\n    private fun closeActiveTab(", close_start)
+    if close_start < 0 or close_end <= close_start:
+        return ("dismiss-dispatch-close-tab-boundary",)
+    close_member = source[close_start:close_end]
+    if (
+        "if (!tabs.remove(tab)) return" not in close_member
+        or 'scheduleNavigationAcceptanceSnapshotCacheRefresh("tab-closed")' not in close_member
+        or close_member.find("tabs.remove(tab)")
+        > close_member.find('scheduleNavigationAcceptanceSnapshotCacheRefresh("tab-closed")')
+    ):
+        return ("dismiss-dispatch-closed-tab-live-identity-removal-not-published",)
     if "shouldTrack" in menu_member:
         return ("dismiss-dispatch-menu-callback-references-out-of-scope-shouldTrack",)
     if "dismissThenRun(label, action)" not in menu_member:
@@ -5940,10 +5959,27 @@ def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
     if skipped_dismiss_callback == source or not main_activity_dismiss_dispatch_violations(skipped_dismiss_callback):
         raise AssertionError("Removing action dispatch from the Dialog dismiss listener escaped mutation")
 
+    no_dismiss_publish = source.replace(
+        'scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + dismissedKind)',
+        "Unit",
+        1,
+    )
+    if no_dismiss_publish == source or not main_activity_dismiss_dispatch_violations(no_dismiss_publish):
+        raise AssertionError("Removing dismissed-dialog live-identity publication escaped mutation")
+
+    no_close_publish = source.replace(
+        'scheduleNavigationAcceptanceSnapshotCacheRefresh("tab-closed")',
+        "Unit",
+        1,
+    )
+    if no_close_publish == source or not main_activity_dismiss_dispatch_violations(no_close_publish):
+        raise AssertionError("Removing closed-tab live-identity publication escaped mutation")
+
     print(
         "[preflight][menu-dismiss-dispatch] PASS Dialog onDismiss callback + "
         "Main-looper-inline menu dispatch; Dialog-owner guard and dispatch identity; "
-        "non-Main Handler fallback only; mutations=5/5",
+        "dismissed-dialog and closed-tab live-identity removal published; "
+        "non-Main Handler fallback only; mutations=7/7",
         flush=True,
     )
 
