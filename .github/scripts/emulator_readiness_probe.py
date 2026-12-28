@@ -46,6 +46,16 @@ NETWORK_ROUTE_COMMAND_LIMIT_SECONDS = 1.2
 NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS = 0.75
 NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
 NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS = 2.5
+# One batched adb shell reads all route/resolver evidence. Five sequential
+# adb spawns per sample made three stable samples unfundable inside the
+# 15s network gate on a slow emulator (attempt_count=2, TIMEOUT_NETWORK
+# even with a live route/DNS), so the batch shares one bounded spawn.
+NETWORK_ROUTE_RESOLVER_BATCH_LIMIT_SECONDS = 2.5
+# A network sample may not start unless its fair slice can fund the batch,
+# one DNS lookup and the connectivity read; slices are recomputed from the
+# samples still needed so one slow sample cannot starve the stable streak.
+NETWORK_MIN_SAMPLE_SLICE_SECONDS = 2.0
+NETWORK_SAMPLE_BACKOFF_SECONDS = 0.25
 HOME_RESOLVE_COMMAND_LIMIT_SECONDS = 0.8
 HOME_START_COMMAND_LIMIT_SECONDS = 2.5
 HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.5
@@ -1328,28 +1338,94 @@ def _base_checks(
     return checks, observations
 
 
+
+NETWORK_ROUTE_RESOLVER_COMMANDS = (
+    ("ipRouteDefault", "ip -4 route show default"),
+    ("ipRouteMainTable", "ip -4 route show table main"),
+    ("procNetRoute", "cat /proc/net/route"),
+    ("dns1", "getprop net.dns1"),
+    ("dns2", "getprop net.dns2"),
+)
+
+
+def _network_route_resolver_batch_command() -> str:
+    parts = []
+    for index, (_key, command) in enumerate(NETWORK_ROUTE_RESOLVER_COMMANDS):
+        parts.append(command)
+        parts.append(f"echo __NQV_NET_RC_{index}__:$?")
+        if index + 1 < len(NETWORK_ROUTE_RESOLVER_COMMANDS):
+            parts.append(f"echo __NQV_NET_NEXT_{index + 1}__")
+    return "; ".join(parts)
+
+
+def _parse_network_route_resolver_batch(batch: dict) -> dict:
+    """Split one batched shell read back into per-command evidence records.
+
+    A missing section marker or rc line is an incomplete observation, never
+    a pass: that record stays rc=124/termination=batch-parse-failed so the
+    networkCommandsComplete check fails closed.
+    """
+    output = str(batch.get("output", ""))
+    sections = [output]
+    for index in range(1, len(NETWORK_ROUTE_RESOLVER_COMMANDS)):
+        marker = f"__NQV_NET_NEXT_{index}__"
+        head, sep, tail = sections[-1].partition(marker)
+        sections[-1] = head
+        sections.append(tail if sep else "")
+        if not sep:
+            sections.extend([""] * (len(NETWORK_ROUTE_RESOLVER_COMMANDS) - len(sections)))
+            break
+    records = {}
+    for index, (key, command) in enumerate(NETWORK_ROUTE_RESOLVER_COMMANDS):
+        section = sections[index] if index < len(sections) else ""
+        rc_match = re.search(rf"__NQV_NET_RC_{index}__:(-?\d+)", section)
+        body = re.sub(rf"__NQV_NET_RC_{index}__:-?\d+\n?", "", section)
+        if rc_match is None or batch.get("termination") != "completed":
+            records[key] = {
+                "rc": 124,
+                "output": body,
+                "elapsedMs": batch.get("elapsedMs", 0),
+                "command": ["shell", command],
+                "termination": "batch-parse-failed",
+            }
+        else:
+            records[key] = {
+                "rc": int(rc_match.group(1)),
+                "output": body,
+                "elapsedMs": batch.get("elapsedMs", 0),
+                "command": ["shell", command],
+                "termination": "completed",
+            }
+    return records
+
+
+def _network_sample_slice(deadline: float, now: float, streak: int) -> float | None:
+    """Fair slice for the next sample, or None when it cannot be funded.
+
+    Remaining time is divided by the stable samples still needed, so a
+    slow first observation cannot consume the budget of the samples that
+    must follow it; below the minimum slice no sample is started and the
+    last complete observation is preserved.
+    """
+    remaining = deadline - now
+    needed = max(1, STABLE_SAMPLES - streak)
+    slice_seconds = remaining / needed
+    if slice_seconds < NETWORK_MIN_SAMPLE_SLICE_SECONDS:
+        return None
+    return slice_seconds
+
 def _network_observations(serial: str, deadline: float) -> dict:
     started = time.monotonic()
-    ip_default = _shell(
-        serial, deadline, "ip", "-4", "route", "show", "default",
-        command_limit=NETWORK_ROUTE_COMMAND_LIMIT_SECONDS,
+    batch = _shell(
+        serial, deadline, _network_route_resolver_batch_command(),
+        command_limit=NETWORK_ROUTE_RESOLVER_BATCH_LIMIT_SECONDS,
     )
-    ip_main = _shell(
-        serial, deadline, "ip", "-4", "route", "show", "table", "main",
-        command_limit=NETWORK_ROUTE_COMMAND_LIMIT_SECONDS,
-    )
-    proc_route = _shell(
-        serial, deadline, "cat", "/proc/net/route",
-        command_limit=NETWORK_ROUTE_COMMAND_LIMIT_SECONDS,
-    )
-    dns1 = _shell(
-        serial, deadline, "getprop", "net.dns1",
-        command_limit=NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS,
-    )
-    dns2 = _shell(
-        serial, deadline, "getprop", "net.dns2",
-        command_limit=NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS,
-    )
+    records = _parse_network_route_resolver_batch(batch)
+    ip_default = records["ipRouteDefault"]
+    ip_main = records["ipRouteMainTable"]
+    proc_route = records["procNetRoute"]
+    dns1 = records["dns1"]
+    dns2 = records["dns2"]
     route_present = any((
         ip_default["rc"] == 0 and ip_default.get("termination") == "completed"
         and _default_route(str(ip_default["output"])),
@@ -1379,16 +1455,27 @@ def _network_observations(serial: str, deadline: float) -> dict:
     }
 
 
-def _network_sample(serial: str, deadline: float, host_name: str) -> tuple[dict, dict]:
+def _network_sample(
+    serial: str, deadline: float, host_name: str,
+    sample_deadline: float | None = None,
+) -> tuple[dict, dict]:
     started = time.monotonic()
-    observations = _network_observations(serial, deadline)
-
-    # Reserve the first 10 seconds for a real lookup of the feature's target
-    # hostname. Route and resolver-property diagnostics cannot consume that slice.
-    host_deadline = min(deadline, started + 10.0)
+    # One sample owns only its fair slice of the stage deadline; the DNS
+    # lookup additionally preserves a connectivity-read reserve inside it.
+    effective_deadline = deadline if sample_deadline is None else min(deadline, sample_deadline)
+    observations = _network_observations(serial, effective_deadline)
+    observations["networkSampleSlice"] = {
+        "sliceMs": round(max(0.0, effective_deadline - started) * 1000),
+        "stageRemainingMs": round(max(0.0, deadline - started) * 1000),
+    }
+    host_deadline = min(effective_deadline, started + 10.0)
+    dns_limit = min(
+        NETWORK_DNS_COMMAND_LIMIT_SECONDS,
+        max(0.2, host_deadline - time.monotonic() - 0.8),
+    )
     host = _run(
         serial, ["shell", "toybox", "host", "-t", "A", host_name],
-        host_deadline, command_limit=NETWORK_DNS_COMMAND_LIMIT_SECONDS,
+        host_deadline, command_limit=dns_limit,
     )
     observations["dnsHostQuery"] = host
     dns_ok = _dns_resolution_ok(str(host["output"]), host["rc"])
@@ -1396,7 +1483,7 @@ def _network_sample(serial: str, deadline: float, host_name: str) -> tuple[dict,
     # ConnectivityService can be expensive on a cold emulator; run it after DNS
     # with its own bounded command limit and record whether it really completed.
     connectivity = _shell(
-        serial, deadline, "dumpsys", "connectivity",
+        serial, effective_deadline, "dumpsys", "connectivity",
         command_limit=NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS,
     )
     observations["connectivity"] = connectivity
@@ -2279,7 +2366,22 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                     for record in (resolved, activity, window, input_dump, memory)
                 )
             else:
-                checks, observations = _network_sample(serial, deadline, host_name)
+                slice_seconds = _network_sample_slice(deadline, time.monotonic(), streak)
+                if slice_seconds is None:
+                    last_observations = {
+                        **last_observations,
+                        "networkSampleSkippedForInsufficientSlice": {
+                            "remainingMs": round(max(0.0, deadline - time.monotonic()) * 1000),
+                            "requiredSliceMs": round(NETWORK_MIN_SAMPLE_SLICE_SECONDS * 1000),
+                            "stableStreak": streak,
+                            "reason": "preserve-last-complete-network-observation",
+                        },
+                    }
+                    break
+                checks, observations = _network_sample(
+                    serial, deadline, host_name,
+                    sample_deadline=time.monotonic() + slice_seconds,
+                )
 
             complete = (
                 checks.get("baseCommandsComplete", True)
@@ -2293,6 +2395,10 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             if streak >= STABLE_SAMPLES:
                 classification = "PASS"
                 break
+            if stage == "network":
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(NETWORK_SAMPLE_BACKOFF_SECONDS, remaining))
             heartbeat()
 
     stage_passed = classification == "PASS"
@@ -3612,16 +3718,21 @@ def self_test() -> int:
             }
 
         def fake_network_shell(_serial, _deadline, *args, command_limit=None):
-            if args == ("ip", "-4", "route", "show", "default"):
-                return record("ipDefault", args, command_limit)
-            if args == ("ip", "-4", "route", "show", "table", "main"):
-                return record("ipMain", args, command_limit)
-            if args == ("cat", "/proc/net/route"):
-                return record("procRoute", args, command_limit)
-            if args == ("getprop", "net.dns1"):
-                return record("dns1", args, command_limit)
-            if args == ("getprop", "net.dns2"):
-                return record("dns2", args, command_limit)
+            if args == (_network_route_resolver_batch_command(),):
+                command_order.append("routeResolverBatch")
+                keys = ["ipDefault", "ipMain", "procRoute", "dns1", "dns2"]
+                parts = []
+                for index, key in enumerate(keys):
+                    parts.append(fixture[key]["output"])
+                    parts.append(f"__NQV_NET_RC_{index}__:{fixture[key]['rc']}\n")
+                    if index + 1 < len(keys):
+                        parts.append(f"__NQV_NET_NEXT_{index + 1}__\n")
+                return {
+                    "rc": 0, "output": "".join(parts), "elapsedMs": 9,
+                    "command": ["shell", *args], "deadlineRemainingMs": 9000,
+                    "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
+                    "termination": "completed",
+                }
             if args == ("dumpsys", "connectivity"):
                 return record("connectivity", args, command_limit)
             raise AssertionError("Unexpected network fixture command: " + repr(args))
@@ -3654,10 +3765,23 @@ def self_test() -> int:
         and not youtube_network_observations["networkGatePolicy"]["validatedConnectivityObserved"]
         and youtube_network_observations["networkGatePolicy"]["validatedConnectivityRequired"] is False
     )))
-    checks.append(("network commands are ordered cheap-route/resolver then host then connectivity", (
-        youtube_network_order == [
-            "ipDefault", "ipMain", "procRoute", "dns1", "dns2", "host", "connectivity"
-        ]
+    checks.append(("network commands are ordered batched-route/resolver then host then connectivity", (
+        youtube_network_order == ["routeResolverBatch", "host", "connectivity"]
+    )))
+    _batch_records = _parse_network_route_resolver_batch({
+        "rc": 0, "termination": "completed", "elapsedMs": 5,
+        "output": "default via 10.0.2.2 dev eth0\n__NQV_NET_RC_0__:0\n",
+    })
+    checks.append(("truncated route/resolver batch fails closed per record", (
+        _batch_records["ipRouteDefault"]["termination"] == "completed"
+        and _batch_records["dns1"]["termination"] == "batch-parse-failed"
+        and _batch_records["dns1"]["rc"] == 124
+    )))
+    checks.append(("network sample slice funds three stable samples in 15s", (
+        _network_sample_slice(115.0, 100.0, 0) == 5.0
+        and _network_sample_slice(115.0, 105.0, 1) == 5.0
+        and _network_sample_slice(115.0, 113.5, 2) is None
+        and _network_sample_slice(115.0, 100.0, 2) == 15.0
     )))
     suggest_network_checks, suggest_network_observations, _ = run_network_fixture(
         "suggestqueries.google.com",

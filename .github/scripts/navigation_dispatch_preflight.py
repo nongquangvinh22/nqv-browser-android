@@ -452,6 +452,36 @@ def validate_network_final_gate(source: str) -> None:
     if source.find(matrix_checkpoint) < 0 or gate_offset <= source.find(matrix_checkpoint):
         fail("network terminal gate must run after the required 32-image gallery checkpoint")
 
+    # The network probe must fund three stable samples inside its gate:
+    # one batched route/resolver spawn and a fair per-sample slice, never
+    # five sequential adb spawns or a first sample eating the whole budget.
+    probe_source = (ROOT / ".github/scripts/emulator_readiness_probe.py").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "_network_route_resolver_batch_command()",
+        "_parse_network_route_resolver_batch(batch)",
+        "batch-parse-failed",
+        "_network_sample_slice(deadline, time.monotonic(), streak)",
+        "networkSampleSkippedForInsufficientSlice",
+        "sample_deadline=time.monotonic() + slice_seconds",
+    ):
+        if token not in probe_source:
+            fail("network probe batch/slice recovery missing: " + token)
+    for sequential in (
+        '_shell(\n        serial, deadline, "ip", "-4", "route", "show", "default"',
+        '_shell(\n        serial, deadline, "getprop", "net.dns1"',
+    ):
+        if sequential in probe_source:
+            fail("network probe regressed to sequential route/resolver spawns")
+    mutated_probe = probe_source.replace(
+        "_network_sample_slice(deadline, time.monotonic(), streak)",
+        "15.0",
+        1,
+    )
+    if mutated_probe == probe_source or "_network_sample_slice(deadline, time.monotonic(), streak)" in mutated_probe:
+        fail("removing the network sample slice escaped mutation")
+
     # Exercise the terminal rule for no skips, one skip and repeated skips.
     def final_result(skips: list[str]) -> str:
         return "PASS" if not skips else "TIMEOUT_NETWORK"
@@ -1800,7 +1830,7 @@ def main() -> None:
         "[preflight][navigation-dispatch] PASS startup + lifecycle fixtures; "
         "ACK=1365ms; #1044 independent-reader=3700ms; #1219 late-ACK=section-reader; receipt-before-retry; "
         "retry=fresh-nonce-only; completed-without-ack=no-retry; "
-        "skip-not-pass=terminal-TIMEOUT_NETWORK; same-Activity-resume=rebase-only; "
+        "skip-not-pass=terminal-TIMEOUT_NETWORK; network-batch-slice-recovery; same-Activity-resume=rebase-only; "
         "owner/tab/process/background-change=fail-closed; snapshot/logcat boundary preserved",
         flush=True,
     )
