@@ -314,8 +314,14 @@ def menu_destination_attempt_budget(
     if type(ready_samples) is not int or ready_samples < 0:
         raise TypeError("destination ready samples must be a non-negative integer")
     if previous_snapshot_verified and ready_samples >= 1:
+        # #1583: one ready sample against a verified owner is the
+        # destination analogue of the menu-close final sample. The
+        # caller forwards final_sample_dispatch, so a layout gate or
+        # proven non-observation that leaves only the 2.20s floor
+        # still funds one deadline-capped dispatch; below it, fail
+        # closed. The focus reserve and original deadline are intact.
         window = remaining - focus_reserve
-        if window >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS:
+        if window + 1e-9 >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS:
             return (window, True)
         return None
     window = remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - focus_reserve

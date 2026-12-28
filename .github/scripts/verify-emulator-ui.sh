@@ -13263,8 +13263,8 @@ def _test_ui_observation_budget_1071():
 
     mutated_menu_destination_conditional = mutate_exactly_once(
         tap_menu_member,
-        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
-        "    if label:\n        destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)\n",
+        "    if label:\n        destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)\n",
         "Menu destination dispatch must be unconditional",
     )
     require_mutation_rejected_by(
@@ -13285,8 +13285,8 @@ def _test_ui_observation_budget_1071():
     )
     mutated_menu_destination_baseline = mutate_exactly_once(
         tap_menu_member,
-        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
-        "    destination_root = wait_for_menu_destination(label, destination_deadline, 0)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, 0, previous_snapshot_root=destination_previous_root)\n",
         "Menu destination must forward the per-tap dispatch baseline",
     )
     require_mutation_rejected_by(
@@ -13296,8 +13296,8 @@ def _test_ui_observation_budget_1071():
     )
     mutated_menu_destination_result_assignment = mutate_exactly_once(
         tap_menu_member,
-        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
-        "    unobserved_destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)\n",
+        "    unobserved_destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)\n",
         "Menu destination snapshot result assignment must remain explicit",
     )
     require_mutation_rejected_by(
@@ -23468,7 +23468,7 @@ def wait_for_menu_action_dispatch(label, baseline_dispatch_id, absolute_deadline
     )
 
 
-def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
+def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, previous_snapshot_root=None):
     """Wait for every menu action's typed destination and matching owner/focus evidence."""
     deadline = _menu_state_absolute_deadline(absolute_deadline)
     key = label.casefold().strip()
@@ -23502,7 +23502,20 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
     }[action_kind]
 
     tracker = MenuDestinationObservationTracker()
-    seen_request_ids = set()
+    # #1583: the menu-close waiter already proved a fresh app-owned
+    # owner; discarding it forced the destination's first sample down
+    # the cold route, where one unverified sample left no funded
+    # retry. Reuse it only when its nonce/receipt identity verifies,
+    # and seed the seen set so its nonce can never count as fresh.
+    initial_verified_root = (
+        previous_snapshot_root
+        if _verified_app_owned_snapshot_identity(previous_snapshot_root) is not None
+        else None
+    )
+    seen_request_ids = (
+        {initial_verified_root.attrib.get("snapshot-request-id", "")}
+        if initial_verified_root is not None else set()
+    )
     attempts = 0
     last_root = None
     last_state = "pending"
@@ -23511,7 +23524,7 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
     last_error = ""
     last_owner = None
     last_navigation = None
-    last_verified_root = None
+    last_verified_root = initial_verified_root
     ready_samples = 0
     ready_signature = None
 
@@ -23548,6 +23561,7 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
                 require_web_dom=(action_kind == "home"),
                 previous_snapshot_root=last_verified_root,
                 seen_request_ids=seen_request_ids,
+                final_sample_dispatch=final_sample,
             )
         except UiObservationUnavailableError as error:
             last_error = repr(error)
@@ -23613,7 +23627,27 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
             last_reason = "app-owned-snapshot-nonce-or-owner-mismatch"
             last_markers = ()
             last_owner = owner_values
-            last_verified_root = None
+            # #1583: an unverified sample is not proof the owner
+            # changed. A fresh identity-verified root (e.g. the old
+            # Activity still foreground during transition) becomes
+            # the warm baseline; a same-owner transient (foreground/
+            # resumed/receipt not yet settled) retains the prior
+            # baseline. Only a hard owner change clears it, so the
+            # retry stays warm instead of dying on the cold gate.
+            if _verified_app_owned_snapshot_identity(root) is not None:
+                last_verified_root = root
+            elif last_verified_root is not None:
+                prior_owner = tuple(
+                    last_verified_root.attrib.get(field, "")
+                    for field in identity_fields
+                )
+                hard_owner_change = (
+                    root.attrib.get("source") == "app-native-view-plus-webview-dom"
+                    and all(owner_values)
+                    and owner_values != prior_owner
+                )
+                if hard_owner_change:
+                    last_verified_root = None
             ready_samples = 0
             ready_signature = None
             tracker.observe(last_state, None)
@@ -24178,6 +24212,7 @@ def tap_menu_action(label, attempts=8):
     )
     # A system-owned chooser can take focus within the onDismiss callback itself.
     # Its exact callback-complete marker is the dismissal proof for those actions.
+    destination_previous_root = None
     if action_kind != "system-handoff":
         # #1568/#1572/#1574: confirm the post-dismiss callback first, but
         # cap it so it cannot burn the menu-close recovery budget. The
@@ -24211,8 +24246,13 @@ def tap_menu_action(label, attempts=8):
             if _verified_app_owned_snapshot_identity(latest_root) is not None
             else None
         )
-        wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline, previous_snapshot_root=previous_root)
-    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)
+        closed_root = wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline, previous_snapshot_root=previous_root)
+        destination_previous_root = (
+            closed_root
+            if _verified_app_owned_snapshot_identity(closed_root) is not None
+            else previous_root
+        )
+    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)
     return destination_root
 
 

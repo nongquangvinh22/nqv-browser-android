@@ -1166,6 +1166,12 @@ def contract(source: str) -> tuple[str, ...]:
         return ("menu-action-destination-deadline-not-shared",)
     if not named(destination_assignments[0].value.args[2], "baseline_dispatch_id"):
         return ("menu-action-dispatch-baseline-not-forwarded-to-destination-wait",)
+    if not any(
+        keyword.arg == "previous_snapshot_root"
+        and named(keyword.value, "destination_previous_root")
+        for keyword in destination_assignments[0].value.keywords
+    ):
+        return ("menu-destination-verified-close-owner-not-forwarded",)
     destination_root_returns = [
         statement for statement in tap_action.body
         if isinstance(statement, ast.Return) and named(statement.value, "destination_root")
@@ -1304,6 +1310,11 @@ def contract(source: str) -> tuple[str, ...]:
         and named(node.args[0], "label")
         and named(node.args[1], "destination_deadline")
         and named(node.args[2], "baseline_dispatch_id")
+        and any(
+            keyword.arg == "previous_snapshot_root"
+            and named(keyword.value, "destination_previous_root")
+            for keyword in node.keywords
+        )
     ]
     tap_calls = [
         node for node in ast.walk(tap_action)
@@ -1431,8 +1442,24 @@ def contract(source: str) -> tuple[str, ...]:
             if isinstance(node, ast.Call)
             and named(node.func, "menu_destination_attempt_budget")
         ) == 3
+        and any(
+            keyword.arg == "final_sample_dispatch"
+            and named(keyword.value, "final_sample")
+            for keyword in destination_ui_calls[0].keywords
+        )
     ):
         return ("menu-destination-attempt-budget-not-bound",)
+    # #1583: verified close owner seeds the destination baseline (its
+    # nonce pre-seen), and only a hard owner change clears the warm
+    # baseline after an unverified sample.
+    destination_source = ast.unparse(destination_wait)
+    if (
+        "initial_verified_root = previous_snapshot_root if _verified_app_owned_snapshot_identity(previous_snapshot_root) is not None else None" not in destination_source
+        or "last_verified_root = initial_verified_root" not in destination_source
+        or "hard_owner_change =" not in destination_source
+        or "if hard_owner_change:" not in destination_source
+    ):
+        return ("menu-destination-verified-owner-baseline-not-bound",)
     # #1570: dispatch registers the nonce in seen_request_ids before
     # broadcast; freshness must bind to the pre-attempt snapshot of the
     # set, never the live set (which rejects every sample).
@@ -6223,6 +6250,33 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "menu-destination-attempt-budget-not-bound",
             "cold second destination sample",
         ),
+        (
+            source.replace(
+                "final_sample_dispatch=final_sample,",
+                "final_sample_dispatch=False,",
+                1,
+            ),
+            "menu-destination-attempt-budget-not-bound",
+            "final-sample floor not forwarded to destination dispatch",
+        ),
+        (
+            source.replace(
+                "\n    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=destination_previous_root)",
+                "\n    destination_root = wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id, previous_snapshot_root=None)",
+                1,
+            ),
+            "menu-destination-verified-close-owner-not-forwarded",
+            "verified menu-close owner discarded before destination",
+        ),
+        (
+            source.replace(
+                "hard_owner_change =",
+                "hard_owner_change_removed =",
+                1,
+            ),
+            "menu-destination-verified-owner-baseline-not-bound",
+            "unverified sample clears warm owner baseline unconditionally",
+        ),
     ):
         if mutated == source or diagnostic not in contract(mutated):
             raise AssertionError(
@@ -6240,7 +6294,9 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ((11.15, True, 0, focus_reserve), (4.40, False)),
         ((11.14, True, 0, focus_reserve), None),
         ((6.75, True, 1, focus_reserve), (4.40, True)),
-        ((6.74, True, 1, focus_reserve), None),
+        ((6.74, True, 1, focus_reserve), (4.39, True)),
+        ((4.55, True, 1, focus_reserve), (2.20, True)),
+        ((4.54, True, 1, focus_reserve), None),
         ((15.0, False, 1, focus_reserve), (8.25, False)),
     )
     for arguments, expected in budget_cases:
@@ -6417,8 +6473,8 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         "[preflight][menu-destination-dispatch-mutations] PASS fresh dispatch wait; "
         "idempotent skip; AST-scoped baseline forwarding/reader; URI label encoding; "
         "stale ID rejection; typed failed/rejected markers; dispatch reserve cap; "
-        "bounded attempt window; warm second sample; budget fixture 8/8; "
-        "nonce seen-snapshot fixture; close-reserve fixture; mutations=22/22",
+        "bounded attempt window; warm second sample; budget fixture 10/10; "
+        "nonce seen-snapshot fixture; close-reserve fixture; mutations=25/25",
         flush=True,
     )
 
