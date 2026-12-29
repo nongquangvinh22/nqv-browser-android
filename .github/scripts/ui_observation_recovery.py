@@ -157,9 +157,34 @@ def menu_closed_nonobservation_slice_seconds(
         - MENU_NONOBSERVATION_COOLDOWN_SECONDS
         - MENU_NONOBSERVATION_GUARD_SECONDS
     )
-    if slice_seconds + 0.000000001 < 0.12:
+    if slice_seconds + 0.000000001 >= MENU_NONOBSERVATION_COOLDOWN_SECONDS:
+        return slice_seconds
+    # #1587: samples=1/lastState=unknown. One slow unknown sample left
+    # remaining just above the two-sample reserve, so the extra-attempt
+    # slice collapsed to None and the next attempt ran uncapped to the
+    # original deadline, stranding the waiter at one sample. When the
+    # remaining budget is the proof reserve itself, this attempt is one
+    # of the required samples: cap it so the reserve for the samples
+    # still needed after it (plus their poll and the guard) survives.
+    # Below the reserve there is no funded attempt and None keeps the
+    # existing fail-closed final-dispatch behaviour.
+    if remaining + 0.000000001 < reserve:
         return None
-    return slice_seconds
+    if samples_needed == 1:
+        reserve_cap = remaining - MENU_NONOBSERVATION_GUARD_SECONDS
+    else:
+        # After this sample lands the owner is verified, so later
+        # samples fund at the warm final-sample floor even on a cold
+        # first route.
+        reserve_cap = (
+            remaining
+            - menu_closed_proof_reserve_seconds(samples_needed - 1, True)
+            - MENU_CLOSED_PROOF_POLL_SECONDS
+            - MENU_NONOBSERVATION_GUARD_SECONDS
+        )
+    if reserve_cap + 0.000000001 < 0.12:
+        return None
+    return reserve_cap
 
 
 def app_view_warm_snapshot_receipt_reconcile_timeout(remaining_seconds: float) -> float | None:
@@ -4039,10 +4064,23 @@ def run_fixtures() -> int:
     assert abs(
         menu_closed_nonobservation_slice_seconds(9.0, 2, True) - 3.90
     ) < 0.001
-    assert menu_closed_nonobservation_slice_seconds(5.10, 2, True) is None
+    # #1587: at/above the reserve the attempt is a required sample and
+    # is capped to preserve the reserve for the sample after it, never
+    # uncapped; below the reserve no attempt is funded.
     assert abs(
-        menu_closed_nonobservation_slice_seconds(5.22, 2, True) - 0.12
+        menu_closed_nonobservation_slice_seconds(5.10, 2, True) - 2.65
     ) < 0.001
+    assert abs(
+        menu_closed_nonobservation_slice_seconds(4.60, 2, True) - 2.15
+    ) < 0.001
+    assert menu_closed_nonobservation_slice_seconds(4.59, 2, True) is None
+    assert abs(
+        menu_closed_nonobservation_slice_seconds(5.22, 2, True) - 2.77
+    ) < 0.001
+    assert abs(
+        menu_closed_nonobservation_slice_seconds(2.20, 1, True) - 2.15
+    ) < 0.001
+    assert menu_closed_nonobservation_slice_seconds(2.19, 1, True) is None
     assert menu_closed_nonobservation_slice_seconds(9.0, 0, True) is None
     for invalid_needed in (-1, 3, 1.0, True):
         try:

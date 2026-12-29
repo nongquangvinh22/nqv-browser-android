@@ -20737,7 +20737,21 @@ def wait_for_menu_observation_until_decisive(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(0.2, remaining))
+            # #1587: the poll must not spend the reserve for the closed
+            # samples still needed after an unknown/open sample; when
+            # the remaining budget is the reserve itself, poll only the
+            # slack above it (possibly zero) and dispatch at once.
+            poll_reserve = menu_closed_proof_reserve_seconds(
+                _closed_samples_still_needed(),
+                last_verified_root is not None,
+            )
+            poll_seconds = min(
+                0.2,
+                remaining,
+                max(0.0, remaining - poll_reserve),
+            ) if poll_reserve > 0.0 else min(0.2, remaining)
+            if poll_seconds > 0.0:
+                time.sleep(poll_seconds)
             remaining = deadline - time.monotonic()
         if root is None:
             # No sample was consumed this iteration (None entry or cooldown
@@ -22288,6 +22302,23 @@ def _test_menu_deferred_hwui_retry_fixtures():
             if action == "sample1":
                 seen.add(previous_identity["requestId"])
                 return closed_root(previous_identity["requestId"])
+            if action == "unknown-sample":
+                # #1587: title-only partial tree with a verified owner;
+                # classified unknown, so two closed samples are still
+                # required after it.
+                unknown_id = "nqv-view-1587001"
+                seen.add(unknown_id)
+                unknown_root = closed_root(unknown_id)
+                ET.SubElement(unknown_root, "node", {
+                    "source": "native",
+                    "class": "android.widget.TextView",
+                    "text": "Menu NQV Browser",
+                    "visible-to-user": "true",
+                    "clickable": "false",
+                    "bounds": "[410,180][670,240]",
+                    "scrollable": "false",
+                })
+                return unknown_root
             if action == "deferred-stall":
                 seen.add(failed_request_id)
                 raise UiObservationUnavailableError(
@@ -23115,11 +23146,13 @@ def _test_menu_deferred_hwui_retry_fixtures():
                     live1563_dispatches, live1563_clock))
         )
     try:
+        # #1587 poll protection preserves the 2.20s floor exactly, so
+        # the below-floor negative must start below it before the poll.
         stall_sequence_waiter(
             ["cold-deferred-stall", "sample1", "final-sample2"],
             durations={
                 "cold-deferred-stall": 3.609354,
-                "sample1": 3.600,
+                "sample1": 3.800,
                 "final-sample2": 2.7431,
             },
         )
@@ -23269,6 +23302,37 @@ def _test_menu_deferred_hwui_retry_fixtures():
             + repr((live1585_state, len(live1585_samples),
                     live1585_dispatches, live1585_clock))
         )
+    # #1587: one slow unknown (title-only) sample leaves remaining just
+    # above the two-sample reserve; the reserve-mode cap plus poll
+    # protection must still fund two closed samples in the original 10s.
+    live1587_clock = {}
+    (live1587_state, _, live1587_samples), live1587_dispatches = (
+        stall_sequence_waiter(
+            ["unknown-sample", "sample-a", "sample-b"],
+            durations={
+                "unknown-sample": 4.900, "sample-a": 1.300,
+                "sample-b": 1.300,
+            },
+            clock_log=live1587_clock,
+            previous_root=closed_root(previous_identity["requestId"]),
+        )
+    )
+    if (
+        live1587_state != "closed"
+        or len(live1587_samples) != 3
+        or live1587_samples[0].get("rawState") != "unknown"
+        or live1587_dispatches != ["unknown-sample", "sample-a", "sample-b"]
+        or live1587_clock.get("elapsed", 99.0) >= 10.0
+        or abs(
+            menu_closed_nonobservation_slice_seconds(4.900, 2, True) - 2.450
+        ) > 0.001
+    ):
+        raise AssertionError(
+            "#1587 slow unknown sample did not recover to two closed "
+            "samples inside the original deadline: "
+            + repr((live1587_state, len(live1587_samples),
+                    live1587_dispatches, live1587_clock))
+        )
     # Owner transition resets streak/owner: sample1 cannot pair with a
     # sample from the new owner; two fresh samples are required.
     (transition_state, _, transition_samples), transition_dispatches = (
@@ -23331,6 +23395,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "invalid-progress-owner-final=fail-closed "
         "persistent-progress-final=fail-closed "
         "#1585 marker+hierarchy+progress-budget-before-sample=recovered/2-closed "
+        "#1587 slow-unknown-sample=reserve-mode-cap+poll-protection/2-closed "
         "owner-transition=streak-reset/2-fresh invalid-hierarchy-owner=fail-closed",
         flush=True,
     )
