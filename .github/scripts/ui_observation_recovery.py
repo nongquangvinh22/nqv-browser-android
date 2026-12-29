@@ -187,6 +187,45 @@ def menu_closed_nonobservation_slice_seconds(
     return reserve_cap
 
 
+def menu_identity_poll_slice_seconds(
+    remaining_seconds: float,
+    floor_seconds: float,
+    dispatch_floor_seconds: float,
+    identity_margin_seconds: float,
+) -> float:
+    """Bound identity polling without double-charging its own cushion.
+
+    #1588: one raw-closed sample left the final-sample reserve, but the
+    identity deadline subtracted the full floor (which already contains
+    the owner/readiness cushion) plus the recovery margin. At the 2.20s
+    floor that made the identity window negative, so no second sample
+    was ever dispatched. Preserve the recovery reserve when it leaves
+    more than the cushion component; otherwise grant that cushion while
+    never spending the post-identity dispatch floor. A failed poll still
+    fails closed through the existing owner/nonce/recovery gates.
+    """
+    remaining = float(remaining_seconds)
+    floor = float(floor_seconds)
+    dispatch_floor = float(dispatch_floor_seconds)
+    identity_margin = float(identity_margin_seconds)
+    if (
+        not math.isfinite(remaining)
+        or not math.isfinite(floor)
+        or not math.isfinite(dispatch_floor)
+        or not math.isfinite(identity_margin)
+        or remaining < 0.0
+        or floor <= 0.0
+        or dispatch_floor <= 0.0
+        or dispatch_floor > floor
+        or identity_margin < 0.0
+    ):
+        raise ValueError("menu identity poll budget must be finite and ordered")
+    success_slice = remaining - dispatch_floor
+    recovery_slice = remaining - floor - identity_margin
+    cushion_slice = floor - dispatch_floor
+    return min(success_slice, max(recovery_slice, cushion_slice))
+
+
 def app_view_warm_snapshot_receipt_reconcile_timeout(remaining_seconds: float) -> float | None:
     """Reserve the complete 3.70s snapshot progress/read window before a receipt-only read."""
     remaining = float(remaining_seconds)
@@ -4082,6 +4121,42 @@ def run_fixtures() -> int:
     ) < 0.001
     assert menu_closed_nonobservation_slice_seconds(2.19, 1, True) is None
     assert menu_closed_nonobservation_slice_seconds(9.0, 0, True) is None
+    # #1588: raw-closed sample1 leaves exactly the final-sample floor;
+    # identity polling gets its 0.20s cushion and still leaves the 2.00s
+    # dispatch floor. Ample budgets keep the recovery reserve, while a
+    # budget below the dispatch floor grants no poll and fails closed.
+    assert abs(menu_identity_poll_slice_seconds(
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS,
+        MENU_NONOBSERVATION_COOLDOWN_SECONDS,
+    ) - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS) < 0.001
+    assert abs(menu_identity_poll_slice_seconds(
+        2.65, APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS,
+        MENU_NONOBSERVATION_COOLDOWN_SECONDS,
+    ) - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS) < 0.001
+    assert abs(menu_identity_poll_slice_seconds(
+        10.0, APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+        APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS,
+        MENU_NONOBSERVATION_COOLDOWN_SECONDS,
+    ) - 5.15) < 0.001
+    assert menu_identity_poll_slice_seconds(
+        1.99, APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS,
+        0.0,
+    ) < 0.0
+    for invalid_identity_budget in (
+        (float("nan"), 2.20, 2.00, 0.45),
+        (2.20, 2.00, 2.20, 0.45),
+        (2.20, 2.20, 2.00, -0.01),
+    ):
+        try:
+            menu_identity_poll_slice_seconds(*invalid_identity_budget)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid identity poll budget was accepted")
     for invalid_needed in (-1, 3, 1.0, True):
         try:
             menu_closed_proof_reserve_seconds(invalid_needed, True)

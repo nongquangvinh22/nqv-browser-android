@@ -378,6 +378,7 @@ from ui_observation_recovery import (
     app_view_snapshot_progress_timeout,
     menu_closed_nonobservation_slice_seconds,
     menu_closed_proof_reserve_seconds,
+    menu_identity_poll_slice_seconds,
     MENU_NONOBSERVATION_COOLDOWN_SECONDS,
     MENU_NONOBSERVATION_GUARD_SECONDS,
     menu_destination_attempt_budget,
@@ -6558,7 +6559,12 @@ def application_ui_tree_snapshot(
                 else 0.0
             )
             identity_deadline = min(
-                deadline - floor - identity_margin,
+                time.monotonic() + menu_identity_poll_slice_seconds(
+                    deadline - time.monotonic(),
+                    floor,
+                    dispatch_floor,
+                    identity_margin,
+                ),
                 nonobservation_deadline,
             )
             if effective_external_deadline is None:
@@ -23333,6 +23339,41 @@ def _test_menu_deferred_hwui_retry_fixtures():
             + repr((live1587_state, len(live1587_samples),
                     live1587_dispatches, live1587_clock))
         )
+    # #1588: a slow raw-closed sample1 leaves exactly poll + final
+    # floor. Stable stays unknown until sample2; identity polling must
+    # receive its cushion inside that floor instead of a negative
+    # window, and the fresh final sample proves stable closure.
+    live1588_clock = {}
+    (live1588_state, _, live1588_samples), live1588_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "final-sample2"],
+            durations={"sample1": 7.600, "final-sample2": 1.300},
+            clock_log=live1588_clock,
+            previous_root=closed_root(previous_identity["requestId"]),
+        )
+    )
+    if (
+        live1588_state != "closed"
+        or len(live1588_samples) != 2
+        or live1588_samples[0].get("rawState") != "closed"
+        or live1588_samples[0].get("stableState") != "unknown"
+        or live1588_samples[1].get("stableState") != "closed"
+        or live1588_dispatches != ["sample1", "final-sample2"]
+        or abs(live1588_clock.get("elapsed", 99.0) - 9.100) > 0.001
+        or abs(menu_identity_poll_slice_seconds(
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS,
+            MENU_NONOBSERVATION_COOLDOWN_SECONDS,
+        ) - APP_VIEW_WARM_SNAPSHOT_CUSHION_SECONDS) > 0.001
+    ):
+        raise AssertionError(
+            "#1588 raw-closed sample1 did not recover through the "
+            "identity-cushion final sample: "
+            + repr((live1588_state, len(live1588_samples),
+                    live1588_dispatches, live1588_clock))
+        )
     # Owner transition resets streak/owner: sample1 cannot pair with a
     # sample from the new owner; two fresh samples are required.
     (transition_state, _, transition_samples), transition_dispatches = (
@@ -23396,6 +23437,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "persistent-progress-final=fail-closed "
         "#1585 marker+hierarchy+progress-budget-before-sample=recovered/2-closed "
         "#1587 slow-unknown-sample=reserve-mode-cap+poll-protection/2-closed "
+        "#1588 raw-closed-sample1=identity-cushion-final-sample/2-closed "
         "owner-transition=streak-reset/2-fresh invalid-hierarchy-owner=fail-closed",
         flush=True,
     )
