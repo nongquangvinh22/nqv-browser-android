@@ -1444,6 +1444,8 @@ def contract(source: str) -> tuple[str, ...]:
             1 for node in ast.walk(destination_wait)
             if isinstance(node, ast.Call)
             and named(node.func, "menu_destination_attempt_budget")
+            and len(node.args) == 5
+            and named(node.args[4], "attempts")
         ) == 3
         and any(
             keyword.arg == "final_sample_dispatch"
@@ -1461,6 +1463,7 @@ def contract(source: str) -> tuple[str, ...]:
         or "last_verified_root = initial_verified_root" not in destination_source
         or "hard_owner_change =" not in destination_source
         or "if hard_owner_change:" not in destination_source
+        or destination_source.count("retry_floor = destination_focus_reserve") != 2
     ):
         return ("menu-destination-verified-owner-baseline-not-bound",)
     # #1570: dispatch registers the nonce in seen_request_ids before
@@ -6301,6 +6304,24 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "menu-destination-verified-owner-baseline-not-bound",
             "unverified sample clears warm owner baseline unconditionally",
         ),
+        (
+            source.replace(
+                "            attempts,\n        )\n        if attempt_budget is None:",
+                "            0,\n        )\n        if attempt_budget is None:",
+                1,
+            ),
+            "menu-destination-attempt-budget-not-bound",
+            "destination recovery attempt count not forwarded",
+        ),
+        (
+            source.replace(
+                "retry_floor = destination_focus_reserve",
+                "retry_floor_removed = destination_focus_reserve",
+                1,
+            ),
+            "menu-destination-verified-owner-baseline-not-bound",
+            "destination retry sleep eats proof reserve",
+        ),
     ):
         if mutated == source or diagnostic not in contract(mutated):
             raise AssertionError(
@@ -6312,7 +6333,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     # sample plus focus reserve, and every floor fails closed below it.
     focus_reserve = 1.80 + 0.55
     budget_cases = (
-        ((15.0, False, 0, focus_reserve), (8.25, False)),
+        ((15.0, False, 0, focus_reserve), (6.05, False)),
         ((12.25, False, 0, focus_reserve), (5.50, False)),
         ((12.24, False, 0, focus_reserve), None),
         ((11.15, True, 0, focus_reserve), (4.40, False)),
@@ -6321,7 +6342,15 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ((6.74, True, 1, focus_reserve), (4.39, True)),
         ((4.55, True, 1, focus_reserve), (2.20, True)),
         ((4.54, True, 1, focus_reserve), None),
-        ((15.0, False, 1, focus_reserve), (8.25, False)),
+        ((15.0, False, 1, focus_reserve), (6.05, False)),
+        # #1589 recovery: non-ready first sample still funds two
+        # ready samples; floors fail closed below them.
+        ((8.95, True, 0, focus_reserve, 1), (4.40, True)),
+        ((6.75, True, 0, focus_reserve, 1), (2.20, True)),
+        ((6.74, True, 0, focus_reserve, 1), None),
+        ((10.05, False, 0, focus_reserve, 1), (5.50, False)),
+        ((9.50, False, 0, focus_reserve, 1), (5.50, False)),
+        ((7.84, False, 0, focus_reserve, 1), None),
     )
     for arguments, expected in budget_cases:
         actual = menu_destination_attempt_budget(*arguments)
@@ -6340,7 +6369,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
                 "destination attempt budget mismatch: "
                 + repr((arguments, actual, expected))
             )
-    for invalid in ((-1.0, False, 0, focus_reserve), (15.0, False, 0, 0.0)):
+    for invalid in ((-1.0, False, 0, focus_reserve), (15.0, False, 0, 0.0), (15.0, True, 0, focus_reserve, -1), (15.0, True, 0, focus_reserve, True)):
         try:
             menu_destination_attempt_budget(*invalid)
         except (TypeError, ValueError):

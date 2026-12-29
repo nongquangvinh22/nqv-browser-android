@@ -411,6 +411,7 @@ def menu_destination_attempt_budget(
     previous_snapshot_verified: bool,
     ready_samples: int,
     focus_reserve_seconds: float,
+    destination_attempts: int = 0,
 ) -> tuple[float, bool] | None:
     """Bound one destination sample without burning the proof reserve (#1566).
 
@@ -439,6 +440,8 @@ def menu_destination_attempt_budget(
         raise TypeError("previous destination snapshot verification must be a boolean")
     if type(ready_samples) is not int or ready_samples < 0:
         raise TypeError("destination ready samples must be a non-negative integer")
+    if type(destination_attempts) is not int or destination_attempts < 0:
+        raise TypeError("destination attempts must be a non-negative integer")
     if previous_snapshot_verified and ready_samples >= 1:
         # #1583: one ready sample against a verified owner is the
         # destination analogue of the menu-close final sample. The
@@ -450,12 +453,59 @@ def menu_destination_attempt_budget(
         if window + 1e-9 >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS:
             return (window, True)
         return None
-    window = remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - focus_reserve
     attempt_required = (
         APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
         if previous_snapshot_verified
         else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
     )
+    if destination_attempts >= 1:
+        # #1589: a non-ready first sample (unverified owner/nonce,
+        # pending markers, or a proven non-observation) resets the
+        # ready streak, so proof still needs two ready samples. The
+        # old budget only funded recovery when one ready sample was
+        # already banked; after a slow first attempt it left one
+        # warm sample plus focus and then refused every dispatch.
+        # Fund the recovery first-ready sample at the final-sample
+        # floor against a verified owner, reserving the second
+        # ready sample and focus check. After a hard owner change,
+        # fund one cold sample capped at its direct gate; it may
+        # spend the final-sample reserve only when that reserve
+        # cannot fund the cold gate at all, and still fails closed
+        # if it consumes the window. No deadline is extended and
+        # two ready samples plus focus remain mandatory.
+        recovery_window = (
+            remaining - APP_VIEW_FINAL_SAMPLE_MIN_SECONDS - focus_reserve
+        )
+        if previous_snapshot_verified:
+            if recovery_window + 1e-9 >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS:
+                return (
+                    min(
+                        recovery_window,
+                        APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+                    ),
+                    True,
+                )
+            return None
+        if recovery_window >= attempt_required:
+            return (attempt_required, False)
+        cold_window = remaining - focus_reserve
+        if cold_window >= attempt_required:
+            return (attempt_required, False)
+        return None
+    # Preserve the full recovery proof (warm first-ready sample +
+    # final ready sample + focus) after the first attempt whenever
+    # the first attempt can still meet its own route gate. Only
+    # when that is impossible fall back to the previous best-effort
+    # reserve (one warm sample + focus).
+    recovery_reserve = (
+        APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        + focus_reserve
+    )
+    window = remaining - recovery_reserve
+    if window >= attempt_required:
+        return (window, False)
+    window = remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - focus_reserve
     if window >= attempt_required:
         return (window, False)
     return None

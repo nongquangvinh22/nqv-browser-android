@@ -24004,6 +24004,7 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
             last_verified_root is not None,
             ready_samples,
             destination_focus_reserve,
+            attempts,
         )
         if attempt_budget is None:
             last_error = (
@@ -24051,9 +24052,18 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
                 last_verified_root is not None,
                 ready_samples,
                 destination_focus_reserve,
+                attempts,
             ) is None:
                 break
-            retry_delay = min(0.06 * (2 ** min(attempts, 4)), remaining_after)
+            retry_floor = destination_focus_reserve + (
+                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                if last_verified_root is not None
+                else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+            )
+            retry_delay = min(
+                0.06 * (2 ** min(attempts, 4)),
+                max(0.0, remaining_after - retry_floor),
+            )
             if retry_delay > 0:
                 time.sleep(retry_delay)
             continue
@@ -24220,6 +24230,7 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
             last_verified_root is not None,
             ready_samples,
             destination_focus_reserve,
+            attempts,
         ) is None:
             last_error = (
                 "fresh app-owned destination reserve exhausted; remaining="
@@ -24227,7 +24238,15 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
                 + f"verifiedPrevious={last_verified_root is not None}"
             )
             break
-        retry_delay = min(0.06 * (2 ** min(attempts - 1, 4)), remaining)
+        retry_floor = destination_focus_reserve + (
+            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            if last_verified_root is not None
+            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        )
+        retry_delay = min(
+            0.06 * (2 ** min(attempts - 1, 4)),
+            max(0.0, remaining - retry_floor),
+        )
         if retry_delay > 0:
             time.sleep(retry_delay)
 
