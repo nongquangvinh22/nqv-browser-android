@@ -376,6 +376,10 @@ from ui_observation_recovery import (
     app_view_owner_probe_attempt_timeout,
     app_view_owner_probe_deadline,
     app_view_snapshot_progress_timeout,
+    menu_closed_nonobservation_slice_seconds,
+    menu_closed_proof_reserve_seconds,
+    MENU_NONOBSERVATION_COOLDOWN_SECONDS,
+    MENU_NONOBSERVATION_GUARD_SECONDS,
     menu_destination_attempt_budget,
     menu_transition_observation_plan,
     classify_launcher_hierarchy,
@@ -6263,10 +6267,17 @@ def application_ui_tree_snapshot(
     defer_start_stall_retry=False,
     menu_retry_state=None,
     final_sample_dispatch=False,
+    menu_closed_samples_needed=0,
 ):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     if menu_retry_state is not None:
         _menu_fresh_nonce_retry_count(menu_retry_state)
+    if (
+        type(menu_closed_samples_needed) is not int
+        or menu_closed_samples_needed < 0
+        or menu_closed_samples_needed > 2
+    ):
+        raise ValueError("menu closed samples needed must be an integer from 0 to 2")
     previous_identity = (
         _verified_app_owned_snapshot_identity(previous_snapshot_root)
         if previous_snapshot_root is not None else None
@@ -6338,6 +6349,32 @@ def application_ui_tree_snapshot(
             request_id="", terminal=True,
             remaining_ms=remaining_ms, min_required_ms=min_required_ms,
         )
+    # #1585: one unavailable hierarchy attempt must not spend the reserve
+    # for every still-required closed sample. Slice owner/readiness/
+    # progress/result phases at the proof-reserve boundary; a returned
+    # fresh tree is still classified normally and the original deadline,
+    # two-sample proof and owner checks are unchanged.
+    proof_reserve_seconds = (
+        menu_closed_proof_reserve_seconds(
+            menu_closed_samples_needed, warm_candidate
+        )
+        if defer_start_stall_retry and absolute_deadline is not None
+        else 0.0
+    )
+    nonobservation_slice_seconds = (
+        menu_closed_nonobservation_slice_seconds(
+            deadline - started_at,
+            menu_closed_samples_needed,
+            warm_candidate,
+        )
+        if proof_reserve_seconds > 0.0
+        else None
+    )
+    nonobservation_deadline = (
+        started_at + nonobservation_slice_seconds
+        if nonobservation_slice_seconds is not None
+        else deadline
+    )
     package = "vn.nongquangvinh.nqvbrowser"
     current_request_id = ""
 
@@ -6448,6 +6485,42 @@ def application_ui_tree_snapshot(
             min_required_ms=int(floor * 1000),
         )
 
+    def _nonobservation_error(
+        message, code, transport_kind, failed_request_id="",
+        expected_activity_value=None, expected_process_value=None,
+    ):
+        """Type a proven no-sample branch for bounded waiter recovery (#1585)."""
+        remaining = deadline - time.monotonic()
+        recoverable = bool(
+            defer_start_stall_retry
+            and menu_retry_state is not None
+            and seen_request_ids is not None
+        )
+        if recoverable and not failed_request_id:
+            failed_request_id = _new_app_view_request_id(seen_request_ids)
+            seen_request_ids.add(failed_request_id)
+        return UiObservationUnavailableError(
+            message,
+            code=code,
+            request_id=failed_request_id or "",
+            terminal=not recoverable,
+            next_allowed_at=time.monotonic() if recoverable else None,
+            remaining_ms=max(0, int(remaining * 1000)),
+            min_required_ms=int(proof_reserve_seconds * 1000),
+            recovery_context={
+                "transport_kind": transport_kind,
+                "readiness": readiness,
+                "expected_activity": expected_activity_value,
+                "expected_process": expected_process_value,
+                "owner_kind": owner_kind,
+                "previous_identity": (
+                    dict(previous_identity)
+                    if previous_identity is not None else None
+                ),
+                "request_id": failed_request_id or "",
+            } if recoverable else None,
+        )
+
     def _readiness_with_identity_deferral(
         readiness_owner_kind, readiness_activity, readiness_process,
         readiness_timeout, readiness_label, readiness_external_deadline,
@@ -6484,7 +6557,10 @@ def application_ui_tree_snapshot(
                 if _menu_fresh_nonce_retry_count(menu_retry_state) == 0
                 else 0.0
             )
-            identity_deadline = deadline - floor - identity_margin
+            identity_deadline = min(
+                deadline - floor - identity_margin,
+                nonobservation_deadline,
+            )
             if effective_external_deadline is None:
                 effective_external_deadline = identity_deadline
             else:
@@ -6556,10 +6632,13 @@ def application_ui_tree_snapshot(
         # again after owner/marker reads double-charged the reserve and made
         # the deferred-HWUI retry fail its marker gate with ~5.3s remaining
         # (Emulator #1554 attempt3, 26ms, generic unavailable).
-        owner_probe_deadline = app_view_owner_probe_deadline(
-            owner_probe_started,
-            deadline,
-            result_read_reserve_seconds=dispatch_floor,
+        owner_probe_deadline = min(
+            app_view_owner_probe_deadline(
+                owner_probe_started,
+                deadline,
+                result_read_reserve_seconds=dispatch_floor,
+            ),
+            nonobservation_deadline,
         )
         owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
@@ -6605,12 +6684,14 @@ def application_ui_tree_snapshot(
                 previous_identity["activity"], previous_identity["processName"],
             )
         if owner_kind != previous_identity["ownerKind"]:
-            raise UiObservationUnavailableError(
+            raise _nonobservation_error(
                 "app-view warm snapshot rejected a changed foreground owner; "
                 f"previous={previous_identity['ownerKind']!r}; current={owner_kind!r}; "
                 f"owner={owner_line!r}",
-                code="warm_owner_identity_revalidation_failed",
-                request_id="", terminal=True,
+                "warm_owner_identity_revalidation_failed",
+                "owner-transition", "",
+                'PrivateActivity' if owner_kind == 'private' else 'MainActivity',
+                package + (':private' if owner_kind == 'private' else ''),
             )
         readiness_deadline = deadline - dispatch_floor
         marker_remaining = readiness_deadline - time.monotonic()
@@ -6619,13 +6700,15 @@ def application_ui_tree_snapshot(
         # charged again here. Identity equality below is unchanged and the
         # readiness poll still fails closed at readiness_deadline.
         if marker_remaining <= 0.0:
-            raise UiObservationUnavailableError(
+            raise _nonobservation_error(
                 "warm app-view owner revalidation has no bounded marker window "
                 "inside the 4.40s reserve; "
                 f"remaining={max(0.0, marker_remaining):.3f}s "
                 f"dispatchFloor={dispatch_floor:.3f}s",
-                code="snapshot_marker_window_unavailable",
-                request_id="", terminal=True,
+                "snapshot_marker_window_unavailable",
+                "marker-window", "",
+                previous_identity["activity"],
+                previous_identity["processName"],
             )
         if owner_kind == previous_identity["ownerKind"]:
             readiness = _readiness_with_identity_deferral(
@@ -6640,15 +6723,20 @@ def application_ui_tree_snapshot(
                 previous_identity, owner_kind, readiness
             )
             if not warm_snapshot:
-                raise UiObservationUnavailableError(
+                raise _nonobservation_error(
                     "app-view warm snapshot rejected changed PID/process/Activity/receiver readiness identity; "
                     f"previous={previous_identity!r}; readiness={readiness!r}",
-                    code="warm_owner_identity_revalidation_failed",
-                    request_id="", terminal=True,
+                    "warm_owner_identity_revalidation_failed",
+                    "owner-transition", "",
+                    'PrivateActivity' if owner_kind == 'private' else 'MainActivity',
+                    package + (':private' if owner_kind == 'private' else ''),
                 )
     else:
         owner_probe_started = time.monotonic()
-        owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
+        owner_probe_deadline = min(
+            app_view_owner_probe_deadline(owner_probe_started, deadline),
+            nonobservation_deadline,
+        )
         owner_probe_fallback_state = {"attempted": False}
         owner_probe_attempts = 0
         while (
@@ -6701,12 +6789,13 @@ def application_ui_tree_snapshot(
     if readiness is None:
         marker_remaining = deadline - time.monotonic()
         if not app_view_marker_budget_ready(marker_remaining):
-            raise UiObservationUnavailableError(
+            raise _nonobservation_error(
                 "app-view fallback marker window unavailable before receiver/Activity reads; "
                 f"remaining={max(0.0, marker_remaining):.3f}s "
                 f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s",
-                code="snapshot_marker_window_unavailable",
-                request_id="", terminal=True,
+                "snapshot_marker_window_unavailable",
+                "marker-window", "",
+                expected_activity, expected_process,
             )
         readiness = _readiness_with_identity_deferral(
             owner_kind, expected_activity, expected_process,
@@ -6968,13 +7057,14 @@ def application_ui_tree_snapshot(
         if final_progress_cap >= 0.12:
             progress_timeout = final_progress_cap
     if progress_timeout is None:
-        raise UiObservationUnavailableError(
+        raise _nonobservation_error(
             "uiautomator-app-snapshot-progress-budget-unavailable: "
             f"remaining={max(0.0, deadline - progress_started):.3f}s "
             f"requiredProgress={APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS:.3f}s "
             f"resultReadReserve={progress_result_read_reserve_seconds:.3f}s",
-            code="snapshot_progress_budget_unavailable",
-            request_id=request_id, terminal=True,
+            "snapshot_progress_budget_unavailable",
+            "progress-budget", request_id,
+            expected_activity, expected_process,
         )
     # #1561: after the shared claim is spent, this dispatch is funded by
     # the untouched reserve. Waiting the full Main-Looper watchdog for a
@@ -6986,17 +7076,30 @@ def application_ui_tree_snapshot(
     if (
         defer_start_stall_retry
         and menu_retry_state is not None
-        and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
-        and not menu_retry_state.get("progress_fallback_preserved", False)
+        and (
+            proof_reserve_seconds > 0.0
+            or (
+                _menu_fresh_nonce_retry_count(menu_retry_state) == 1
+                and not menu_retry_state.get("progress_fallback_preserved", False)
+            )
+        )
     ):
+        # #1585: cap every menu-close progress wait at the proof-reserve
+        # boundary, not only the first claim-spent attempt. The abandoned
+        # nonce is never reused and late publication is ignored by nonce.
         progress_fallback_floor = (
-            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+            proof_reserve_seconds
+            if proof_reserve_seconds > 0.0
+            else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
             if warm_candidate
             else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
         )
         # 50ms guard so poll/raise overhead cannot dip below the floor.
         progress_fallback_cap = (
-            deadline - progress_fallback_floor - 0.05 - progress_started
+            nonobservation_deadline - progress_started
+            if proof_reserve_seconds > 0.0
+            and nonobservation_deadline < deadline
+            else deadline - progress_fallback_floor - 0.05 - progress_started
         )
         if progress_fallback_cap < 0.12 and final_sample:
             # #1565: quiescence + pre-progress overhead already spent
@@ -7371,7 +7474,9 @@ def application_ui_tree_snapshot(
             # claim/cooldown while the reserve still funds a redispatch;
             # owner-invalid/mismatch/write-failed stays terminal.
             progress_floor = (
-                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                proof_reserve_seconds
+                if proof_reserve_seconds > 0.0
+                else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                 if final_sample
                 and menu_retry_state is not None
                 and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
@@ -7432,9 +7537,10 @@ def application_ui_tree_snapshot(
     native_node_count = 0
     web_dom_node_count = 0
     last_read_error = ""
-    while time.monotonic() < deadline:
+    result_read_deadline = nonobservation_deadline
+    while time.monotonic() < result_read_deadline:
         try:
-            cache_remaining = deadline - time.monotonic()
+            cache_remaining = result_read_deadline - time.monotonic()
             if cache_remaining <= 0.05:
                 last_read_error = "cache-read-not-started:result-read-reserve-exhausted"
                 break
@@ -7467,12 +7573,12 @@ def application_ui_tree_snapshot(
                 native_node_count = len(native_records)
                 web_dom_node_count = len(web_dom_records)
                 break
-        time.sleep(min(0.12, max(0.0, deadline - time.monotonic())))
+        time.sleep(min(0.12, max(0.0, result_read_deadline - time.monotonic())))
 
     if records is None:
         file_state = ""
         write_error = ""
-        diagnostic_remaining = deadline - time.monotonic()
+        diagnostic_remaining = result_read_deadline - time.monotonic()
         if diagnostic_remaining > 0.05:
             try:
                 file_state_result = bounded_adb_command(
@@ -7484,7 +7590,7 @@ def application_ui_tree_snapshot(
                 file_state = file_state_result.stdout if isinstance(file_state_result.stdout, str) else ""
             except Exception as diagnostic_error:
                 file_state = repr(diagnostic_error)
-        diagnostic_remaining = deadline - time.monotonic()
+        diagnostic_remaining = result_read_deadline - time.monotonic()
         error_path = "cache/nqv-ui-tree-error-" + request_id + ".json"
         if diagnostic_remaining > 0.05:
             try:
@@ -7518,7 +7624,7 @@ def application_ui_tree_snapshot(
             file_failure_kind = "invalid-or-native-webdom-incomplete"
         else:
             file_failure_kind = "activity-handler-did-not-publish"
-        raise RuntimeError(
+        hierarchy_message = (
             "uiautomator-app-snapshot-" + file_failure_kind + ": "
             f"request={request_id}; nativeNodes={native_node_count}; webDomNodes={web_dom_node_count}; "
             f"writeFailure={write_failure!r}; progress={progress!r}; progressRead={progress_output[-800:]!r}; "
@@ -7526,6 +7632,14 @@ def application_ui_tree_snapshot(
             f"lastRead={last_read_error}; payload={raw_json[-1200:]}; "
             f"writeError={write_error[-1000:]}; broadcast={broadcast_output[-700:]}; "
             f"owner={owner_line!r}"
+        )
+        if file_failure_kind == "write-failed":
+            raise RuntimeError(hierarchy_message)
+        raise _nonobservation_error(
+            hierarchy_message,
+            "snapshot_hierarchy_read_unavailable",
+            "hierarchy-read", request_id,
+            expected_activity, expected_process,
         )
 
     metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
@@ -7540,7 +7654,7 @@ def application_ui_tree_snapshot(
 
     metadata_result = _read_app_view_snapshot_metadata_with_retry(
         read_owner_metadata,
-        deadline=deadline,
+        deadline=result_read_deadline,
         operation="uiautomator-app-snapshot request=" + request_id + " path=" + metadata_path,
     )
     metadata_output = metadata_result.stdout if isinstance(metadata_result.stdout, str) else ""
@@ -7550,7 +7664,7 @@ def application_ui_tree_snapshot(
         metadata = json.loads(metadata_output)
     except Exception as error:
         metadata_error_output = "metadata-error-read-not-started:result-read-reserve-exhausted"
-        metadata_error_remaining = deadline - time.monotonic()
+        metadata_error_remaining = result_read_deadline - time.monotonic()
         if metadata_error_remaining > 0.05:
             try:
                 metadata_error_result = bounded_adb_command(
@@ -7566,20 +7680,34 @@ def application_ui_tree_snapshot(
                 )
             except Exception as metadata_error:
                 metadata_error_output = repr(metadata_error)
-        raise RuntimeError(
+        raise _nonobservation_error(
             "uiautomator-app-snapshot-metadata-invalid: "
             f"request={request_id}; metadataRead={metadata_output[-900:]}; "
-            f"writeFailure={metadata_error_output[-900:]}; error={error!r}"
+            f"writeFailure={metadata_error_output[-900:]}; error={error!r}",
+            "snapshot_hierarchy_read_unavailable",
+            "hierarchy-read", request_id,
+            expected_activity, expected_process,
         )
     metadata_problems = _validate_ui_tree_metadata(
         metadata, request_id, filename, expected_activity, expected_process, receipt_validation
     )
     if metadata_problems:
-        raise RuntimeError(
+        metadata_message = (
             "uiautomator-app-snapshot-metadata-owner-mismatch: "
             f"request={request_id}; problems={metadata_problems!r}; metadata={metadata!r}; "
             f"receipt={receipt!r}; owner={owner_line!r}"
         )
+        if set(metadata_problems) <= {
+            "metadata-activity-not-resumed",
+            "metadata-activity-not-foreground",
+        }:
+            raise _nonobservation_error(
+                metadata_message,
+                "snapshot_hierarchy_read_unavailable",
+                "hierarchy-read", request_id,
+                expected_activity, expected_process,
+            )
+        raise RuntimeError(metadata_message)
 
     root = ET.Element("hierarchy", {
         "source": "app-native-view-plus-webview-dom",
@@ -7651,9 +7779,12 @@ def application_ui_tree_snapshot(
             attrs["role"] = str(item["role"])
         ET.SubElement(root, "node", attrs)
     if len(root) == 0:
-        raise RuntimeError(
+        raise _nonobservation_error(
             "uiautomator-app-snapshot-had-no-measured-bounds: "
-            f"request={request_id}; records={len(records)}; payload={raw_json[-1200:]}"
+            f"request={request_id}; records={len(records)}; payload={raw_json[-1200:]}",
+            "snapshot_hierarchy_read_unavailable",
+            "hierarchy-read", request_id,
+            expected_activity, expected_process,
         )
     evidence = {
         "reason": reason,
@@ -10315,7 +10446,7 @@ def _test_ui_observation_budget_1071():
             + repr(menu_snapshot_gate_violations(bypass_menu_gate))
         )
 
-    ui_tree_gate_token = "wait_for_menu_layout_before_snapshot(observation_deadline)"
+    ui_tree_gate_token = "wait_for_menu_layout_before_snapshot("
     ui_tree_transition_token = "observation_route = menu_transition_observation_plan("
     def ui_tree_layout_gate_violations(candidate):
         gate_position = candidate.find(ui_tree_gate_token)
@@ -10334,7 +10465,7 @@ def _test_ui_observation_budget_1071():
             "Menu transition UI snapshots must wait for layout publication before app-view routing: "
             + repr(ui_tree_layout_gate_violations(ui_tree_member))
         )
-    removed_ui_tree_gate = ui_tree_member.replace("        " + ui_tree_gate_token + "\n", "", 1)
+    removed_ui_tree_gate = ui_tree_member.replace(ui_tree_gate_token, "wait_for_menu_layout_before_snapshot_removed(", 1)
     if "exact-menu-layout-publication-gate" not in ui_tree_layout_gate_violations(removed_ui_tree_gate):
         raise AssertionError("Removing the ui_tree layout publication gate escaped its source-bound mutation")
 
@@ -10610,7 +10741,9 @@ def _test_ui_observation_budget_1071():
                 if isinstance(statement, ast.Raise)
                 and isinstance(statement.exc, ast.Call)
                 and isinstance(statement.exc.func, ast.Name)
-                and statement.exc.func.id == "UiObservationUnavailableError"
+                and statement.exc.func.id in (
+                    "UiObservationUnavailableError", "_nonobservation_error",
+                )
             ]
             if (
                 len(gates) != 1
@@ -10652,7 +10785,9 @@ def _test_ui_observation_budget_1071():
             if isinstance(statement, ast.Raise)
             and isinstance(statement.exc, ast.Call)
             and isinstance(statement.exc.func, ast.Name)
-            and statement.exc.func.id == "UiObservationUnavailableError"
+            and statement.exc.func.id in (
+                "UiObservationUnavailableError", "_nonobservation_error",
+            )
         ]
         if (
             len(identity_routes) != 1
@@ -11450,15 +11585,17 @@ def _test_ui_observation_budget_1071():
         cold_source = app_view_owner_probe_branch_source(actual, "cold")
         validate_route(
             "warm",
-            "app_view_owner_probe_deadline("
+            "min(app_view_owner_probe_deadline("
             "owner_probe_started, deadline, "
-            "result_read_reserve_seconds=dispatch_floor)",
+            "result_read_reserve_seconds=dispatch_floor), "
+            "nonobservation_deadline)",
             "min(owner_probe_deadline - time.monotonic(), "
             "deadline - time.monotonic() - dispatch_floor)",
         )
         validate_route(
             "cold",
-            "app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            "min(app_view_owner_probe_deadline(owner_probe_started, deadline), "
+            "nonobservation_deadline)",
             "min(owner_probe_deadline - time.monotonic(), "
             "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS)",
         )
@@ -13735,7 +13872,8 @@ def _test_ui_observation_budget_1071():
         lambda route: mutate_owner_probe_assignment(
             route,
             "owner_probe_deadline",
-            "app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            "min(app_view_owner_probe_deadline(owner_probe_started, deadline), "
+            "nonobservation_deadline)",
             "Owner probe warm hard deadline",
         ),
         "Owner probe warm hard deadline",
@@ -15288,10 +15426,10 @@ def _test_app_owned_ui_snapshot_recovery_contract():
                 + " current-owner readiness call escaped its route mutation: "
                 + repr(route_violations)
             )
-    if metadata_callsite_violations(normal_snapshot_member, "deadline"):
+    if metadata_callsite_violations(normal_snapshot_member, "result_read_deadline"):
         raise AssertionError(
             "Normal snapshot metadata reader must preserve its nonce path and menu/section deadline: "
-            + repr(metadata_callsite_violations(normal_snapshot_member, "deadline"))
+            + repr(metadata_callsite_violations(normal_snapshot_member, "result_read_deadline"))
         )
     if metadata_callsite_violations(visual_snapshot_member, "operation_deadline", visual=True):
         raise AssertionError(
@@ -15302,7 +15440,7 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     metadata_path_anchor = 'metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"'
     stale_metadata_path_binding = 'metadata_path = "cache/nqv-ui-tree-meta-stale.json"'
     for label, member, deadline_name, visual in (
-        ("normal", normal_snapshot_member, "deadline", False),
+        ("normal", normal_snapshot_member, "result_read_deadline", False),
         ("visual", visual_snapshot_member, "operation_deadline", True),
     ):
         if member.count(metadata_path_anchor) != 1:
@@ -15370,16 +15508,16 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     wrong_path_mutation = normal_snapshot_member.replace(
         '"cat", metadata_path', '"cat", "cache/nqv-ui-tree-meta-stale.json"', 1
     )
-    if not metadata_callsite_violations(wrong_path_mutation, "deadline"):
+    if not metadata_callsite_violations(wrong_path_mutation, "result_read_deadline"):
         raise AssertionError("Changing the owner metadata nonce path escaped its regression mutation")
     extended_deadline_mutation = mutate_metadata_callsite_deadline(
-        normal_snapshot_member, "deadline"
+        normal_snapshot_member, "result_read_deadline"
     )
     if '"uiautomator-app-snapshot", deadline' not in extended_deadline_mutation:
         raise AssertionError(
             "Normal deadline mutation changed the foreground-owner readiness deadline decoy"
         )
-    if not metadata_callsite_violations(extended_deadline_mutation, "deadline"):
+    if not metadata_callsite_violations(extended_deadline_mutation, "result_read_deadline"):
         raise AssertionError("Extending the owner metadata deadline escaped its regression mutation")
 
     print(
@@ -18718,7 +18856,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False, menu_retry_state=None, final_sample_dispatch=False):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False, menu_retry_state=None, final_sample_dispatch=False, menu_closed_samples_needed=0):
     global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
@@ -18864,22 +19002,39 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         if not math.isfinite(float(observation_deadline)):
             raise ValueError("UI observation deadline must be a finite monotonic timestamp")
         check_acceptance_deadline("ui-tree-menu-layout-publication-gate")
-        wait_for_menu_layout_before_snapshot(observation_deadline)
+        previous_snapshot_identity = (
+            _verified_app_owned_snapshot_identity(previous_snapshot_root)
+            if previous_snapshot_root is not None else None
+        )
+        layout_slice = menu_closed_nonobservation_slice_seconds(
+            float(observation_deadline) - time.monotonic(),
+            menu_closed_samples_needed,
+            previous_snapshot_identity is not None,
+        )
+        wait_for_menu_layout_before_snapshot(
+            min(
+                float(observation_deadline),
+                time.monotonic() + layout_slice,
+            )
+            if layout_slice is not None
+            else observation_deadline
+        )
         phase_remaining = check_acceptance_deadline("ui-tree-menu-transition-budget")
         transition_remaining = min(
             phase_remaining,
             max(0.0, float(observation_deadline) - time.monotonic()),
-        )
-        previous_snapshot_identity = (
-            _verified_app_owned_snapshot_identity(previous_snapshot_root)
-            if previous_snapshot_root is not None else None
         )
         observation_route = menu_transition_observation_plan(
             transition_remaining,
             previous_snapshot_verified=previous_snapshot_identity is not None,
             final_sample_dispatch=final_sample_dispatch,
         )
-        if observation_route[0] == "unavailable":
+        if observation_route[0] == "unavailable" and not (
+            final_sample_dispatch
+            and previous_snapshot_identity is None
+            and menu_closed_samples_needed > 0
+            and transition_remaining >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        ):
             required_observation = APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
             if final_sample_dispatch:
                 required_observation = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
@@ -18894,7 +19049,11 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
                 remaining_ms=max(0, int(transition_remaining * 1000)),
                 min_required_ms=int(required_observation * 1000),
             )
-        observation_route = observation_route[0]
+        observation_route = (
+            "app-view"
+            if observation_route[0] == "unavailable"
+            else observation_route[0]
+        )
     if observation_route == "uiautomator":
         try:
             return uiautomator_snapshot(
@@ -18975,6 +19134,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             defer_start_stall_retry=defer_start_stall_retry,
             menu_retry_state=menu_retry_state,
             final_sample_dispatch=final_sample_dispatch,
+            menu_closed_samples_needed=menu_closed_samples_needed,
         )
         app_view_node_count = sum(1 for _ in root.iter("node"))
         app_view_web_dom_node_count = sum(
@@ -19887,9 +20047,9 @@ def _menu_fresh_nonce_retry_count(retry_state, absolute_deadline=None):
 
 def _menu_consume_fresh_nonce_retry(
     retry_state, retry_kind, failed_request_id, seen_request_ids,
-    remaining_seconds, absolute_deadline,
+    remaining_seconds, absolute_deadline, proof_reserve_seconds=0.0,
 ):
-    """Claim the sole fresh-nonce retry only if the original 4.40s reserve still fits."""
+    """Claim the sole fresh-nonce retry only if the proof reserve still fits."""
     count = _menu_fresh_nonce_retry_count(retry_state, absolute_deadline)
     if count != 0 or retry_kind not in ("dispatch-command", "hwui-start-stall", "dispatch-transport"):
         return False
@@ -19901,14 +20061,22 @@ def _menu_consume_fresh_nonce_retry(
         remaining = float(remaining_seconds)
         deadline = float(absolute_deadline)
         state_deadline = float(retry_state["absolute_deadline"])
+        proof_reserve = float(proof_reserve_seconds)
     except (TypeError, ValueError):
         return False
+    claim_floor = (
+        proof_reserve
+        if proof_reserve > 0.0
+        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+    )
     if (
         not math.isfinite(remaining)
         or not math.isfinite(deadline)
+        or not math.isfinite(proof_reserve)
+        or proof_reserve < 0.0
         or abs(deadline - state_deadline) > 0.000001
-        or remaining + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-        or deadline - time.monotonic() + 0.000001 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+        or remaining + 0.000001 < claim_floor
+        or deadline - time.monotonic() + 0.000001 < claim_floor
     ):
         return False
     retry_state["fresh_nonce_retry_count"] = 1
@@ -20048,6 +20216,7 @@ def _menu_deferred_hwui_retry_context_allowed(
 def _menu_dispatch_transport_context_valid(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
     max_next_allowed_delay_seconds, final_sample_floor=False,
+    proof_reserve_seconds=0.0,
 ):
     """Prove a dispatch/owner transport failure produced no observation.
 
@@ -20067,6 +20236,10 @@ def _menu_dispatch_transport_context_valid(
         "snapshot_owner_probe_unavailable",
         "snapshot_identity_not_consistent",
         "app_view_snapshot_progress_not_published",
+        "snapshot_marker_window_unavailable",
+        "snapshot_progress_budget_unavailable",
+        "snapshot_hierarchy_read_unavailable",
+        "warm_owner_identity_revalidation_failed",
     ):
         return False
     if error.terminal is not False or not isinstance(seen_request_ids, set):
@@ -20075,10 +20248,15 @@ def _menu_dispatch_transport_context_valid(
         remaining = float(remaining_seconds)
         next_allowed_at = float(error.next_allowed_at)
         max_delay = float(max_next_allowed_delay_seconds)
+        proof_reserve = float(proof_reserve_seconds)
     except (TypeError, ValueError):
         return False
+    if not math.isfinite(proof_reserve) or proof_reserve < 0.0:
+        return False
     transport_floor = (
-        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        proof_reserve
+        if proof_reserve > 0.0
+        else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
         if final_sample_floor and previous_snapshot_root is not None
         else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
     )
@@ -20114,6 +20292,21 @@ def _menu_dispatch_transport_context_valid(
         "owner-probe-unavailable",
         "identity-not-consistent",
         "progress-not-published",
+        "marker-window",
+        "progress-budget",
+        "hierarchy-read",
+        "owner-transition",
+    ):
+        return False
+    if (
+        (error.code == "snapshot_marker_window_unavailable"
+         and transport_kind != "marker-window")
+        or (error.code == "snapshot_progress_budget_unavailable"
+            and transport_kind != "progress-budget")
+        or (error.code == "snapshot_hierarchy_read_unavailable"
+            and transport_kind != "hierarchy-read")
+        or (error.code == "warm_owner_identity_revalidation_failed"
+            and transport_kind != "owner-transition")
     ):
         return False
     if error.code == "snapshot_owner_probe_unavailable" and (
@@ -20127,7 +20320,8 @@ def _menu_dispatch_transport_context_valid(
     if error.code == "snapshot_dispatch_receipt_unavailable" and (
         transport_kind in (
             "owner-probe-unavailable", "identity-not-consistent",
-            "progress-not-published",
+            "progress-not-published", "marker-window", "progress-budget",
+            "hierarchy-read", "owner-transition",
         )
     ):
         return False
@@ -20184,11 +20378,36 @@ def _menu_dispatch_transport_context_valid(
                 and expected_process == previous_identity.get("processName")
             )
         return expected_activity is None and expected_process is None
+    if transport_kind == "owner-transition":
+        # Destination changed foreground owner before any sample from the
+        # new owner. Waiter clears the old owner/streak and must obtain two
+        # fresh samples; a determinate new owner pair is required.
+        return (
+            previous_identity is not None
+            and (owner_kind, expected_activity, expected_process) in (
+                ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+                ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
+            )
+            and (readiness is None or isinstance(readiness, dict))
+        )
+    if transport_kind == "marker-window":
+        if readiness is not None:
+            return False
+        if previous_identity is not None:
+            return (
+                expected_activity == previous_identity.get("activity")
+                and expected_process == previous_identity.get("processName")
+                and owner_kind == previous_identity.get("ownerKind")
+            )
+        return (owner_kind, expected_activity, expected_process) in (
+            ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+            ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
+        )
     if previous_identity is not None:
         return (
             transport_kind in (
                 "warm-receipt-unavailable", "warm-receipt-missing",
-                "progress-not-published",
+                "progress-not-published", "progress-budget", "hierarchy-read",
             )
             and request_id != previous_identity.get("requestId")
             and expected_activity == previous_identity.get("activity")
@@ -20199,7 +20418,10 @@ def _menu_dispatch_transport_context_valid(
             )
         )
     return (
-        transport_kind in ("cold-receipt-missing", "progress-not-published")
+        transport_kind in (
+            "cold-receipt-missing", "progress-not-published",
+            "progress-budget", "hierarchy-read",
+        )
         and (owner_kind, expected_activity, expected_process) in (
             ("normal", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
             ("private", "PrivateActivity", "vn.nongquangvinh.nqvbrowser:private"),
@@ -20211,7 +20433,7 @@ def _menu_dispatch_transport_context_valid(
 
 def _menu_deferred_dispatch_transport_retry_context_allowed(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
-    menu_retry_state, absolute_deadline,
+    menu_retry_state, absolute_deadline, proof_reserve_seconds=0.0,
 ):
     """Allow the one shared fresh-nonce claim for a proven transport failure."""
     if not isinstance(error, UiObservationUnavailableError):
@@ -20220,6 +20442,7 @@ def _menu_deferred_dispatch_transport_retry_context_allowed(
         return False
     return _menu_dispatch_transport_context_valid(
         error, previous_snapshot_root, seen_request_ids, remaining_seconds, 0.05,
+        proof_reserve_seconds=proof_reserve_seconds,
     )
 
 
@@ -20267,6 +20490,7 @@ def wait_for_menu_observation_until_decisive(
         {key: value for key, value in previous_identity.items() if key != "requestId"}
         if previous_identity is not None else None
     )
+    owner_transition_recovery = False
     terminal_error = None
     last_verified_root = (
         initial_root
@@ -20572,6 +20796,7 @@ def wait_for_menu_observation_until_decisive(
                     )
                     or recovery_dispatch_no_sample
                     or recovery_dispatch_partial_sample
+                    or owner_transition_recovery
                 )
                 root = ui_tree(
                     observation_chain_item=target,
@@ -20581,6 +20806,7 @@ def wait_for_menu_observation_until_decisive(
                     defer_start_stall_retry=observation_deadline is not None,
                     menu_retry_state=menu_retry_state,
                     final_sample_dispatch=final_sample_dispatch,
+                    menu_closed_samples_needed=_closed_samples_still_needed(),
                 )
             attempt_completed_at = time.monotonic()
             if root.attrib.get("source") == "app-native-view-plus-webview-dom":
@@ -20717,17 +20943,29 @@ def wait_for_menu_observation_until_decisive(
                 "snapshot_owner_probe_unavailable",
                 "snapshot_identity_not_consistent",
                 "app_view_snapshot_progress_not_published",
+                "snapshot_marker_window_unavailable",
+                "snapshot_progress_budget_unavailable",
+                "snapshot_hierarchy_read_unavailable",
+                "warm_owner_identity_revalidation_failed",
             ):
                 deferred_transport_retry_remaining = deadline - time.monotonic()
+                transport_proof_reserve = menu_closed_proof_reserve_seconds(
+                    _closed_samples_still_needed(),
+                    last_verified_root is not None,
+                )
+                if error.code == "warm_owner_identity_revalidation_failed":
+                    transport_proof_reserve = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 0:
                     deferred_transport_granted = (
                         _menu_deferred_dispatch_transport_retry_context_allowed(
                             error, last_verified_root, seen_request_ids,
                             deferred_transport_retry_remaining,
                             menu_retry_state, deadline,
+                            proof_reserve_seconds=transport_proof_reserve,
                         ) and _menu_consume_fresh_nonce_retry(
                         menu_retry_state, "dispatch-transport", error.request_id,
                         seen_request_ids, deferred_transport_retry_remaining, deadline,
+                        proof_reserve_seconds=transport_proof_reserve,
                         )
                     )
                     proven_nonobservation_recovery = deferred_transport_granted
@@ -20750,7 +20988,9 @@ def wait_for_menu_observation_until_decisive(
                         )
                     )
                     transport_floor = (
-                        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                        transport_proof_reserve
+                        if transport_proof_reserve > 0.0
+                        else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                         if final_sample_proven
                         else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                         if last_verified_root is not None
@@ -20764,6 +21004,7 @@ def wait_for_menu_observation_until_decisive(
                         if error.code in (
                             "snapshot_identity_not_consistent",
                             "app_view_snapshot_progress_not_published",
+                            "warm_owner_identity_revalidation_failed",
                         )
                         else 0.45
                     )
@@ -20774,11 +21015,20 @@ def wait_for_menu_observation_until_decisive(
                             error, last_verified_root, seen_request_ids,
                             deferred_transport_retry_remaining, 0.50,
                             final_sample_floor=final_sample_proven,
+                            proof_reserve_seconds=transport_proof_reserve,
                         )
                     )
                     proven_nonobservation_recovery = deferred_transport_cooldown
             if proven_nonobservation_recovery:
                 stable_state = "unknown"
+                if error.code == "warm_owner_identity_revalidation_failed":
+                    # New foreground owner: old closed streak/owner proof
+                    # cannot carry across; require two fresh samples.
+                    tracker.observe("unknown")
+                    last_state = "unknown"
+                    last_verified_root = None
+                    active_owner_identity = None
+                    owner_transition_recovery = True
             else:
                 # A failed observation breaks a consecutive closed-state proof.
                 # Keep owner/nonce/retry state, but require two new samples.
@@ -20857,40 +21107,43 @@ def wait_for_menu_observation_until_decisive(
                 "snapshot_owner_probe_unavailable",
                 "snapshot_identity_not_consistent",
                 "app_view_snapshot_progress_not_published",
+                "snapshot_marker_window_unavailable",
+                "snapshot_progress_budget_unavailable",
+                "snapshot_hierarchy_read_unavailable",
+                "warm_owner_identity_revalidation_failed",
             ):
                 retry_remaining = deferred_transport_retry_remaining
                 if deferred_transport_granted or deferred_transport_cooldown:
-                    # Spend only slack above the untouched reserve (warm
-                    # 4.40s, cold 5.50s) plus the 0.45s revalidation
-                    # margin on quiescence; a spent-claim cooldown is the
-                    # same bounded 0.45s. The fresh dispatch re-proves
-                    # owner/readiness and its sample must match the owner.
-                    transport_quiescence_seconds = min(
-                        0.90,
-                        max(
-                            0.0,
-                            retry_remaining
-                            - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
-                        ),
-                    )
-                    if _closed_samples_still_needed() == 2:
-                        # No sample yet: preserve the two-sample proof
-                        # reserve (see HWUI quiescence above).
-                        two_sample_reserve = (
-                            2 * APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS + 0.2
-                            if last_verified_root is not None
-                            else 0.0
+                    # #1585: spend only slack above the still-required
+                    # closed-sample proof reserve (+50ms guard) on a
+                    # bounded 0.45s cooldown. Owner transition keeps all
+                    # remaining time for the cold re-dispatch.
+                    transport_quiescence_seconds = (
+                        0.0
+                        if error.code in (
+                            "warm_owner_identity_revalidation_failed",
+                            "snapshot_identity_not_consistent",
+                            "app_view_snapshot_progress_not_published",
                         )
-                        transport_quiescence_seconds = min(
-                            transport_quiescence_seconds,
+                        else min(
+                            0.90,
                             max(
                                 0.0,
                                 retry_remaining
-                                - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 0.45,
+                                - transport_proof_reserve
+                                - MENU_NONOBSERVATION_GUARD_SECONDS,
                             ),
-                            max(0.0, retry_remaining - two_sample_reserve - 0.45)
-                            if two_sample_reserve else transport_quiescence_seconds,
                         )
+                        if transport_proof_reserve > 0.0
+                        else min(
+                            0.90,
+                            max(
+                                0.0,
+                                retry_remaining
+                                - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
+                            ),
+                        )
+                    )
                     if deferred_transport_cooldown:
                         transport_quiescence_seconds = min(
                             transport_quiescence_seconds, 0.45,
@@ -21930,12 +22183,26 @@ def _test_menu_deferred_hwui_retry_fixtures():
     if broken_hwui_state == embedded_program or shared_menu_retry_state_contract(broken_hwui_state):
         raise AssertionError("HWUI retry state split escaped the shared-state AST mutation")
     broken_ui_tree_forward = embedded_program.replace(
-        "menu_retry_state=menu_retry_state,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
-        "menu_retry_state=None,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
+        "menu_retry_state=menu_retry_state,\n            final_sample_dispatch=final_sample_dispatch,\n            menu_closed_samples_needed=menu_closed_samples_needed,\n        )",
+        "menu_retry_state=None,\n            final_sample_dispatch=final_sample_dispatch,\n            menu_closed_samples_needed=menu_closed_samples_needed,\n        )",
         1,
     )
     if broken_ui_tree_forward == embedded_program or shared_menu_retry_state_contract(broken_ui_tree_forward):
         raise AssertionError("dropping the shared retry state before app-view escaped its AST mutation")
+    broken_samples_needed_forward = embedded_program.replace(
+        "menu_closed_samples_needed=_closed_samples_still_needed(),",
+        "menu_closed_samples_needed=0,",
+        1,
+    )
+    if (
+        broken_samples_needed_forward == embedded_program
+        or broken_samples_needed_forward.count(
+            "menu_closed_samples_needed=_closed_samples_still_needed(),"
+        ) >= embedded_program.count(
+            "menu_closed_samples_needed=_closed_samples_still_needed(),"
+        )
+    ):
+        raise AssertionError("dropping menu closed samples-needed forwarding escaped mutation")
     broken_snapshot_state = embedded_program.replace(
         '_menu_consume_fresh_nonce_retry(\n                    menu_retry_state, "hwui-start-stall", request_id',
         '_menu_consume_fresh_nonce_retry(\n                    different_retry_state, "hwui-start-stall", request_id',
@@ -22007,7 +22274,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
     # Resetting the streak on the stall demanded a third sample the reserve
     # never funded. A second consecutive stall takes the bounded cooldown
     # path with no new claim; a generic error still resets the streak.
-    def stall_sequence_waiter(actions, durations=None, clock_log=None):
+    def stall_sequence_waiter(actions, durations=None, clock_log=None, previous_root=None):
         dispatches = []
         fake_now = [1000.0]
         fake_sleeps = []
@@ -22074,6 +22341,8 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 "warm-identity-paused", "invalid-warm-identity-paused",
                 "progress-not-published", "progress-not-published-2",
                 "invalid-progress-not-published",
+                "marker-window", "hierarchy-read", "progress-budget",
+                "owner-transition", "invalid-hierarchy-read",
             ):
                 transport_id = "nqv-view-1556" + str(len(dispatches) + 20)
                 seen.add(transport_id)
@@ -22141,6 +22410,30 @@ def _test_menu_deferred_hwui_retry_fixtures():
                         transport_context["readiness"] = dict(
                             readiness, pid=pid + 1
                         )
+                elif action == "marker-window":
+                    transport_code = "snapshot_marker_window_unavailable"
+                    transport_context.update(
+                        transport_kind="marker-window", readiness=None,
+                    )
+                elif action in ("hierarchy-read", "invalid-hierarchy-read"):
+                    transport_code = "snapshot_hierarchy_read_unavailable"
+                    transport_context.update(transport_kind="hierarchy-read")
+                    if action == "invalid-hierarchy-read":
+                        transport_context["previous_identity"] = dict(
+                            previous_identity, processId=pid + 1,
+                        )
+                elif action == "progress-budget":
+                    transport_code = "snapshot_progress_budget_unavailable"
+                    transport_context.update(transport_kind="progress-budget")
+                elif action == "owner-transition":
+                    transport_code = "warm_owner_identity_revalidation_failed"
+                    transport_context.update(
+                        transport_kind="owner-transition",
+                        readiness=None,
+                        expected_activity="PrivateActivity",
+                        expected_process=package + ":private",
+                        owner_kind="private",
+                    )
                 raise UiObservationUnavailableError(
                     "fixture: proven dispatch transport non-observation",
                     code=transport_code,
@@ -22201,6 +22494,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
                 absolute_deadline=waiter_deadline,
                 observation_deadline=waiter_deadline,
                 expected_state="closed",
+                previous_snapshot_root=previous_root,
             )
             if clock_log is not None:
                 clock_log["sleeps"] = list(fake_sleeps)
@@ -22634,7 +22928,7 @@ def _test_menu_deferred_hwui_retry_fixtures():
         or live1560_dispatches != [
             "sample1", "deferred-stall", "warm-identity-paused", "sample2",
         ]
-        or abs(live1560_clock["elapsed"] - 6.534651) > 0.000001
+        or abs(live1560_clock["elapsed"] - 6.489799) > 0.000001
         or live1560_clock["elapsed"] >= live1560_clock["deadline"]
         or live1560_remaining_at_identity
             < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
@@ -22944,6 +23238,69 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "final-sample floor must fail closed"
         )
 
+    # #1585: tap_menu_action close waiter, verified pre-tap owner, three
+    # proven non-observations before any sample (marker/hierarchy/
+    # progress-budget), then two closed samples inside original 10s.
+    live1585_clock = {}
+    (live1585_state, _, live1585_samples), live1585_dispatches = (
+        stall_sequence_waiter(
+            ["marker-window", "hierarchy-read", "progress-budget",
+             "sample-a", "sample-b"],
+            durations={
+                "marker-window": 1.0, "hierarchy-read": 1.0,
+                "progress-budget": 1.0, "sample-a": 1.3, "sample-b": 1.3,
+            },
+            clock_log=live1585_clock,
+            previous_root=closed_root(previous_identity["requestId"]),
+        )
+    )
+    if (
+        live1585_state != "closed"
+        or len(live1585_samples) != 2
+        or live1585_dispatches != [
+            "marker-window", "hierarchy-read", "progress-budget",
+            "sample-a", "sample-b",
+        ]
+        or live1585_clock.get("elapsed", 99.0) >= 10.0
+    ):
+        raise AssertionError(
+            "#1585 three non-observations before samples did not recover "
+            "to two closed samples: "
+            + repr((live1585_state, len(live1585_samples),
+                    live1585_dispatches, live1585_clock))
+        )
+    # Owner transition resets streak/owner: sample1 cannot pair with a
+    # sample from the new owner; two fresh samples are required.
+    (transition_state, _, transition_samples), transition_dispatches = (
+        stall_sequence_waiter(
+            ["sample1", "owner-transition", "sample-a", "sample-b"]
+        )
+    )
+    if (
+        transition_state != "closed"
+        or len(transition_samples) != 3
+        or transition_dispatches != [
+            "sample1", "owner-transition", "sample-a", "sample-b",
+        ]
+    ):
+        raise AssertionError(
+            "owner-transition must reset closed streak and require two "
+            "fresh samples: "
+            + repr((transition_state, len(transition_samples),
+                    transition_dispatches))
+        )
+    try:
+        stall_sequence_waiter(
+            ["invalid-hierarchy-read", "sample-a", "sample-b"],
+            previous_root=closed_root(previous_identity["requestId"]),
+        )
+    except UiObservationUnavailableError:
+        pass
+    else:
+        raise AssertionError(
+            "hierarchy-read with mismatched recovery owner must fail closed"
+        )
+
     print(
         "[acceptance][menu-deferred-hwui-retry] PASS #1540 sample1=1060ms "
         "start-stall=2222ms retry=one-fresh-nonce+4400ms-reserve sample2-before-original-10s-deadline "
@@ -22972,7 +23329,9 @@ def _test_menu_deferred_hwui_retry_fixtures():
         "progress-final-floor-capped=2627.396ms final-sample2=stable-closed "
         "identity/receipt/stall-final-floor=recovered "
         "invalid-progress-owner-final=fail-closed "
-        "persistent-progress-final=fail-closed",
+        "persistent-progress-final=fail-closed "
+        "#1585 marker+hierarchy+progress-budget-before-sample=recovered/2-closed "
+        "owner-transition=streak-reset/2-fresh invalid-hierarchy-owner=fail-closed",
         flush=True,
     )
 
@@ -25218,18 +25577,28 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
     remaining_budget_seconds = check_acceptance_deadline("menu-layout-publication-deadline")
     deadline = monotonic_deadline_from_remaining_budget(float(observation_deadline), remaining_budget_seconds, now)
     if deadline - time.monotonic() <= 0.0:
-        raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication")
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication",
+            code="menu_layout_publication_unavailable", terminal=False,
+            next_allowed_at=time.monotonic(),
+        )
     log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
     if stream_error:
         raise UiObservationUnavailableError(
-            "TIMEOUT_UI_OBSERVATION: persistent menu marker stream failed before snapshot; " + stream_error
+            "TIMEOUT_UI_OBSERVATION: persistent menu marker stream failed before snapshot; " + stream_error,
+            code="menu_layout_publication_unavailable", terminal=False,
+            next_allowed_at=time.monotonic() + 0.20,
         )
     pending_instance = pending_menu_layout_opening_instance(log_text)
     if pending_instance is None:
         return None
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
-        raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired")
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired",
+            code="menu_layout_publication_unavailable", terminal=False,
+            next_allowed_at=time.monotonic(),
+        )
     diagnostics = _wait_for_menu_scroll_diagnostics(
         expected_instance_id=pending_instance,
         timeout=min(2.0, remaining),

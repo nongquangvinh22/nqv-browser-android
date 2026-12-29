@@ -98,6 +98,68 @@ APP_VIEW_FINAL_SAMPLE_MIN_SECONDS = (
     APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
     - APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
 )
+MENU_CLOSED_PROOF_POLL_SECONDS = 0.20
+MENU_NONOBSERVATION_COOLDOWN_SECONDS = 0.45
+MENU_NONOBSERVATION_GUARD_SECONDS = 0.05
+
+
+def menu_closed_proof_reserve_seconds(
+    samples_needed: int,
+    previous_snapshot_verified: bool,
+) -> float:
+    """Reserve every still-required closed sample, not only the next one.
+
+    #1585 exhausted the original 10s menu-close deadline with samples=0:
+    each proven non-observation preserved only one warm/final dispatch, so
+    repeated unavailable hierarchies consumed the budget needed for the
+    two-sample proof. A verified owner funds later samples at the final
+    floor; a cold first sample still needs the complete direct route.
+    """
+    if type(samples_needed) is not int or samples_needed < 0 or samples_needed > 2:
+        raise ValueError("menu closed samples needed must be an integer from 0 to 2")
+    if type(previous_snapshot_verified) is not bool:
+        raise TypeError("menu closed proof owner verification must be boolean")
+    if samples_needed == 0:
+        return 0.0
+    if previous_snapshot_verified:
+        return (
+            samples_needed * APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            + (samples_needed - 1) * MENU_CLOSED_PROOF_POLL_SECONDS
+        )
+    # Cold route floor already funds owner/marker/dispatch/progress/result
+    # for the first sample; after it lands the owner is verified and the
+    # second sample uses the warm final-sample floor inside that window.
+    return APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+
+
+def menu_closed_nonobservation_slice_seconds(
+    remaining_seconds: float,
+    samples_needed: int,
+    previous_snapshot_verified: bool,
+) -> float | None:
+    """Bound one unavailable attempt while preserving the full proof.
+
+    Return None when the proof reserve plus one bounded cooldown cannot
+    fit; callers then keep their existing final-dispatch behaviour and
+    still fail closed at the original deadline.
+    """
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("menu non-observation remaining budget must be finite")
+    reserve = menu_closed_proof_reserve_seconds(
+        samples_needed, previous_snapshot_verified
+    )
+    if reserve <= 0.0:
+        return None
+    slice_seconds = (
+        remaining
+        - reserve
+        - MENU_NONOBSERVATION_COOLDOWN_SECONDS
+        - MENU_NONOBSERVATION_GUARD_SECONDS
+    )
+    if slice_seconds + 0.000000001 < 0.12:
+        return None
+    return slice_seconds
 
 
 def app_view_warm_snapshot_receipt_reconcile_timeout(remaining_seconds: float) -> float | None:
@@ -3967,6 +4029,28 @@ def run_fixtures() -> int:
     assert menu_transition_observation_plan(
         2.199, previous_snapshot_verified=True, final_sample_dispatch=True
     ) == ("unavailable", 0.0)
+    # #1585: samples=0 at the original deadline. The reserve must fund
+    # both required closed samples plus their poll, and one unavailable
+    # attempt may spend only the slack above that reserve + cooldown.
+    assert abs(menu_closed_proof_reserve_seconds(2, True) - 4.60) < 0.001
+    assert abs(menu_closed_proof_reserve_seconds(1, True) - 2.20) < 0.001
+    assert abs(menu_closed_proof_reserve_seconds(2, False) - 5.50) < 0.001
+    assert menu_closed_proof_reserve_seconds(0, True) == 0.0
+    assert abs(
+        menu_closed_nonobservation_slice_seconds(9.0, 2, True) - 3.90
+    ) < 0.001
+    assert menu_closed_nonobservation_slice_seconds(5.10, 2, True) is None
+    assert abs(
+        menu_closed_nonobservation_slice_seconds(5.22, 2, True) - 0.12
+    ) < 0.001
+    assert menu_closed_nonobservation_slice_seconds(9.0, 0, True) is None
+    for invalid_needed in (-1, 3, 1.0, True):
+        try:
+            menu_closed_proof_reserve_seconds(invalid_needed, True)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError("menu closed proof reserve must reject invalid sample counts")
     try:
         menu_transition_observation_plan(4.50, previous_snapshot_verified=1)
     except TypeError:

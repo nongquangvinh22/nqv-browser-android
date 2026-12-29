@@ -242,8 +242,9 @@ def contract(source: str) -> tuple[str, ...]:
         node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Call)
         and named(node.func, "wait_for_menu_layout_before_snapshot")
-        and len(node.args) == 1 and named(node.args[0], "observation_deadline")
-        and not node.keywords
+        and len(node.args) == 1 and not node.keywords
+        and "observation_deadline" in ast.dump(node.args[0])
+        and "layout_slice" in ast.dump(node.args[0])
     ]
     layout_planner_calls = [
         node for node in ast.walk(ui_tree)
@@ -416,7 +417,8 @@ def contract(source: str) -> tuple[str, ...]:
         "seen_request_ids=seen_request_ids, "
         "defer_start_stall_retry=observation_deadline is not None, "
         "menu_retry_state=menu_retry_state, "
-        "final_sample_dispatch=final_sample_dispatch)",
+        "final_sample_dispatch=final_sample_dispatch, "
+        "menu_closed_samples_needed=_closed_samples_still_needed())",
         mode="eval",
     ).body
     observer_route_shape_valid = (
@@ -969,13 +971,13 @@ def contract(source: str) -> tuple[str, ...]:
         and node.args[0].value == "unknown"
     ]
     if (
-        len(observer_calls) != 3
+        len(observer_calls) != 4
         or len(sample_observer_calls) != 1
-        or len(unknown_reset_calls) != 2
+        or len(unknown_reset_calls) != 3
         or len(terminate_sample_functions) != 1
         or len(terminate_reset_calls) != 1
         or len(snapshot_error_handlers) != 1
-        or len(snapshot_error_reset_calls) != 1
+        or len(snapshot_error_reset_calls) != 2
         or "MenuStateObservationTracker()" not in wait_source
         or "wait_for_menu_observation_until_decisive(" not in wait_source
         or "expected_state=expected_state" not in wait_source
@@ -1379,9 +1381,10 @@ def contract(source: str) -> tuple[str, ...]:
     if (
         "recovery_dispatch_no_sample =" not in source
         or "recovery_dispatch_partial_sample =" not in source
-        or source.count("_closed_samples_still_needed() == 2") < 2
-        or source.count("two_sample_reserve =") < 2
-        or source.count("previous_snapshot_root=previous_root") < 3
+        or source.count("_closed_samples_still_needed() == 2") < 1
+        or source.count("two_sample_reserve =") < 1
+        or "transport_proof_reserve = menu_closed_proof_reserve_seconds(" not in source
+        or source.count("previous_snapshot_root=previous_root") < 4
     ):
         return ("menu-close-no-sample-recovery-not-bound",)
 
@@ -2326,7 +2329,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
     }
     if (
         len(error_handlers) != 1
-        or len(error_reset_calls) != 1
+        or len(error_reset_calls) != 2
         or error_reset_assignments.get("last_state") != "unknown"
         or error_reset_assignments.get("stable_state") != "unknown"
     ):
@@ -2376,10 +2379,16 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "deferred_transport_granted",
         "deferred_transport_cooldown",
         "_menu_dispatch_transport_context_valid(",
-        "transport_quiescence_seconds = min(",
+        "transport_quiescence_seconds = (",
         "time.sleep(transport_quiescence_seconds)",
         "transport_cooldown_margin = (",
         "final_sample_floor=final_sample_proven,",
+        "menu_closed_samples_needed=_closed_samples_still_needed(),",
+        '"snapshot_marker_window_unavailable"',
+        '"snapshot_hierarchy_read_unavailable"',
+        '"snapshot_progress_budget_unavailable"',
+        '"warm_owner_identity_revalidation_failed"',
+        "owner_transition_recovery = True",
     )
     if any(token not in waiter_source for token in required_waiter_tokens):
         return ("menu-proven-nonobservation-streak-preservation-missing",)
@@ -2431,7 +2440,9 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         # helper; its poll is capped at slack above floor+cooldown.
         '"identity-not-consistent", ""',
         "def _readiness_with_identity_deferral(",
-        "identity_deadline = deadline - floor - identity_margin",
+        "identity_deadline = min(",
+        "deadline - floor - identity_margin,",
+        "nonobservation_deadline,",
         "set(problems).issubset(soft_identity_problems)",
         "set(problems).intersection(hard_identity_problems)",
         # #1560: claim-spent identity poll/cooldown charge only the
@@ -2493,8 +2504,8 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "ui-tree-state-forwarding-removed",
-            "menu_retry_state=menu_retry_state,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
-            "menu_retry_state=None,\n            final_sample_dispatch=final_sample_dispatch,\n        )",
+            "menu_retry_state=menu_retry_state,\n            final_sample_dispatch=final_sample_dispatch,\n            menu_closed_samples_needed=menu_closed_samples_needed,\n        )",
+            "menu_retry_state=None,\n            final_sample_dispatch=final_sample_dispatch,\n            menu_closed_samples_needed=menu_closed_samples_needed,\n        )",
             "menu-shared-fresh-nonce-retry-ui-tree-snapshot-forwarding-missing",
         ),
         (
@@ -2589,7 +2600,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "identity-poll-cap-removed",
-            "identity_deadline = deadline - floor - identity_margin",
+            "identity_deadline = min(\n                deadline - floor - identity_margin,\n                nonobservation_deadline,\n            )",
             "identity_deadline = deadline",
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
@@ -2601,8 +2612,8 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "identity-claim-spent-margin-restored",
-            "identity_deadline = deadline - floor - identity_margin",
-            "identity_deadline = deadline - floor - 0.45",
+            "deadline - floor - identity_margin,\n                nonobservation_deadline,",
+            "deadline - floor - 0.45,\n                nonobservation_deadline,",
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
         (
@@ -2626,7 +2637,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         (
             "final-sample-forwarding-removed",
             "menu_retry_state=menu_retry_state,\n                    final_sample_dispatch=final_sample_dispatch,",
-            "menu_retry_state=menu_retry_state,\n                    final_sample_dispatch=False",
+            "menu_retry_state=menu_retry_state,\n                    final_sample_dispatch=False,",
             "menu-warm-revalidation-double-charges-reserve",
         ),
         (
@@ -2648,6 +2659,12 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "menu-proven-nonobservation-streak-preservation-missing",
         ),
         (
+            "samples-needed-forwarding-removed",
+            "                    menu_closed_samples_needed=_closed_samples_still_needed(),",
+            "                    menu_closed_samples_needed=0,",
+            "menu-proven-nonobservation-streak-preservation-missing",
+        ),
+        (
             "receipt-missing-result-guard-removed",
             "result_code in (None, 100)",
             "result_code in (None, 0, 100)",
@@ -2665,7 +2682,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample=30/30",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample=31/31",
         flush=True,
     )
 
@@ -3824,6 +3841,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             defer_start_stall_retry=False,
             menu_retry_state=None,
             final_sample_dispatch=False,
+            menu_closed_samples_needed=0,
         ):
             nonlocal snapshot_number
             if defer_start_stall_retry and observation_deadline is None:
@@ -4127,7 +4145,9 @@ def run_menu_snapshot_handoff_fixtures(source: str) -> None:
                 node for node in ast.walk(ui_tree)
                 if isinstance(node, ast.Call)
                 and named(node.func, "wait_for_menu_layout_before_snapshot")
-                and len(node.args) == 1 and named(node.args[0], "observation_deadline")
+                and len(node.args) == 1
+                and "observation_deadline" in ast.dump(node.args[0])
+                and "layout_slice" in ast.dump(node.args[0])
             ]
             if len(calls) != 1:
                 raise AssertionError("snapshot handoff mutation expected one UI-tree layout publication gate")
@@ -4593,6 +4613,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         defer_start_stall_retry=False,
         menu_retry_state=None,
         final_sample_dispatch=False,
+        menu_closed_samples_needed=0,
     ):
         if defer_start_stall_retry and observation_deadline is None:
             raise AssertionError("scroll fixture enabled deferred HWUI retry without an observation deadline")
