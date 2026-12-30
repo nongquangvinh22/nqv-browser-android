@@ -263,6 +263,23 @@ def contract(source: str) -> tuple[str, ...]:
         or layout_publication_gates[0].lineno >= layout_planner_calls[0].lineno
     ):
         return ("menu-ui-tree-layout-publication-gate-missing",)
+    # #1593: the non-sample layout gate must use the reserve-safe
+    # layout slice (never the sample-attempt slice) and defer to the
+    # snapshot dispatch when no slack above the proof reserve exists.
+    layout_slice_assignments = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "layout_slice")
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "menu_closed_layout_slice_seconds")
+    ]
+    layout_deferral_kinds = [
+        node for node in ast.walk(ui_tree)
+        if isinstance(node, ast.Constant) and node.value == "layout-reserve"
+    ]
+    if len(layout_slice_assignments) != 1 or len(layout_deferral_kinds) != 1:
+        return ("menu-ui-tree-layout-reserve-slice-missing",)
     wait_signature = [
         argument.arg for argument in list(observer.args.posonlyargs) + list(observer.args.args)
     ]
@@ -2142,8 +2159,8 @@ def contract(source: str) -> tuple[str, ...]:
         and len(node.targets) == 1
         and named(node.targets[0], "retry_reserve")
         and isinstance(node.value, ast.IfExp)
-        # #1565: proven final sample reserves only its 2.20s floor.
-        and named(node.value.body, "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS")
+        # #1593: cooldown reserves every closed sample still needed.
+        and named(node.value.body, "proof_retry_reserve")
         and isinstance(node.value.orelse, ast.IfExp)
         and named(
             node.value.orelse.body,
@@ -2159,7 +2176,7 @@ def contract(source: str) -> tuple[str, ...]:
         if isinstance(node, ast.If)
         and ast.dump(node.test, include_attributes=False)
             == ast.dump(ast.parse(
-                "not math.isfinite(next_allowed_at) or next_allowed_at + retry_reserve > deadline + 0.000001",
+                "not math.isfinite(next_allowed_at) or (next_allowed_at > time.monotonic() and next_allowed_at + retry_reserve > deadline + 0.000001)",
                 mode="eval",
             ).body, include_attributes=False)
         and any(isinstance(statement, ast.Break) for statement in node.body)

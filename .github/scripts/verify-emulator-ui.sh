@@ -377,6 +377,7 @@ from ui_observation_recovery import (
     app_view_owner_probe_deadline,
     app_view_snapshot_progress_timeout,
     menu_closed_nonobservation_slice_seconds,
+    menu_closed_layout_slice_seconds,
     menu_closed_proof_reserve_seconds,
     menu_identity_poll_slice_seconds,
     MENU_NONOBSERVATION_COOLDOWN_SECONDS,
@@ -7114,12 +7115,17 @@ def application_ui_tree_snapshot(
             and nonobservation_deadline < deadline
             else deadline - progress_fallback_floor - 0.05 - progress_started
         )
-        if progress_fallback_cap < 0.12 and final_sample:
+        if (
+            progress_fallback_cap < 0.12 and final_sample
+            and menu_closed_samples_needed != 2
+        ):
             # #1565: quiescence + pre-progress overhead already spent
             # the slack above the reserve, so the reserve cap had no
             # room and the uncapped watchdog burned 2857ms terminal.
             # Cap instead at the 2.20s final-sample floor + guard so
             # one final dispatch still fits the original deadline.
+            # #1593: never when two closed samples are still needed;
+            # the final floor would spend the second sample's reserve.
             progress_fallback_floor = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
             progress_fallback_cap = (
                 deadline - progress_fallback_floor - 0.05 - progress_started
@@ -19048,19 +19054,39 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             _verified_app_owned_snapshot_identity(previous_snapshot_root)
             if previous_snapshot_root is not None else None
         )
-        layout_slice = menu_closed_nonobservation_slice_seconds(
+        # #1593: the layout gate produces no sample, so it may spend
+        # only slack above the full closed-proof reserve. At/below the
+        # reserve its slice is zero and the snapshot dispatch proceeds
+        # at once instead of the gate burning the second sample; the
+        # two-closed-sample proof and owner/nonce checks are unchanged.
+        layout_slice = menu_closed_layout_slice_seconds(
             float(observation_deadline) - time.monotonic(),
             menu_closed_samples_needed,
             previous_snapshot_identity is not None,
         )
-        wait_for_menu_layout_before_snapshot(
-            min(
-                float(observation_deadline),
-                time.monotonic() + layout_slice,
+        try:
+            wait_for_menu_layout_before_snapshot(
+                min(
+                    float(observation_deadline),
+                    time.monotonic() + layout_slice,
+                )
+                if layout_slice is not None
+                else observation_deadline
             )
-            if layout_slice is not None
-            else observation_deadline
-        )
+        except UiObservationUnavailableError as layout_error:
+            layout_context = layout_error.recovery_context
+            if not (
+                layout_error.code == "menu_layout_publication_unavailable"
+                and isinstance(layout_context, dict)
+                and layout_context.get("transport_kind") == "layout-reserve"
+                and menu_closed_samples_needed > 0
+            ):
+                raise
+            print(
+                "[acceptance][menu-layout-gate-deferred] "
+                "reason=closed-proof-reserve-preserved snapshot=dispatch-now",
+                flush=True,
+            )
         phase_remaining = check_acceptance_deadline("ui-tree-menu-transition-budget")
         transition_remaining = min(
             phase_remaining,
@@ -21205,19 +21231,15 @@ def wait_for_menu_observation_until_decisive(
                             transport_quiescence_seconds, 0.45,
                         )
                         if (
-                            (
-                                (len(samples) == 1 and last_state == "closed")
-                                or len(samples) == 0
-                                or (
-                                    len(samples) >= 1
-                                    and last_state in ("unknown", "open")
-                                )
-                            )
+                            _closed_samples_still_needed() == 1
                             and last_verified_root is not None
                             and retry_remaining
                                 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                         ):
-                            # Final-sample recovery: sleep only the
+                            # #1593: only a true final sample may sleep
+                            # above the 2.20s floor; with two samples
+                            # still needed that sleep ate the second
+                            # sample. Final-sample recovery: sleep only the
                             # cooldown margin above the 2.20s floor
                             # + 50ms guard, never into the floor.
                             transport_quiescence_seconds = min(
@@ -21271,25 +21293,28 @@ def wait_for_menu_observation_until_decisive(
                 terminal_error = error
                 break
             next_allowed_at = float(next_allowed_at)
+            # #1593: the cooldown sleep must preserve every closed
+            # sample still needed, not only one final sample; an
+            # unknown/open sample still needs two. A next-allowed time
+            # already past spends nothing, so dispatch at once instead
+            # of terminally refusing below the reserve.
+            proof_retry_reserve = menu_closed_proof_reserve_seconds(
+                _closed_samples_still_needed(),
+                last_verified_root is not None,
+            )
             retry_reserve = (
-                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
-                if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
-                and (
-                    (len(samples) == 1 and last_state == "closed")
-                    or (
-                        len(samples) >= 1
-                        and last_state in ("unknown", "open")
-                    )
-                )
-                and expected_state in (None, "closed")
-                and last_verified_root is not None
+                proof_retry_reserve
+                if proof_retry_reserve > 0.0
                 else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 1
                 else APP_VIEW_WARM_SNAPSHOT_MIN_SINGLE_DISPATCH_SECONDS
             )
             if (
                 not math.isfinite(next_allowed_at)
-                or next_allowed_at + retry_reserve > deadline + 0.000001
+                or (
+                    next_allowed_at > time.monotonic()
+                    and next_allowed_at + retry_reserve > deadline + 0.000001
+                )
             ):
                 terminal_error = UiObservationUnavailableError(
                     "menu confirmation cooldown cannot leave enough time for one fresh snapshot",
@@ -23343,6 +23368,48 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "to two closed samples: "
             + repr((live1585_state, len(live1585_samples),
                     live1585_dispatches, live1585_clock))
+        )
+    # #1593: one slow unknown sample leaves remaining below the
+    # two-sample reserve (4.00s < 4.60s). The layout gate must wait
+    # zero seconds and the attempt phases stay capped at 1.55s so a
+    # fast sample still leaves the final floor; two closed samples
+    # land inside the original 10s. Negative: at the reserve the
+    # layout slice is still zero, never the attempt cap.
+    if (
+        abs(menu_closed_layout_slice_seconds(4.00, 2, True)) > 0.001
+        or abs(menu_closed_layout_slice_seconds(4.60, 2, True)) > 0.001
+        or abs(
+            menu_closed_nonobservation_slice_seconds(4.00, 2, True) - 1.55
+        ) > 0.001
+    ):
+        raise AssertionError(
+            "#1593 below-reserve layout/attempt slices must preserve "
+            "the two-sample proof reserve"
+        )
+    live1593_clock = {}
+    (live1593_state, _, live1593_samples), live1593_dispatches = (
+        stall_sequence_waiter(
+            ["unknown-sample", "sample-a", "sample-b"],
+            durations={
+                "unknown-sample": 6.000, "sample-a": 1.300,
+                "sample-b": 1.300,
+            },
+            clock_log=live1593_clock,
+            previous_root=closed_root(previous_identity["requestId"]),
+        )
+    )
+    if (
+        live1593_state != "closed"
+        or len(live1593_samples) != 3
+        or live1593_samples[0].get("rawState") != "unknown"
+        or live1593_dispatches != ["unknown-sample", "sample-a", "sample-b"]
+        or live1593_clock.get("elapsed", 99.0) >= 10.0
+    ):
+        raise AssertionError(
+            "#1593 slow unknown sample below the reserve did not recover "
+            "to two closed samples inside the original deadline: "
+            + repr((live1593_state, len(live1593_samples),
+                    live1593_dispatches, live1593_clock))
         )
     # #1587: one slow unknown (title-only) sample leaves remaining just
     # above the two-sample reserve; the reserve-mode cap plus poll
@@ -25744,6 +25811,7 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
             "TIMEOUT_UI_OBSERVATION: no remaining time for menu layout publication",
             code="menu_layout_publication_unavailable", terminal=False,
             next_allowed_at=time.monotonic(),
+            recovery_context={"transport_kind": "layout-reserve"},
         )
     log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
     if stream_error:
@@ -25761,12 +25829,29 @@ def wait_for_menu_layout_before_snapshot(observation_deadline):
             "TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired",
             code="menu_layout_publication_unavailable", terminal=False,
             next_allowed_at=time.monotonic(),
+            recovery_context={"transport_kind": "layout-reserve"},
         )
-    diagnostics = _wait_for_menu_scroll_diagnostics(
-        expected_instance_id=pending_instance,
-        timeout=min(2.0, remaining),
-        initial_log=log_text,
-    )
+    try:
+        diagnostics = _wait_for_menu_scroll_diagnostics(
+            expected_instance_id=pending_instance,
+            timeout=min(2.0, remaining),
+            initial_log=log_text,
+        )
+    except RuntimeError as layout_wait_error:
+        # #1593: layout markers not published inside the reserve-safe
+        # slice is a non-observation, not a terminal app failure; the
+        # caller dispatches the snapshot and the closed proof still
+        # needs two fresh owner/nonce-verified samples. App-failed and
+        # stream failures keep their terminal RuntimeError.
+        if "menu-scroll-diagnostic-layout-not-published-within-deadline" not in str(layout_wait_error):
+            raise
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: menu layout publication reserve expired; "
+            + str(layout_wait_error),
+            code="menu_layout_publication_unavailable", terminal=False,
+            next_allowed_at=time.monotonic(),
+            recovery_context={"transport_kind": "layout-reserve"},
+        ) from layout_wait_error
     active = diagnostics.get("active")
     if active is None or active.get("instance") != pending_instance:
         raise RuntimeError(

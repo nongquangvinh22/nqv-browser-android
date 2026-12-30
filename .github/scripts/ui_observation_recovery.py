@@ -166,10 +166,14 @@ def menu_closed_nonobservation_slice_seconds(
     # remaining budget is the proof reserve itself, this attempt is one
     # of the required samples: cap it so the reserve for the samples
     # still needed after it (plus their poll and the guard) survives.
-    # Below the reserve there is no funded attempt and None keeps the
-    # existing fail-closed final-dispatch behaviour.
-    if remaining + 0.000000001 < reserve:
-        return None
+    # #1593: the same samples=1/unknown shape recurred below the
+    # reserve, where None again meant every consumer (layout gate,
+    # owner/identity/progress/result phases) ran uncapped to the
+    # deadline and burned the second sample. Below the reserve the
+    # attempt is still capped at the same reserve-after boundary; a
+    # fast sample can still land and leave the final-sample floor,
+    # while a slow phase is cut off instead of eating the proof.
+    # Only a cap too small to dispatch anything returns None.
     if samples_needed == 1:
         reserve_cap = remaining - MENU_NONOBSERVATION_GUARD_SECONDS
     else:
@@ -185,6 +189,35 @@ def menu_closed_nonobservation_slice_seconds(
     if reserve_cap + 0.000000001 < 0.12:
         return None
     return reserve_cap
+
+
+def menu_closed_layout_slice_seconds(
+    remaining_seconds: float,
+    samples_needed: int,
+    previous_snapshot_verified: bool,
+) -> float | None:
+    """Bound the pre-snapshot layout gate, which produces no sample.
+
+    #1593: the layout gate reused the sample-attempt slice, whose
+    reserve-mode cap spends into the proof reserve because the attempt
+    itself is one required sample. The layout wait is not a sample:
+    every second it spends above the slack is stolen from the two
+    closed samples still needed, and below the reserve its None slice
+    left the gate uncapped to the deadline. A non-sample phase may
+    spend only slack above the full proof reserve plus the guard;
+    at or below the reserve it gets zero seconds and the caller
+    dispatches the snapshot instead of waiting. Needed=0 keeps the
+    caller's existing full-deadline behaviour (None).
+    """
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("menu layout remaining budget must be finite")
+    reserve = menu_closed_proof_reserve_seconds(
+        samples_needed, previous_snapshot_verified
+    )
+    if reserve <= 0.0:
+        return None
+    return max(0.0, remaining - reserve - MENU_NONOBSERVATION_GUARD_SECONDS)
 
 
 def menu_identity_poll_slice_seconds(
@@ -4267,15 +4300,57 @@ def run_fixtures() -> int:
     assert abs(
         menu_closed_nonobservation_slice_seconds(4.60, 2, True) - 2.15
     ) < 0.001
-    assert menu_closed_nonobservation_slice_seconds(4.59, 2, True) is None
     assert abs(
         menu_closed_nonobservation_slice_seconds(5.22, 2, True) - 2.77
     ) < 0.001
     assert abs(
         menu_closed_nonobservation_slice_seconds(2.20, 1, True) - 2.15
     ) < 0.001
-    assert menu_closed_nonobservation_slice_seconds(2.19, 1, True) is None
     assert menu_closed_nonobservation_slice_seconds(9.0, 0, True) is None
+    # #1593 boundary sweep just above / at / below the 4.60s reserve:
+    # the attempt cap is continuous across the reserve and never
+    # collapses to an uncapped None while a dispatch can still land.
+    # Below the reserve a fast first sample still leaves the 2.20s
+    # final floor + poll; a cap under the 0.12s dispatch minimum and
+    # invalid budgets fail closed.
+    for remaining_1593, cap_1593 in (
+        (4.61, 2.16), (4.60, 2.15), (4.59, 2.14), (4.00, 1.55),
+        (2.20, 2.15),
+    ):
+        needed_1593 = 1 if remaining_1593 == 2.20 else 2
+        assert abs(
+            menu_closed_nonobservation_slice_seconds(
+                remaining_1593, needed_1593, True
+            ) - cap_1593
+        ) < 0.001
+    assert menu_closed_nonobservation_slice_seconds(2.56, 2, True) is None
+    assert menu_closed_nonobservation_slice_seconds(0.10, 1, True) is None
+    for invalid_slice_budget in (float("nan"), float("inf"), -0.01):
+        try:
+            menu_closed_nonobservation_slice_seconds(
+                invalid_slice_budget, 2, True
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid menu slice budget was accepted")
+    # #1593 layout gate: a non-sample phase spends only slack above
+    # the full proof reserve; at/below the reserve it waits zero
+    # seconds so the snapshot dispatch keeps the whole reserve.
+    for remaining_1593, layout_1593 in (
+        (9.0, 4.35), (5.10, 0.45), (4.66, 0.01), (4.65, 0.0),
+        (4.60, 0.0), (4.00, 0.0), (2.20, 0.0),
+    ):
+        needed_1593 = 1 if remaining_1593 == 2.20 else 2
+        assert abs(
+            menu_closed_layout_slice_seconds(
+                remaining_1593, needed_1593, True
+            ) - layout_1593
+        ) < 0.001
+    assert menu_closed_layout_slice_seconds(9.0, 0, True) is None
+    assert abs(
+        menu_closed_layout_slice_seconds(9.0, 2, False) - 3.45
+    ) < 0.001
     # #1588: raw-closed sample1 leaves exactly the final-sample floor;
     # identity polling gets its 0.20s cushion and still leaves the 2.00s
     # dispatch floor. Ample budgets keep the recovery reserve, while a
