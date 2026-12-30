@@ -382,6 +382,7 @@ from ui_observation_recovery import (
     MENU_NONOBSERVATION_COOLDOWN_SECONDS,
     MENU_NONOBSERVATION_GUARD_SECONDS,
     menu_destination_attempt_budget,
+    menu_destination_retry_floor_seconds,
     menu_transition_observation_plan,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
@@ -23956,6 +23957,7 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
         APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
         + APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
         + destination_focus_reserve
+        + MENU_NONOBSERVATION_GUARD_SECONDS
     )
     dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, dispatch_deadline)
     if key not in MENU_DESTINATION_MARKER_GROUPS:
@@ -24055,10 +24057,10 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
                 attempts,
             ) is None:
                 break
-            retry_floor = destination_focus_reserve + (
-                APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
-                if last_verified_root is not None
-                else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+            retry_floor = menu_destination_retry_floor_seconds(
+                ready_samples,
+                last_verified_root is not None,
+                destination_focus_reserve,
             )
             retry_delay = min(
                 0.06 * (2 ** min(attempts, 4)),
@@ -24238,10 +24240,10 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id, pr
                 + f"verifiedPrevious={last_verified_root is not None}"
             )
             break
-        retry_floor = destination_focus_reserve + (
-            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
-            if last_verified_root is not None
-            else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        retry_floor = menu_destination_retry_floor_seconds(
+            ready_samples,
+            last_verified_root is not None,
+            destination_focus_reserve,
         )
         retry_delay = min(
             0.06 * (2 ** min(attempts - 1, 4)),

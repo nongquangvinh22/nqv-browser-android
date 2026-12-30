@@ -22,7 +22,10 @@ from menu_state_observation_policy import (
     run_fixtures,
 )
 from menu_scroll_policy import menu_action_target_center
-from ui_observation_recovery import menu_destination_attempt_budget
+from ui_observation_recovery import (
+    menu_destination_attempt_budget,
+    menu_destination_retry_floor_seconds,
+)
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
 POLICY = Path(".github/scripts/menu_state_observation_policy.py")
@@ -1463,7 +1466,7 @@ def contract(source: str) -> tuple[str, ...]:
         or "last_verified_root = initial_verified_root" not in destination_source
         or "hard_owner_change =" not in destination_source
         or "if hard_owner_change:" not in destination_source
-        or destination_source.count("retry_floor = destination_focus_reserve") != 2
+        or destination_source.count("retry_floor = menu_destination_retry_floor_seconds(") != 2
     ):
         return ("menu-destination-verified-owner-baseline-not-bound",)
     # #1570: dispatch registers the nonce in seen_request_ids before
@@ -6315,8 +6318,8 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ),
         (
             source.replace(
-                "retry_floor = destination_focus_reserve",
-                "retry_floor_removed = destination_focus_reserve",
+                "retry_floor = menu_destination_retry_floor_seconds(",
+                "retry_floor_removed = menu_destination_retry_floor_seconds(",
                 1,
             ),
             "menu-destination-verified-owner-baseline-not-bound",
@@ -6333,7 +6336,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
     # sample plus focus reserve, and every floor fails closed below it.
     focus_reserve = 1.80 + 0.55
     budget_cases = (
-        ((15.0, False, 0, focus_reserve), (6.05, False)),
+        ((15.0, False, 0, focus_reserve), (5.50, False)),
         ((12.25, False, 0, focus_reserve), (5.50, False)),
         ((12.24, False, 0, focus_reserve), None),
         ((11.15, True, 0, focus_reserve), (4.40, False)),
@@ -6342,10 +6345,14 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ((6.74, True, 1, focus_reserve), (4.39, True)),
         ((4.55, True, 1, focus_reserve), (2.20, True)),
         ((4.54, True, 1, focus_reserve), None),
-        ((15.0, False, 1, focus_reserve), (6.05, False)),
+        ((15.0, False, 1, focus_reserve), (5.50, False)),
+        ((15.0, True, 0, focus_reserve), (4.40, False)),
         # #1589 recovery: non-ready first sample still funds two
         # ready samples; floors fail closed below them.
-        ((8.95, True, 0, focus_reserve, 1), (4.40, True)),
+        ((8.95, True, 0, focus_reserve, 1), (2.20, True)),
+        ((10.60, True, 0, focus_reserve, 1), (3.80, True)),
+        ((15.0, True, 0, focus_reserve, 1), (4.40, True)),
+        ((15.0, True, 1, focus_reserve, 2), (4.40, True)),
         ((6.75, True, 0, focus_reserve, 1), (2.20, True)),
         ((6.74, True, 0, focus_reserve, 1), None),
         ((10.05, False, 0, focus_reserve, 1), (5.50, False)),
@@ -6377,6 +6384,34 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         else:
             raise AssertionError(
                 "invalid destination budget accepted: " + repr(invalid)
+            )
+
+    # #1590 fixture: a non-ready sample resets the streak, so the
+    # retry sleep must preserve two ready samples + focus (verified)
+    # or cold + warm + focus; at the exact 6.75s recovery floor the
+    # sleep is zero and the funded chain 2.20 + 2.20 + 2.35 fits.
+    for arguments, expected_floor in (
+        ((0, True, focus_reserve), 6.75),
+        ((1, True, focus_reserve), 4.55),
+        ((0, False, focus_reserve), 10.05),
+        ((1, False, focus_reserve), 10.05),
+    ):
+        if abs(menu_destination_retry_floor_seconds(*arguments) - expected_floor) > 1e-9:
+            raise AssertionError(
+                "destination retry floor mismatch: " + repr(arguments)
+            )
+    if min(0.06, max(0.0, 6.75 - menu_destination_retry_floor_seconds(0, True, focus_reserve))) != 0.0:
+        raise AssertionError("destination retry sleep eats recovery reserve (#1590)")
+    if abs(2.20 + 2.20 + focus_reserve - 6.75) > 1e-9:
+        raise AssertionError("destination recovery chain fixture mismatch (#1590)")
+    for invalid_floor in ((-1, True, focus_reserve), (0, True, 0.0), (0, 1, focus_reserve)):
+        try:
+            menu_destination_retry_floor_seconds(*invalid_floor)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(
+                "invalid destination retry floor accepted: " + repr(invalid_floor)
             )
 
     # #1570 fixture: dispatch registers the nonce in the live seen set

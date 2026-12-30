@@ -406,6 +406,39 @@ def menu_transition_observation_plan(
     return ("unavailable", 0.0)
 
 
+def menu_destination_retry_floor_seconds(
+    ready_samples: int,
+    previous_snapshot_verified: bool,
+    focus_reserve_seconds: float,
+) -> float:
+    """Reserve the whole remaining destination proof across a retry sleep.
+
+    #1590: the waiter slept above a floor of focus + one final sample
+    even after a non-ready sample had reset the ready streak to zero,
+    so the sleep itself consumed the second required ready sample
+    (remaining 6.75s -> sleep 0.06s -> budget refused every dispatch
+    as owner/nonce unverified). The floor must fund every sample the
+    proof still needs: two final-floor samples against a verified
+    owner, or a cold direct sample plus its warm second sample.
+    """
+    focus_reserve = float(focus_reserve_seconds)
+    if not math.isfinite(focus_reserve) or focus_reserve <= 0:
+        raise ValueError("menu destination focus reserve must be finite and positive")
+    if type(previous_snapshot_verified) is not bool:
+        raise TypeError("previous destination snapshot verification must be boolean")
+    if type(ready_samples) is not int or ready_samples < 0:
+        raise TypeError("destination ready samples must be a non-negative integer")
+    if previous_snapshot_verified and ready_samples >= 1:
+        return focus_reserve + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+    if previous_snapshot_verified:
+        return focus_reserve + 2 * APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+    return (
+        focus_reserve
+        + APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+    )
+
+
 def menu_destination_attempt_budget(
     remaining_seconds: float,
     previous_snapshot_verified: bool,
@@ -449,7 +482,14 @@ def menu_destination_attempt_budget(
         # proven non-observation that leaves only the 2.20s floor
         # still funds one deadline-capped dispatch; below it, fail
         # closed. The focus reserve and original deadline are intact.
-        window = remaining - focus_reserve
+        # #1590: cap at one complete warm dispatch. A slower sample
+        # that burns the whole slack leaves no recovery attempt when
+        # it lands non-ready and resets the streak; capping keeps a
+        # funded recovery inside the same deadline, fail-closed.
+        window = min(
+            remaining - focus_reserve,
+            APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+        )
         if window + 1e-9 >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS:
             return (window, True)
         return None
@@ -478,10 +518,22 @@ def menu_destination_attempt_budget(
         )
         if previous_snapshot_verified:
             if recovery_window + 1e-9 >= APP_VIEW_FINAL_SAMPLE_MIN_SECONDS:
+                # #1590: do not let this recovery sample burn the
+                # reserve for one more recovery (two final samples +
+                # focus + guard) when the budget can fund both; at
+                # the exact 6.75s floor it still dispatches at the
+                # final-sample floor and fails closed below it.
                 return (
                     min(
                         recovery_window,
                         APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS,
+                        max(
+                            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS,
+                            remaining
+                            - 2 * APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                            - focus_reserve
+                            - MENU_NONOBSERVATION_GUARD_SECONDS,
+                        ),
                     ),
                     True,
                 )
@@ -502,12 +554,16 @@ def menu_destination_attempt_budget(
         + APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
         + focus_reserve
     )
+    # #1590: cap the first sample at its complete route requirement.
+    # Extra slack given to one slow sample is slack stolen from the
+    # recovery proof after a non-ready landing; keeping it funds an
+    # additional recovery attempt inside the original deadline.
     window = remaining - recovery_reserve
     if window >= attempt_required:
-        return (window, False)
+        return (min(window, attempt_required), False)
     window = remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - focus_reserve
     if window >= attempt_required:
-        return (window, False)
+        return (min(window, attempt_required), False)
     return None
 
 
