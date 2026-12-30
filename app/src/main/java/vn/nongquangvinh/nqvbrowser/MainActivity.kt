@@ -11408,11 +11408,17 @@ open class MainActivity : android.app.Activity() {
                     val contentHeight = menuScroll.getChildAt(0)?.height ?: 0
                     val viewportHeight = (menuScroll.height - menuScroll.paddingTop - menuScroll.paddingBottom).coerceAtLeast(0)
                     val maxScrollY = (contentHeight - viewportHeight).coerceAtLeast(0)
-                    android.util.Log.i(
-                        "NQV-Menu",
-                        MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER + "|instance=" + System.identityHashCode(menuScroll) +
-                            "|from=" + oldScrollY + "|to=" + scrollY + "|maxScrollY=" + maxScrollY
-                    )
+                    // Overscroll bounce reports raw scrollY outside the range;
+                    // the diagnostic chain is the clamped content offset.
+                    val fromY = oldScrollY.coerceIn(0, maxScrollY)
+                    val toY = scrollY.coerceIn(0, maxScrollY)
+                    if (fromY != toY) {
+                        android.util.Log.i(
+                            "NQV-Menu",
+                            MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER + "|instance=" + System.identityHashCode(menuScroll) +
+                                "|from=" + fromY + "|to=" + toY + "|maxScrollY=" + maxScrollY
+                        )
+                    }
                 }
             }
         }

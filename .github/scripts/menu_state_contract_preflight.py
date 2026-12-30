@@ -7569,6 +7569,10 @@ def main() -> None:
             violations.append("stream-lag-pending")
         if '"offset published before layout"' not in candidate:
             violations.append("offset-before-layout-pending")
+        if 'session["rawScrollY"] = new_y' not in candidate:
+            violations.append("overscroll-raw-chain")
+        if 'session["scrollY"] = min(max(new_y, 0), max_y)' not in candidate:
+            violations.append("overscroll-clamp")
         return tuple(violations)
 
     if publication_window_violations(menu_scroll_policy_text):
@@ -7583,6 +7587,8 @@ def main() -> None:
         ),
         ('"expected Dialog instance not yet published"', "stream-lag-pending"),
         ('"offset published before layout"', "offset-before-layout-pending"),
+        ('session["rawScrollY"] = new_y', "overscroll-raw-chain"),
+        ('session["scrollY"] = min(max(new_y, 0), max_y)', "overscroll-clamp"),
     ):
         mutated_policy = menu_scroll_policy_text.replace(anchor, "window_text = log_text")
         if violation not in publication_window_violations(mutated_policy):

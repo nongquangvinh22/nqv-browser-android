@@ -318,7 +318,7 @@ def validate_marker_classification(
                         "dockClearanceRequiredPx": dock_clearance_required,
                         "navigationInsetBottomPx": navigation_inset,
                     },
-                    "scrollY": scroll_y, "geometry": None, "geometryInvalid": None,
+                    "scrollY": scroll_y, "rawScrollY": scroll_y, "geometry": None, "geometryInvalid": None,
                     "dismissed": False, "dispatchBeforeAction": False,
                 }
             else:
@@ -342,6 +342,8 @@ def validate_marker_classification(
                     raise ValueError(f"menu diagnostic line {line_number} duplicates dismissal for Dialog instance {instance}")
                 if session["geometry"] is None:
                     raise ValueError(f"menu diagnostic line {line_number} dismisses Dialog instance {instance} before geometry classification")
+                if session["rawScrollY"] != session["scrollY"]:
+                    raise ValueError(f"menu diagnostic line {line_number} dismisses Dialog instance {instance} during overscroll excursion")
                 session["dismissed"] = True
             continue
 
@@ -349,17 +351,25 @@ def validate_marker_classification(
             fields = parse_fields(parts[1:], {"instance", "from", "to", "maxScrollY"}, line_number, marker)
             instance = as_int(fields, "instance", line_number, marker)
             session = require_session(instance, line_number, marker)
-            if session["dismissed"] or session["geometry"] is None:
+            if session["dismissed"]:
                 raise ValueError(f"menu diagnostic line {line_number} has offset outside active Dialog instance {instance}")
             old_y = as_int(fields, "from", line_number, marker)
             new_y = as_int(fields, "to", line_number, marker)
             max_y = as_int(fields, "maxScrollY", line_number, marker)
+            # Android ScrollView overscroll/bounce transiently reports a raw
+            # scrollY outside [0, maxScrollY] (live #1595: 277 -> -17 -> 0).
+            # The raw chain must still link exactly and the excursion is
+            # bounded by one viewport; the effective offset is clamped.
+            # An offset may also precede the geometry marker while entrance
+            # layout settles; readiness still requires geometry.
+            viewport = session["layout"]["viewportHeight"]
             if (
-                max_y != session["layout"]["maxScrollY"] or old_y != session["scrollY"]
-                or new_y == old_y or new_y < 0 or new_y > max_y
+                max_y != session["layout"]["maxScrollY"] or old_y != session["rawScrollY"]
+                or new_y == old_y or new_y < -viewport or new_y > max_y + viewport
             ):
                 raise ValueError(f"menu diagnostic line {line_number} offset sequence/range mismatch for Dialog instance {instance}")
-            session["scrollY"] = new_y
+            session["rawScrollY"] = new_y
+            session["scrollY"] = min(max(new_y, 0), max_y)
             continue
 
         if marker == "MENU_SCROLL_GEOMETRY":
@@ -1084,6 +1094,38 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     reject(
         "\n".join((layout, geometry, dismissed, dispatch, offset)),
         "offset outside active Dialog instance", "offset after dismissal",
+    )
+    # Live #1595: overscroll bounce 277 -> -17 -> 0 is a bounded raw
+    # excursion; the effective offset clamps and the chain must return.
+    def offset_line(frm, to):
+        return f"I/NQV-Menu: MENU_SCROLL_OFFSET|instance=41|from={frm}|to={to}|maxScrollY=500"
+    bounce = validate_marker_classification(
+        "\n".join((layout, geometry, offset_line(0, 277), offset_line(277, -17), offset_line(-17, 0))),
+        expected_instance_id=41,
+    )
+    assert bounce["active"]["scrollY"] == 0
+    bottom_bounce = validate_marker_classification(
+        "\n".join((layout, geometry, offset_line(0, 500), offset_line(500, 540), offset_line(540, 500))),
+        expected_instance_id=41,
+    )
+    assert bottom_bounce["active"]["scrollY"] == 500
+    # Offset before geometry (entrance settling) chains; readiness still
+    # requires the geometry marker.
+    pre_geometry = observe_menu_scroll_marker_publication(
+        "\n".join((layout, offset)), expected_instance_id=41
+    )
+    assert pre_geometry["state"] == "pending"
+    reject(
+        "\n".join((layout, geometry, offset_line(0, 277), offset_line(277, -401))),
+        "offset sequence/range mismatch", "unbounded overscroll excursion",
+    )
+    reject(
+        "\n".join((layout, geometry, offset_line(0, 277), offset_line(277, -17), offset_line(0, 10))),
+        "offset sequence/range mismatch", "broken raw offset chain after overscroll",
+    )
+    reject(
+        "\n".join((layout, geometry, offset_line(0, 277), offset_line(277, -17), dismissed, dispatch)),
+        "during overscroll excursion", "dismissal during overscroll",
     )
     reject("\n".join((layout, geometry, dismissed, dismissed)), "duplicates dismissal", "duplicate dismissal")
     reject(
