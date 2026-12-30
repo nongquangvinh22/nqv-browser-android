@@ -383,6 +383,7 @@ from ui_observation_recovery import (
     MENU_NONOBSERVATION_GUARD_SECONDS,
     menu_destination_attempt_budget,
     menu_destination_retry_floor_seconds,
+    app_view_final_sample_eligible,
     menu_transition_observation_plan,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
@@ -6292,12 +6293,15 @@ def application_ui_tree_snapshot(
     # #1563: one proven closed sample + verified owner may fund one last
     # warm dispatch at the 2.20s final-sample floor inside the original
     # deadline. Any missing proof keeps the full reserve gates.
-    final_sample = bool(
-        final_sample_dispatch
-        and warm_candidate
-        and absolute_deadline is not None
-        and defer_start_stall_retry
-        and menu_retry_state is not None
+    # #1591: honour the caller's final-sample floor for every bounded
+    # waiter (destination included), not only the menu-close defer/
+    # retry machinery; otherwise funded 2.20s recovery windows are
+    # refused pre-dispatch against the 4.20s gate. Owner/nonce and
+    # two-sample proof checks are unchanged and fail closed.
+    final_sample = app_view_final_sample_eligible(
+        final_sample_dispatch,
+        warm_candidate,
+        absolute_deadline is not None,
     )
     dispatch_floor = (
         APP_VIEW_FINAL_SAMPLE_MIN_SECONDS

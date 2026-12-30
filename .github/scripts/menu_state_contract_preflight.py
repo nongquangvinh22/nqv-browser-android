@@ -23,6 +23,7 @@ from menu_state_observation_policy import (
 )
 from menu_scroll_policy import menu_action_target_center
 from ui_observation_recovery import (
+    app_view_final_sample_eligible,
     menu_destination_attempt_budget,
     menu_destination_retry_floor_seconds,
 )
@@ -1457,6 +1458,12 @@ def contract(source: str) -> tuple[str, ...]:
         )
     ):
         return ("menu-destination-attempt-budget-not-bound",)
+    # #1591: the funded destination final/recovery window must be
+    # honoured by the snapshot dispatch gate; binding it only to the
+    # menu-close defer/retry machinery refused 2.20-3.80s windows
+    # pre-dispatch against the 4.20s gate (owner/nonce unverified).
+    if "final_sample = app_view_final_sample_eligible(" not in source:
+        return ("menu-destination-final-sample-floor-not-bound",)
     # #1583: verified close owner seeds the destination baseline (its
     # nonce pre-seen), and only a hard owner change clears the warm
     # baseline after an unverified sample.
@@ -6325,6 +6332,19 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "menu-destination-verified-owner-baseline-not-bound",
             "destination retry sleep eats proof reserve",
         ),
+        (
+            source.replace(
+                "final_sample = app_view_final_sample_eligible(\n"
+                "        final_sample_dispatch,\n"
+                "        warm_candidate,\n"
+                "        absolute_deadline is not None,\n"
+                "    )",
+                "final_sample = bool(defer_start_stall_retry and menu_retry_state is not None)",
+                1,
+            ),
+            "menu-destination-final-sample-floor-not-bound",
+            "destination final floor re-bound to menu-close retry machinery",
+        ),
     ):
         if mutated == source or diagnostic not in contract(mutated):
             raise AssertionError(
@@ -6412,6 +6432,39 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         else:
             raise AssertionError(
                 "invalid destination retry floor accepted: " + repr(invalid_floor)
+            )
+
+    # #1591 fixture: every funded destination final/recovery window
+    # (2.20s floor through 3.80s) must clear the snapshot final-sample
+    # gate for a verified warm owner; cold, non-final and
+    # deadline-free calls stay on the full gates (fail closed).
+    for arguments, expected in (
+        ((True, True, True), True),
+        ((True, False, True), False),
+        ((False, True, True), False),
+        ((True, True, False), False),
+    ):
+        if app_view_final_sample_eligible(*arguments) is not expected:
+            raise AssertionError(
+                "final sample eligibility mismatch (#1591): " + repr(arguments)
+            )
+    recovery_window, recovery_final = menu_destination_attempt_budget(
+        6.75, True, 0, focus_reserve, 1
+    )
+    if not (
+        recovery_final
+        and abs(recovery_window - 2.20) <= 1e-9
+        and app_view_final_sample_eligible(recovery_final, True, True)
+    ):
+        raise AssertionError("destination recovery window not dispatchable (#1591)")
+    for invalid_eligible in ((1, True, True), (True, 1, True), (True, True, 1)):
+        try:
+            app_view_final_sample_eligible(*invalid_eligible)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(
+                "invalid final sample eligibility accepted: " + repr(invalid_eligible)
             )
 
     # #1570 fixture: dispatch registers the nonce in the live seen set

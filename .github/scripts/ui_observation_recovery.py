@@ -439,6 +439,29 @@ def menu_destination_retry_floor_seconds(
     )
 
 
+def app_view_final_sample_eligible(
+    final_sample_dispatch: bool,
+    warm_candidate: bool,
+    has_absolute_deadline: bool,
+) -> bool:
+    """Decide whether one warm dispatch may use the final-sample floor.
+
+    #1591: the destination waiter funded recovery/final windows of
+    2.20-3.80s and forwarded final_sample_dispatch, but the snapshot
+    only honoured the floor for the menu-close waiter's defer/retry
+    machinery, so every such window was refused pre-dispatch against
+    the 4.20s single-dispatch gate and the destination stayed
+    owner/nonce unverified. Eligibility is the caller's final-sample
+    assertion plus a verified warm owner inside an absolute deadline;
+    which waiter owns recovery does not change the dispatch floor.
+    Cold, non-final and deadline-free calls keep the full gates.
+    """
+    for value in (final_sample_dispatch, warm_candidate, has_absolute_deadline):
+        if type(value) is not bool:
+            raise TypeError("final sample eligibility inputs must be boolean")
+    return bool(final_sample_dispatch and warm_candidate and has_absolute_deadline)
+
+
 def menu_destination_attempt_budget(
     remaining_seconds: float,
     previous_snapshot_verified: bool,
