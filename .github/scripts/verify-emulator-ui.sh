@@ -384,6 +384,7 @@ from ui_observation_recovery import (
     menu_destination_attempt_budget,
     menu_destination_retry_floor_seconds,
     app_view_final_sample_eligible,
+    app_view_final_sample_progress_cap_seconds,
     menu_transition_observation_plan,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
@@ -7058,15 +7059,16 @@ def application_ui_tree_snapshot(
         result_read_reserve_seconds=progress_result_read_reserve_seconds,
     )
     if progress_timeout is None and final_sample:
-        # #1563: the final dispatch cannot fund watchdog+result reserve;
-        # cap the progress wait at the original deadline minus the
-        # result-read reserve. A renewed stall publishes nothing inside
-        # the cap and fails closed; no sample is manufactured.
-        final_progress_cap = (
-            deadline - progress_result_read_reserve_seconds - progress_started
+        # #1563/#1592: the final dispatch cannot fund watchdog+full
+        # result reserve; cap the progress wait inside the original
+        # deadline with only the retry result-read reserve held back
+        # (publication means the result file is already written and
+        # its read stays deadline-bounded). A renewed stall publishes
+        # nothing inside the cap and fails closed; no sample is
+        # manufactured and the deadline is never extended.
+        progress_timeout = app_view_final_sample_progress_cap_seconds(
+            deadline - progress_started
         )
-        if final_progress_cap >= 0.12:
-            progress_timeout = final_progress_cap
     if progress_timeout is None:
         raise _nonobservation_error(
             "uiautomator-app-snapshot-progress-budget-unavailable: "
@@ -7358,10 +7360,26 @@ def application_ui_tree_snapshot(
                 retry_broadcast_timed_out = True
                 retry_broadcast_error = repr(error)
             if retry_broadcast_returncode not in (None, 0):
-                raise RuntimeError(
+                retry_broadcast_message = (
                     "app-view retry broadcast command failed before receipt validation; "
                     f"nonce={retry_request_id}; rc={retry_broadcast_returncode}; "
                     f"output={retry_broadcast_output[-600:]!r}"
+                )
+                if any(marker in retry_broadcast_output.casefold() for marker in (
+                    "permission denial", "not allowed to send broadcast",
+                    "securityexception",
+                )):
+                    raise RuntimeError(retry_broadcast_message)
+                # #1592: a retry dispatch rc failure without a hard
+                # rejection marker is the same proven non-observation
+                # as a missing first-dispatch receipt; type it so the
+                # bounded waiter recovers with a fresh nonce inside
+                # the original deadline instead of a plain terminal
+                # RuntimeError losing its classification.
+                raise _dispatch_transport_error(
+                    retry_broadcast_message,
+                    "warm-receipt-missing", retry_request_id,
+                    expected_activity, expected_process,
                 )
 
             retry_result_match = re.search(
@@ -7398,12 +7416,25 @@ def application_ui_tree_snapshot(
                 if isinstance(retry_receipt_result.stdout, str) else ""
             )
             if retry_receipt_result.returncode != 0:
-                raise RuntimeError(
+                retry_receipt_message = (
                     "app-view retry receipt read failed; "
                     f"nonce={retry_request_id}; rc={retry_receipt_result.returncode}; "
                     f"broadcastTimedOut={retry_broadcast_timed_out}; "
                     f"broadcastError={retry_broadcast_error!r}; "
                     f"receiptRead={retry_receipt_output[-900:]!r}"
+                )
+                if any(marker in retry_receipt_output.casefold() for marker in (
+                    "permission denial", "not allowed", "securityexception",
+                )):
+                    raise RuntimeError(retry_receipt_message)
+                # #1592: receipt not yet written (cat rc=1) on the
+                # retry is a transport non-observation, exactly like
+                # the first dispatch; type it for bounded waiter
+                # recovery instead of a plain terminal RuntimeError.
+                raise _dispatch_transport_error(
+                    retry_receipt_message,
+                    "warm-receipt-missing", retry_request_id,
+                    expected_activity, expected_process,
                 )
             retry_receipt = None
             try:

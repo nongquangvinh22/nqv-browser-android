@@ -24,6 +24,7 @@ from menu_state_observation_policy import (
 from menu_scroll_policy import menu_action_target_center
 from ui_observation_recovery import (
     app_view_final_sample_eligible,
+    app_view_final_sample_progress_cap_seconds,
     menu_destination_attempt_budget,
     menu_destination_retry_floor_seconds,
 )
@@ -1464,6 +1465,17 @@ def contract(source: str) -> tuple[str, ...]:
     # pre-dispatch against the 4.20s gate (owner/nonce unverified).
     if "final_sample = app_view_final_sample_eligible(" not in source:
         return ("menu-destination-final-sample-floor-not-bound",)
+    # #1592: the funded final window must also fund its progress
+    # wait (retry result-read reserve, not the full 1.25s reserve
+    # double-charged after owner/dispatch overhead), and a retry
+    # broadcast/receipt rc failure without a hard rejection marker
+    # must stay a typed transport non-observation for bounded
+    # waiter recovery, never a plain terminal RuntimeError.
+    if (
+        "progress_timeout = app_view_final_sample_progress_cap_seconds(" not in source
+        or len(re.findall(r"warm-receipt-missing['\"], retry_request_id,", source)) != 2
+    ):
+        return ("menu-destination-final-sample-progress-not-bound",)
     # #1583: verified close owner seeds the destination baseline (its
     # nonce pre-seen), and only a hard owner change clears the warm
     # baseline after an unverified sample.
@@ -2424,7 +2436,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         # #1563: final-sample floor only with proven closed sample +
         # verified owner; progress wait capped at deadline-result.
         "APP_VIEW_FINAL_SAMPLE_MIN_SECONDS",
-        "final_progress_cap = (",
+        "progress_timeout = app_view_final_sample_progress_cap_seconds(",
     )
     if any(token not in snapshot_source for token in required_snapshot_tokens):
         return ("menu-warm-revalidation-double-charges-reserve",)
@@ -2658,7 +2670,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "final-sample-progress-cap-removed",
-            "final_progress_cap = (",
+            "progress_timeout = app_view_final_sample_progress_cap_seconds(",
             "final_progress_cap_removed = (",
             "menu-warm-revalidation-double-charges-reserve",
         ),
@@ -6345,6 +6357,28 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             "menu-destination-final-sample-floor-not-bound",
             "destination final floor re-bound to menu-close retry machinery",
         ),
+        (
+            source.replace(
+                "progress_timeout = app_view_final_sample_progress_cap_seconds(",
+                "progress_timeout = None or app_view_final_sample_progress_cap_seconds(",
+                1,
+            ).replace(
+                "progress_timeout = None or app_view_final_sample_progress_cap_seconds(",
+                "final_progress_cap_removed = app_view_final_sample_progress_cap_seconds(",
+                1,
+            ),
+            "menu-destination-final-sample-progress-not-bound",
+            "final sample progress cap unbound from progress wait",
+        ),
+        (
+            source.replace(
+                '"warm-receipt-missing", retry_request_id,',
+                '"warm-receipt-missing", request_id,',
+                1,
+            ),
+            "menu-destination-final-sample-progress-not-bound",
+            "retry receipt rc failure reverted to plain terminal error",
+        ),
     ):
         if mutated == source or diagnostic not in contract(mutated):
             raise AssertionError(
@@ -6465,6 +6499,40 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         else:
             raise AssertionError(
                 "invalid final sample eligibility accepted: " + repr(invalid_eligible)
+            )
+
+    # #1592 fixture: a 2.20s final window whose owner/dispatch
+    # overhead leaves 1.50s at progress start must still fund a
+    # progress wait (1.50 - 0.25 retry reserve = 1.25s); the old
+    # full-reserve cap left 0.25s and any extra overhead abandoned
+    # the dispatched nonce pre-publication. Below 0.37s remaining
+    # the cap fails closed; invalid budgets are rejected.
+    for remaining, expected_cap in (
+        (1.50, 1.25),
+        (0.37, 0.12),
+        (0.36, None),
+        (0.0, None),
+    ):
+        actual_cap = app_view_final_sample_progress_cap_seconds(remaining)
+        if expected_cap is None:
+            if actual_cap is not None:
+                raise AssertionError(
+                    "final sample progress cap below floor must fail closed: "
+                    + repr((remaining, actual_cap))
+                )
+        elif actual_cap is None or abs(actual_cap - expected_cap) > 1e-9:
+            raise AssertionError(
+                "final sample progress cap mismatch (#1592): "
+                + repr((remaining, actual_cap, expected_cap))
+            )
+    for invalid_cap in (-0.1, float("inf"), float("nan")):
+        try:
+            app_view_final_sample_progress_cap_seconds(invalid_cap)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "invalid final sample progress budget accepted: " + repr(invalid_cap)
             )
 
     # #1570 fixture: dispatch registers the nonce in the live seen set

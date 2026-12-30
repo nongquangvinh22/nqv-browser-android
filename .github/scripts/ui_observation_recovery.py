@@ -462,6 +462,32 @@ def app_view_final_sample_eligible(
     return bool(final_sample_dispatch and warm_candidate and has_absolute_deadline)
 
 
+def app_view_final_sample_progress_cap_seconds(
+    remaining_seconds: float,
+) -> float | None:
+    """Cap one final-sample progress wait inside its funded window.
+
+    #1592: a 2.20s final window contains the 0.20s owner cushion,
+    0.50s dispatch/receipt, 0.25s poll tail and 1.25s result-read
+    reserve exactly, so any owner/dispatch overhead pushed the old
+    progress cap (remaining - 1.25s) below its 0.12s minimum and the
+    dispatched nonce was abandoned before it could publish. Progress
+    publication means the result file is already written; the result
+    read itself stays bounded by the same absolute deadline and
+    fails closed, so the final wait may use the 0.25s retry
+    result-read reserve instead of double-charging the full reserve.
+    Below the minimum cap return None (fail closed); the deadline,
+    two-sample proof and owner/nonce checks are unchanged.
+    """
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("final sample progress budget must be finite and non-negative")
+    cap = remaining - APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS
+    if cap + 1e-9 >= 0.12:
+        return cap
+    return None
+
+
 def menu_destination_attempt_budget(
     remaining_seconds: float,
     previous_snapshot_verified: bool,
