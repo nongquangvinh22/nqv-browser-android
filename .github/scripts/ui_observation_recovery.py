@@ -45,6 +45,11 @@ APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0
 APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS = 2.20
 APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS = 0.25
 APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS = 1.25
+# A Web-DOM sample publishes native nodes first and appends DOM nodes from
+# the evaluateJavascript callback, so its result window also funds that
+# callback. Bounded destination windows are shorter than watchdog+poll+
+# this reserve; see app_view_bounded_progress_cap_eligible (#1596).
+APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS = 3.5
 APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS = 0.25
 APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS = 0.20
 APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS = 16.0
@@ -519,6 +524,34 @@ def app_view_final_sample_progress_cap_seconds(
     if cap + 1e-9 >= 0.12:
         return cap
     return None
+
+
+def app_view_bounded_progress_cap_eligible(
+    require_web_dom: bool,
+    final_sample: bool,
+) -> bool:
+    """Decide whether a bounded snapshot may cap its progress wait in-window.
+
+    #1596: "Tab mới" is a home destination, so every destination sample
+    requires Web DOM. Its first funded window is the 4.40s warm reserve,
+    but the progress gate demanded watchdog 2.20s + poll tail 0.25s +
+    Web-DOM result reserve 3.50s = 5.95s at progress start, after the
+    owner cushion and dispatch/receipt had already spent part of the
+    window. That first sample could therefore never publish: it always
+    raised progress-budget-unavailable and the destination stayed
+    owner/nonce unverified, leaving only shrinking final-sample
+    recovery windows for the two-sample proof. Native progress
+    publication precedes the DOM callback and the result/DOM read
+    stays bounded by the same attempt deadline, so a Web-DOM sample
+    may use the same in-window progress cap as a final sample. The
+    DOM records, owner/nonce receipt, two ready samples and focus
+    proof are unchanged; a late DOM callback still fails closed.
+    Non-Web-DOM, non-final samples keep the full reserve gate.
+    """
+    for value in (require_web_dom, final_sample):
+        if type(value) is not bool:
+            raise TypeError("bounded progress cap inputs must be boolean")
+    return bool(require_web_dom or final_sample)
 
 
 def menu_destination_attempt_budget(

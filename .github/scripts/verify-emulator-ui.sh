@@ -343,6 +343,7 @@ from ui_observation_recovery import (
     APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS,
     APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS,
     APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
+    APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS,
     APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,
     APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS,
     APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS,
@@ -386,6 +387,7 @@ from ui_observation_recovery import (
     menu_destination_retry_floor_seconds,
     app_view_final_sample_eligible,
     app_view_final_sample_progress_cap_seconds,
+    app_view_bounded_progress_cap_eligible,
     menu_transition_observation_plan,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
@@ -7053,20 +7055,26 @@ def application_ui_tree_snapshot(
     # a bounded window for the nonce-bound tree and owner metadata reads.
     progress_started = time.monotonic()
     progress_result_read_reserve_seconds = (
-        3.5 if require_web_dom else APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
+        APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS
+        if require_web_dom else APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
     )
     progress_timeout = app_view_snapshot_progress_timeout(
         deadline - progress_started,
         result_read_reserve_seconds=progress_result_read_reserve_seconds,
     )
-    if progress_timeout is None and final_sample:
-        # #1563/#1592: the final dispatch cannot fund watchdog+full
-        # result reserve; cap the progress wait inside the original
-        # deadline with only the retry result-read reserve held back
-        # (publication means the result file is already written and
-        # its read stays deadline-bounded). A renewed stall publishes
-        # nothing inside the cap and fails closed; no sample is
-        # manufactured and the deadline is never extended.
+    if progress_timeout is None and app_view_bounded_progress_cap_eligible(
+        require_web_dom, final_sample
+    ):
+        # #1563/#1592/#1596: a final dispatch, and a bounded Web-DOM
+        # destination sample whose funded window is shorter than
+        # watchdog+poll+DOM reserve, cannot fund the full sequential
+        # reserve; cap the progress wait inside the original deadline
+        # with only the retry result-read reserve held back (native
+        # publication precedes the DOM callback and the result/DOM
+        # read stays deadline-bounded). A renewed stall or late DOM
+        # callback publishes nothing usable inside the cap and fails
+        # closed; no sample is manufactured, the deadline is never
+        # extended, and owner/nonce/two-sample/focus proof is intact.
         progress_timeout = app_view_final_sample_progress_cap_seconds(
             deadline - progress_started
         )
@@ -11957,7 +11965,7 @@ def _test_ui_observation_budget_1071():
             or ast.dump(reserve_value.test, include_attributes=False)
                 != ast.dump(ast.Name(id="require_web_dom", ctx=ast.Load()), include_attributes=False)
             or ast.dump(reserve_value.body, include_attributes=False)
-                != ast.dump(ast.Constant(value=3.5), include_attributes=False)
+                != ast.dump(ast.Name(id="APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS", ctx=ast.Load()), include_attributes=False)
             or ast.dump(reserve_value.orelse, include_attributes=False)
                 != ast.dump(ast.Name(id="APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS", ctx=ast.Load()), include_attributes=False)
         ):

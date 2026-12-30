@@ -23,8 +23,11 @@ from menu_state_observation_policy import (
 )
 from menu_scroll_policy import menu_action_target_center
 from ui_observation_recovery import (
+    APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS,
+    app_view_bounded_progress_cap_eligible,
     app_view_final_sample_eligible,
     app_view_final_sample_progress_cap_seconds,
+    app_view_snapshot_progress_timeout,
     menu_destination_attempt_budget,
     menu_destination_retry_floor_seconds,
 )
@@ -1488,8 +1491,20 @@ def contract(source: str) -> tuple[str, ...]:
     # broadcast/receipt rc failure without a hard rejection marker
     # must stay a typed transport non-observation for bounded
     # waiter recovery, never a plain terminal RuntimeError.
+    # #1596: a bounded Web-DOM home destination ("Tab mới") funds a
+    # 4.40s first window, shorter than watchdog+poll+3.50s DOM
+    # reserve, so that sample must use the same in-window progress
+    # cap or it can never publish and owner/nonce stays unverified.
     if (
         "progress_timeout = app_view_final_sample_progress_cap_seconds(" not in source
+        or not re.search(
+            r"app_view_bounded_progress_cap_eligible\(\s*require_web_dom,\s*final_sample\s*\)",
+            source,
+        )
+        or not re.search(
+            r"APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS\s+if require_web_dom",
+            source,
+        )
         or len(re.findall(r"warm-receipt-missing['\"], retry_request_id,", source)) != 2
     ):
         return ("menu-destination-final-sample-progress-not-bound",)
@@ -6389,6 +6404,15 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ),
         (
             source.replace(
+                "app_view_bounded_progress_cap_eligible(\n        require_web_dom, final_sample\n    )",
+                "app_view_bounded_progress_cap_eligible(\n        False, final_sample\n    )",
+                1,
+            ),
+            "menu-destination-final-sample-progress-not-bound",
+            "bounded Web-DOM destination sample loses in-window progress cap (#1596)",
+        ),
+        (
+            source.replace(
                 '"warm-receipt-missing", retry_request_id,',
                 '"warm-receipt-missing", request_id,',
                 1,
@@ -6550,6 +6574,72 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         else:
             raise AssertionError(
                 "invalid final sample progress budget accepted: " + repr(invalid_cap)
+            )
+
+    # #1596 live timeline: tabs-and-thumbnails taps "Tab mới" (home,
+    # require_web_dom) with a verified close owner and 12.50s of the
+    # original destination deadline left. The first funded window is
+    # 4.40s non-final; cushion+dispatch leave 3.70s at progress start,
+    # below watchdog+poll+DOM reserve 5.95s, so the old gate raised
+    # progress-budget-unavailable before any DOM/owner/nonce sample.
+    # The bounded Web-DOM cap funds a 3.45s in-window progress wait;
+    # if that sample lands non-ready, recovery (2.20s final) plus the
+    # second ready sample (3.55s final) plus focus reserve still fit
+    # the same 12.50s. Non-Web-DOM non-final stays ineligible, and
+    # below the cap floor it fails closed.
+    home_first_window, home_first_final = menu_destination_attempt_budget(
+        12.50, True, 0, focus_reserve, 0
+    )
+    home_progress_remaining = home_first_window - 0.20 - 0.50
+    if (
+        abs(home_first_window - 4.40) > 1e-9
+        or home_first_final
+        or abs(APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS - 3.5) > 1e-9
+        or app_view_snapshot_progress_timeout(
+            home_progress_remaining,
+            result_read_reserve_seconds=APP_VIEW_WEB_DOM_RESULT_READ_RESERVE_SECONDS,
+        ) is not None
+        or not app_view_bounded_progress_cap_eligible(True, home_first_final)
+        or abs(
+            app_view_final_sample_progress_cap_seconds(home_progress_remaining)
+            - 3.45
+        ) > 1e-9
+        or app_view_bounded_progress_cap_eligible(False, False)
+        or not app_view_bounded_progress_cap_eligible(False, True)
+        or app_view_final_sample_progress_cap_seconds(0.36) is not None
+    ):
+        raise AssertionError(
+            "bounded Web-DOM home destination progress cap mismatch (#1596)"
+        )
+    home_recovery_window, home_recovery_final = menu_destination_attempt_budget(
+        12.50 - home_first_window, True, 0, focus_reserve, 1
+    )
+    home_second_window, home_second_final = menu_destination_attempt_budget(
+        12.50 - home_first_window - home_recovery_window,
+        True, 1, focus_reserve, 2,
+    )
+    if (
+        abs(home_recovery_window - 2.20) > 1e-9
+        or not home_recovery_final
+        or abs(home_second_window - 3.55) > 1e-9
+        or not home_second_final
+        or abs(
+            home_first_window + home_recovery_window
+            + home_second_window + focus_reserve - 12.50
+        ) > 1e-9
+    ):
+        raise AssertionError(
+            "bounded Web-DOM home destination recovery chain mismatch (#1596)"
+        )
+    for invalid_bounded_cap in ((1, False), (True, 1), (None, True)):
+        try:
+            app_view_bounded_progress_cap_eligible(*invalid_bounded_cap)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(
+                "invalid bounded progress cap eligibility accepted: "
+                + repr(invalid_bounded_cap)
             )
 
     # #1570 fixture: dispatch registers the nonce in the live seen set
