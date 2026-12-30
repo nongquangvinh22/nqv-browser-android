@@ -32764,8 +32764,11 @@ tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=16)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
-require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
-require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
+# 760: do not require the Light/Dark or video-toolbar switches in this
+# first dump. They sit below the Playback group and may be off-screen
+# on a short viewport / large font, so the home panel could render
+# while this poll burned its whole budget. Each switch is still
+# resolved and asserted in its own measured viewport below.
 # Acceptance contract: eight Settings groups in exact source order, verified in their
 # actual scroll viewport one-by-one. A ScrollView intentionally exposes only the
 # current viewport to UiAutomator; off-screen headings must not be required to
@@ -32796,30 +32799,26 @@ if settings_source_order != list(expected_settings_groups):
     raise AssertionError("MainActivity Settings source does not contain the exact eight ordered groups: " +
                          repr(settings_source_order))
 
-# The first viewport must show the first Playback group, its switch, and the
-# following Interface group with its Light/Dark and video-toolbar switches.
+# The first viewport must show the first Playback group and its switch.
+# Interface/Light-Dark/video rows are verified in their own viewports
+# below; requiring them in this single dump made a rendered Settings
+# home fail whenever they fell below the fold (760).
 initial_settings_text = ui_text()
 initial_fold = initial_settings_text.casefold()
 initial_settings_report = {
     "playbackGroup": initial_fold.find(expected_settings_groups[0].casefold()),
     "backgroundSwitch": initial_fold.find("phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"),
-    "interfaceGroup": initial_fold.find(expected_settings_groups[1].casefold()),
-    "themeSwitch": initial_fold.find("chuyển đổi kính sáng và kính tối"),
-    "videoToolbarSwitch": initial_fold.find("bật hoặc tắt thanh công cụ video"),
 }
 if not (
     0 <= initial_settings_report["playbackGroup"] <
-    initial_settings_report["backgroundSwitch"] <
-    initial_settings_report["interfaceGroup"] <
-    initial_settings_report["themeSwitch"] <
-    initial_settings_report["videoToolbarSwitch"]
+    initial_settings_report["backgroundSwitch"]
 ):
     (out / "49-settings-playback-first-failed.txt").write_text(
         json.dumps(initial_settings_report, ensure_ascii=False, indent=2) + "\n\n" + initial_settings_text,
         encoding="utf-8"
     )
     capture("49-settings-playback-first-failed.png")
-    raise AssertionError("Playback must be first, before Interface, Light/Dark and video switches: " +
+    raise AssertionError("Playback group and background switch must render first in Settings home: " +
                          repr(initial_settings_report))
 
 screen_size_text = adb("shell", "wm", "size")

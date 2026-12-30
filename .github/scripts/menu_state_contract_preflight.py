@@ -7558,7 +7558,24 @@ def main() -> None:
     run_menu_destination_snapshot_handoff_fixtures(embedded)
 
     run_fixtures()
-    policy_tree = ast.parse(POLICY.read_text(encoding="utf-8"))
+    # 760: Settings home render proof must use first-viewport markers.
+    # The search-engine label and the Light/Dark/video switches sit
+    # below the Playback group; requiring them in the destination
+    # sample or the first dump left a rendered panel partial until
+    # the deadline on short viewports. They remain asserted in their
+    # own measured viewports later in the section.
+    policy_source = POLICY.read_text(encoding="utf-8")
+    if (
+        '("phát nền và đa phương tiện", "công cụ tìm kiếm mặc định")'
+        not in policy_source
+        or 'require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)\n'
+        'require_text("Bật hoặc tắt thanh công cụ video", attempts=12)'
+        in embedded
+    ):
+        raise AssertionError(
+            "Settings home render proof regressed to below-fold markers (760)"
+        )
+    policy_tree = ast.parse(policy_source)
     action_map_nodes = [
         node.value for node in policy_tree.body
         if isinstance(node, ast.Assign)

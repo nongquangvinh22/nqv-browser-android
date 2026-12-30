@@ -87,8 +87,21 @@ class MenuStateObservationTracker:
 
 
 MENU_DESTINATION_MARKER_GROUPS = {
-    "cài đặt": (("cài đặt nqv browser",), ("công cụ tìm kiếm mặc định",)),
-    "cài đặt nqv": (("cài đặt nqv browser",), ("công cụ tìm kiếm mặc định",)),
+    # 760: the second Settings marker must live in the first scroll
+    # viewport. "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH" sits below the Playback and
+    # Interface groups, so on a short viewport / large font the home
+    # panel rendered yet every destination sample stayed partial until
+    # the original deadline. The Playback heading and its switch are
+    # the first rendered rows; title-only stays partial, and the full
+    # eight-group order is still asserted in the Settings section.
+    "cài đặt": (
+        ("cài đặt nqv browser",),
+        ("phát nền và đa phương tiện", "công cụ tìm kiếm mặc định"),
+    ),
+    "cài đặt nqv": (
+        ("cài đặt nqv browser",),
+        ("phát nền và đa phương tiện", "công cụ tìm kiếm mặc định"),
+    ),
     "giới thiệu": (("phiên bản 2.0.3",), ("logo nqv browser trong giới thiệu",)),
     "lịch sử duyệt web": (
         ("lịch sử duyệt web",),
@@ -546,8 +559,18 @@ def run_fixtures() -> None:
     destination_tracker = MenuDestinationObservationTracker()
     assert destination_tracker.observe(title_only_state, title_only_markers) is False
 
-    # Slow appearance: the complete marker set must be observed twice identically.
-    settings_text = "Cài đặt NQV Browser CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
+    # 760 live timeline: Settings home renders its first viewport
+    # (title + Playback group) while the search-engine label is still
+    # below the fold; that must be ready, twice identically. Either
+    # half alone stays partial, and a still-open menu / unowned tree
+    # stays pending/unverified (fail closed below).
+    settings_text = "Cài đặt NQV Browser PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN"
+    assert menu_destination_observation(
+        "Cài đặt", "PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN", "closed", True
+    )[0] == "partial"
+    assert menu_destination_observation(
+        "Cài đặt NQV", settings_text, "closed", True
+    )[0] == "ready"
     ready_state, ready_reason, ready_markers = menu_destination_observation(
         "Cài đặt", settings_text, "closed", True
     )
