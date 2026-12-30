@@ -9825,6 +9825,11 @@ def _test_ui_observation_budget_1071():
             violations.append("bounded-marker-memory")
         if "MENU_SCROLL_LOGCAT_PATTERN.search(line)" not in candidate:
             violations.append("marker-regex-applied-in-stream")
+        if (
+            'if "MENU_SCROLL_OPENING|" in line:' not in candidate
+            or "_MENU_SCROLL_LOGCAT_LINES.clear()" not in candidate
+        ):
+            violations.append("session-scoped-marker-buffer")
         if "with _MENU_SCROLL_LOGCAT_LOCK:" not in candidate:
             violations.append("thread-safe-marker-snapshot")
         if "atexit.register(_stop_menu_scroll_diagnostic_stream)" not in candidate:
@@ -9841,6 +9846,12 @@ def _test_ui_observation_budget_1071():
             or "time.sleep(min(0.05, remaining))" not in retry_helper
         ):
             violations.append("same-monotonic-deadline-stream-poll")
+        if (
+            not retry_helper
+            or retry_helper.find("_menu_scroll_diagnostic_logcat_snapshot()")
+            > retry_helper.find("if remaining <= 0.0:")
+        ):
+            violations.append("deadline-boundary-snapshot-classified")
         if any(token in retry_helper for token in ("bounded_adb_command(", "subprocess.run(", "subprocess.Popen(")):
             violations.append("no-adb-process-in-menu-reader")
         if "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):" not in candidate:
@@ -9924,6 +9935,18 @@ def _test_ui_observation_budget_1071():
     )
     if "bounded-marker-memory" not in menu_log_reader_violations(no_cap_mutation):
         raise AssertionError("Removing the marker buffer cap escaped its exact mutation")
+    no_session_scope_mutation = reader_member.replace(
+        "_MENU_SCROLL_LOGCAT_LINES.clear()", "pass", 1
+    )
+    if "session-scoped-marker-buffer" not in menu_log_reader_violations(no_session_scope_mutation):
+        raise AssertionError("Removing session-scoped marker buffer escaped its exact mutation")
+    deadline_first_mutation = reader_member.replace(
+        "        polls += 1\n        log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()",
+        "        if remaining <= 0.0:\n            return None, '', polls\n        polls += 1\n        log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()",
+        1,
+    )
+    if "deadline-boundary-snapshot-classified" not in menu_log_reader_violations(deadline_first_mutation):
+        raise AssertionError("Discarding deadline-boundary marker snapshot escaped its exact mutation")
     no_tag_filter_mutation = reader_member.replace(
         '"-s", "NQV-Menu:V"', '"-s", "NQV-Other:V"', 1
     )
@@ -25653,6 +25676,12 @@ def _start_menu_scroll_diagnostic_stream():
             for line in process.stdout:
                 if MENU_SCROLL_LOGCAT_PATTERN.search(line):
                     with _MENU_SCROLL_LOGCAT_LOCK:
+                        # Session-scope the bounded buffer: a new Dialog
+                        # opening retires the previous session, so its
+                        # history can never evict this session's opening /
+                        # placement / layout / geometry proof at the cap.
+                        if "MENU_SCROLL_OPENING|" in line:
+                            _MENU_SCROLL_LOGCAT_LINES.clear()
                         _MENU_SCROLL_LOGCAT_LINES.append(line.rstrip("\r\n"))
         except Exception as error:
             if not _MENU_SCROLL_LOGCAT_STREAM_STOP.is_set():
@@ -25681,10 +25710,9 @@ def _read_menu_scroll_diagnostic_logcat_until(deadline, after_log=None):
     """Wait for a newer in-memory marker snapshot; never invokes ADB itself."""
     polls = 0
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            _, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
-            return None, stream_error, polls
+        # Classify the in-memory snapshot before declaring the deadline
+        # exhausted: a ready publication that reached the buffer inside
+        # the unchanged deadline must not be discarded by poll ordering.
         polls += 1
         log_text, stream_error = _menu_scroll_diagnostic_logcat_snapshot()
         if stream_error:
@@ -25692,8 +25720,9 @@ def _read_menu_scroll_diagnostic_logcat_until(deadline, after_log=None):
         if log_text and (after_log is None or log_text != after_log):
             return log_text, "", polls
         remaining = deadline - time.monotonic()
-        if remaining > 0.0:
-            time.sleep(min(0.05, remaining))
+        if remaining <= 0.0:
+            return None, stream_error, polls
+        time.sleep(min(0.05, remaining))
 
 
 def _wait_for_new_menu_opening_marker(previous_log, deadline):

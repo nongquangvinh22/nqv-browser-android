@@ -630,6 +630,54 @@ def validate_marker_classification(
 
 
 
+def _menu_scroll_marker_instance(line: str) -> tuple[str, int] | None:
+    """Return the marker name and exact Dialog instance carried by one log line."""
+    marker_match = re.search(r"(MENU_(?:SCROLL|WINDOW|LAYOUT)_[A-Z_]+)\|", line)
+    if marker_match is None:
+        return None
+    instance_match = re.search(r"(?:\||^)instance=(-?\d+)(?:\||$)", line[marker_match.start():])
+    if instance_match is None:
+        return None
+    return marker_match.group(1), int(instance_match.group(1))
+
+
+def _menu_scroll_publication_window(
+    log_text: str,
+    expected_instance_id: int | str | None = None,
+) -> str:
+    """Scope a bounded marker buffer to the Dialog session being awaited.
+
+    The live buffer is capped, so its head can be a truncated older session.
+    Validating that history can reject a complete current publication (or a
+    still-pending opening) for markers the harness itself evicted.  The exact
+    expected session, from its latest opening marker onward, remains fully
+    validated; markers after it (including a newer Dialog) stay in scope.
+    """
+    lines = log_text.splitlines()
+    markers = [_menu_scroll_marker_instance(line) for line in lines]
+    opening_indices = [
+        index for index, marker in enumerate(markers)
+        if marker is not None and marker[0] == "MENU_SCROLL_OPENING"
+    ]
+    if expected_instance_id is not None:
+        expected_instance = int(expected_instance_id)
+        expected_openings = [
+            index for index in opening_indices
+            if markers[index] is not None and markers[index][1] == expected_instance
+        ]
+        if expected_openings:
+            return "\n".join(lines[expected_openings[-1]:])
+        expected_markers = [
+            index for index, marker in enumerate(markers)
+            if marker is not None and marker[1] == expected_instance
+        ]
+        if expected_markers:
+            return "\n".join(lines[expected_markers[0]:])
+    if opening_indices:
+        return "\n".join(lines[opening_indices[-1]:])
+    return log_text
+
+
 def observe_menu_scroll_marker_publication(
     log_text: str,
     expected_instance_id: int | str | None = None,
@@ -637,9 +685,17 @@ def observe_menu_scroll_marker_publication(
     """Distinguish pending layout publication, an app failure, and a valid active Dialog."""
     if not isinstance(log_text, str):
         raise TypeError("menu diagnostic log must be text")
+    expected_instance = (
+        int(expected_instance_id) if expected_instance_id is not None else None
+    )
+    window_text = _menu_scroll_publication_window(log_text, expected_instance)
+    expected_published = expected_instance is not None and any(
+        marker is not None and marker[1] == expected_instance
+        for marker in (_menu_scroll_marker_instance(line) for line in log_text.splitlines())
+    )
 
     app_failures = []
-    for line in log_text.splitlines():
+    for line in window_text.splitlines():
         if "MENU_LAYOUT_OBSERVATION_FAILED|" not in line:
             continue
         instance_match = re.search(
@@ -655,7 +711,7 @@ def observe_menu_scroll_marker_publication(
         return {"state": "app-failed", "failure": app_failures[-1]}
 
     try:
-        diagnostics = validate_marker_classification(log_text)
+        diagnostics = validate_marker_classification(window_text)
     except (TypeError, ValueError) as error:
         reason = str(error)
         if reason == "menu diagnostic layout marker is missing":
@@ -666,23 +722,47 @@ def observe_menu_scroll_marker_publication(
         )
         if missing_geometry is not None:
             partial_instance = int(missing_geometry.group(1))
-            expected_instance = (
-                int(expected_instance_id) if expected_instance_id is not None else None
-            )
             if expected_instance is None or expected_instance == partial_instance:
                 return {"state": "pending", "reason": reason}
+        if expected_instance is not None and not expected_published:
+            # The snapshot already proves this Dialog exists; its markers
+            # simply have not reached the stream yet.  That is pending
+            # publication, never ready, and the caller's unchanged deadline
+            # still fails closed if the exact instance never arrives.  An
+            # older session's truncated/mismatched history must not turn
+            # stream lag into a terminal classification error.
+            return {
+                "state": "pending",
+                "reason": "expected Dialog instance not yet published",
+            }
+        offset_before_layout = re.fullmatch(
+            r"menu diagnostic line \d+ MENU_SCROLL_OFFSET references unknown Dialog instance (-?\d+)",
+            reason,
+        )
+        if (
+            offset_before_layout is not None
+            and expected_instance is not None
+            and int(offset_before_layout.group(1)) == expected_instance
+            and "MENU_SCROLL_OPENING|instance=" + str(expected_instance) in window_text
+        ):
+            # ScrollView can report an offset while entrance layout is
+            # still settling, before the layout/geometry pair is logged.
+            return {"state": "pending", "reason": "offset published before layout"}
         raise
 
     active = diagnostics["active"]
     if active is None:
         return {"state": "pending", "reason": "no active Dialog layout publication"}
-    if expected_instance_id is not None:
-        expected_instance = int(expected_instance_id)
-        if active["instance"] != expected_instance:
-            raise ValueError(
-                "active Dialog instance mismatch "
-                + f"expected={expected_instance} actual={active['instance']}"
-            )
+    if expected_instance is not None and active["instance"] != expected_instance:
+        if not expected_published:
+            return {
+                "state": "pending",
+                "reason": "expected Dialog instance not yet published",
+            }
+        raise ValueError(
+            "active Dialog instance mismatch "
+            + f"expected={expected_instance} actual={active['instance']}"
+        )
     return {"state": "ready", "diagnostics": diagnostics}
 
 
@@ -1069,14 +1149,65 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     )
     assert current_after_stale_failure["state"] == "ready"
 
+    # Stream lag: the snapshot proves instance 42 exists, but no marker for
+    # it has reached the bounded stream yet.  That is pending (the caller's
+    # unchanged deadline still fails closed), never ready from instance 41.
+    lagging_publication = observe_menu_scroll_marker_publication(
+        "\n".join((layout, geometry, offset)), expected_instance_id=42
+    )
+    assert lagging_publication == {
+        "state": "pending",
+        "reason": "expected Dialog instance not yet published",
+    }
+
+    # Transition: the new opening is published while the old Dialog's
+    # dismissal is still in flight.  Scope to the new session: pending,
+    # not an active-instance mismatch against the old Dialog.
+    opening_42_line = "I/NQV-Menu: MENU_SCROLL_OPENING|instance=42"
+    transition_publication = observe_menu_scroll_marker_publication(
+        "\n".join((layout, geometry, offset, opening_42_line)),
+        expected_instance_id=42,
+    )
+    assert transition_publication["state"] == "pending"
+
+    # Bounded-buffer truncation: an older session fragment at the buffer
+    # head must not reject the complete current session behind it.
+    layout_42 = layout.replace("instance=41", "instance=42")
+    geometry_42 = geometry.replace("instance=41", "instance=42")
+    truncated_history_ready = observe_menu_scroll_marker_publication(
+        "\n".join((geometry, offset, opening_42_line, layout_42, geometry_42)),
+        expected_instance_id=42,
+    )
+    assert truncated_history_ready["state"] == "ready"
+    assert truncated_history_ready["diagnostics"]["active"]["instance"] == 42
+
+    # An offset can be reported while entrance layout is still settling,
+    # before the layout/geometry pair: pending, never ready.
+    offset_before_layout = observe_menu_scroll_marker_publication(
+        "\n".join((
+            opening_42_line,
+            "I/NQV-Menu: MENU_SCROLL_OFFSET|instance=42|from=0|to=10|maxScrollY=500",
+        )),
+        expected_instance_id=42,
+    )
+    assert offset_before_layout == {
+        "state": "pending", "reason": "offset published before layout",
+    }
+
+    # Negative: layout without verified placement for the exact expected
+    # session remains a terminal classification error, not pending.
+    layout_without_placement = "\n".join((
+        opening_42_line,
+        layout_42.splitlines()[-1],
+    ))
     try:
         observe_menu_scroll_marker_publication(
-            "\n".join((layout, geometry, offset)), expected_instance_id=42
+            layout_without_placement, expected_instance_id=42
         )
     except ValueError as error:
-        assert "expected=42 actual=41" in str(error)
+        assert "layout precedes verified Dialog window placement" in str(error)
     else:
-        raise AssertionError("publication reader accepted a different active Dialog instance")
+        raise AssertionError("layout without verified placement was accepted")
 
     if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 8:
         raise AssertionError("menu diagnostics must register exactly eight app-emitted prefixes")

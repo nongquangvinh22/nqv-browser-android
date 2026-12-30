@@ -7552,6 +7552,43 @@ def main() -> None:
             "menu scroll policy call binding contract is incomplete: "
             + repr(menu_scroll_binding_violations)
         )
+    # Diagnostic publication is scoped to the exact Dialog session: a
+    # bounded buffer's truncated older history, stream lag for the new
+    # instance, and an offset before layout are pending, never ready and
+    # never terminal classification errors.  Removing the window scope or
+    # either pending reason must be caught here.
+    menu_scroll_policy_text = MENU_SCROLL_POLICY.read_text(encoding="utf-8")
+
+    def publication_window_violations(candidate):
+        violations = []
+        if "def _menu_scroll_publication_window(" not in candidate:
+            violations.append("publication-window-helper")
+        if "window_text = _menu_scroll_publication_window(log_text, expected_instance)" not in candidate:
+            violations.append("publication-window-applied")
+        if '"expected Dialog instance not yet published"' not in candidate:
+            violations.append("stream-lag-pending")
+        if '"offset published before layout"' not in candidate:
+            violations.append("offset-before-layout-pending")
+        return tuple(violations)
+
+    if publication_window_violations(menu_scroll_policy_text):
+        raise AssertionError(
+            "menu diagnostic publication window contract is incomplete: "
+            + repr(publication_window_violations(menu_scroll_policy_text))
+        )
+    for anchor, violation in (
+        (
+            "window_text = _menu_scroll_publication_window(log_text, expected_instance)",
+            "publication-window-applied",
+        ),
+        ('"expected Dialog instance not yet published"', "stream-lag-pending"),
+        ('"offset published before layout"', "offset-before-layout-pending"),
+    ):
+        mutated_policy = menu_scroll_policy_text.replace(anchor, "window_text = log_text")
+        if violation not in publication_window_violations(mutated_policy):
+            raise AssertionError(
+                "Removing menu diagnostic publication scope escaped mutation: " + violation
+            )
     menu_signature = _function(menu_scroll_tree, "menu_scroll_signature_changed")
     menu_signature_parameters = [
         argument.arg for argument in menu_signature.args.posonlyargs + menu_signature.args.args
