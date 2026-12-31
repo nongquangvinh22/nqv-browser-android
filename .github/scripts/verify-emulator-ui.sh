@@ -381,6 +381,7 @@ from ui_observation_recovery import (
     menu_closed_attempt_phase_timeout,
     menu_closed_layout_slice_seconds,
     menu_closed_proof_reserve_seconds,
+    menu_closed_recovery_floor_seconds,
     menu_identity_poll_slice_seconds,
     MENU_NONOBSERVATION_COOLDOWN_SECONDS,
     MENU_NONOBSERVATION_GUARD_SECONDS,
@@ -6470,8 +6471,16 @@ def application_ui_tree_snapshot(
         # dispatch is the final sample, so its floor is the 2.20s
         # final-sample minimum, not the full 4.40s reserve. Claim
         # unspent keeps the reserve (the waiter claim requires it).
+        # #1601: a bounded menu recovery attempt is itself one of the
+        # still-required samples; its dispatch floor is the shared
+        # recovery floor (2.45s needed=2 / 2.20s needed=1 verified),
+        # not the full proof reserve it was sliced to preserve.
         floor = (
-            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+            menu_closed_recovery_floor_seconds(
+                menu_closed_samples_needed, previous_identity is not None,
+            )
+            if defer_start_stall_retry and menu_closed_samples_needed > 0
+            else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
             if final_sample and retry_count == 1
             else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
             if previous_identity is not None
@@ -6481,9 +6490,13 @@ def application_ui_tree_snapshot(
         # poll itself already waited for the Activity to resume, so a
         # spent-claim identity failure needs only the untouched floor,
         # not floor+cooldown double-charged (#1560 attempt3 terminal).
+        # Cooldown sleep is slack-only above the proof reserve, so
+        # charging floor+0.45 here double-charged it (#1601).
         required = (
             floor
-            if retry_count == 0 or transport_kind == "identity-not-consistent"
+            if retry_count == 0
+            or transport_kind == "identity-not-consistent"
+            or (defer_start_stall_retry and menu_closed_samples_needed > 0)
             else floor + 0.45
         )
         if (
@@ -7274,6 +7287,13 @@ def application_ui_tree_snapshot(
                 and menu_retry_state is not None
                 and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
             ),
+            recovery_floor_seconds=(
+                menu_closed_recovery_floor_seconds(
+                    menu_closed_samples_needed, warm_candidate,
+                )
+                if defer_start_stall_retry and menu_closed_samples_needed > 0
+                else None
+            ),
         )
         if defer_start_stall_retry:
             deferred_remaining = deadline - time.monotonic()
@@ -7281,7 +7301,13 @@ def application_ui_tree_snapshot(
                 retry_allowed
                 and warm_candidate
                 and previous_identity is not None
-                and deferred_remaining + 0.000001 >= APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                and deferred_remaining + 0.000001 >= (
+                    menu_closed_recovery_floor_seconds(
+                        menu_closed_samples_needed, True,
+                    )
+                    if menu_closed_samples_needed > 0
+                    else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                )
                 # warm_snapshot is the exact current readiness-identity verdict above.
                 # The waiter re-enters this function and re-resolves Activity/receiver
                 # readiness before it reserves the one fresh retry nonce.
@@ -7321,10 +7347,16 @@ def application_ui_tree_snapshot(
                 and _menu_fresh_nonce_retry_count(menu_retry_state) == 1
                 and deferred_remaining + 0.000001
                     >= (
-                        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
-                        if final_sample
-                        else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
-                    ) + 0.45
+                        menu_closed_recovery_floor_seconds(
+                            menu_closed_samples_needed, True,
+                        )
+                        if menu_closed_samples_needed > 0
+                        else (
+                            APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                            if final_sample
+                            else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                        ) + 0.45
+                    )
             ):
                 # Second consecutive proven stall: the one fresh-nonce claim
                 # is already spent, so make no new claim. Hand the waiter a
@@ -7618,7 +7650,11 @@ def application_ui_tree_snapshot(
             # claim/cooldown while the reserve still funds a redispatch;
             # owner-invalid/mismatch/write-failed stays terminal.
             progress_floor = (
-                proof_reserve_seconds
+                menu_closed_recovery_floor_seconds(
+                    menu_closed_samples_needed, warm_candidate,
+                )
+                if defer_start_stall_retry and menu_closed_samples_needed > 0
+                else proof_reserve_seconds
                 if proof_reserve_seconds > 0.0
                 else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                 if final_sample
@@ -20297,6 +20333,7 @@ def _menu_consume_fresh_nonce_retry(
 def _menu_hwui_stall_context_valid(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
     max_next_allowed_delay_seconds, final_sample_floor=False,
+    recovery_floor_seconds=None,
 ):
     """Prove a foreground HWUI start stall produced no observation.
 
@@ -20319,8 +20356,12 @@ def _menu_hwui_stall_context_valid(
         return False
     # #1565: proven closed sample1 + verified owner may fund the
     # recovery at the 2.20s final-sample floor; otherwise reserve.
+    # #1601: bounded menu-close recovery dispatches at the shared
+    # recovery floor, not the full proof reserve it preserves.
     stall_floor = (
-        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        float(recovery_floor_seconds)
+        if recovery_floor_seconds is not None
+        else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
         if final_sample_floor and previous_snapshot_root is not None
         else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
     )
@@ -20387,12 +20428,13 @@ def _menu_hwui_stall_context_valid(
         remaining,
         retry_count=0,
         final_sample_floor=final_sample_floor,
+        recovery_floor_seconds=recovery_floor_seconds,
     )
 
 
 def _menu_deferred_hwui_retry_context_allowed(
     error, previous_snapshot_root, seen_request_ids, remaining_seconds,
-    menu_retry_state, absolute_deadline,
+    menu_retry_state, absolute_deadline, recovery_floor_seconds=None,
 ):
     """Allow one fresh-nonce retry only for a verified HWUI start stall.
 
@@ -20419,6 +20461,7 @@ def _menu_deferred_hwui_retry_context_allowed(
             return False
     return _menu_hwui_stall_context_valid(
         error, previous_snapshot_root, seen_request_ids, remaining_seconds, 0.05,
+        recovery_floor_seconds=recovery_floor_seconds,
     )
 
 
@@ -21074,6 +21117,10 @@ def wait_for_menu_observation_until_decisive(
                     and _menu_consume_fresh_nonce_retry(
                         menu_retry_state, "dispatch-command", error.request_id,
                         seen_request_ids, retry_remaining, deadline,
+                        proof_reserve_seconds=menu_closed_recovery_floor_seconds(
+                            _closed_samples_still_needed(),
+                            last_verified_root is not None,
+                        ),
                     )
                 ):
                     retry_count = _menu_fresh_nonce_retry_count(menu_retry_state, deadline)
@@ -21123,13 +21170,22 @@ def wait_for_menu_observation_until_decisive(
             deferred_hwui_retry_remaining = None
             if error.code == "app_view_snapshot_start_stall_retry_deferred":
                 deferred_hwui_retry_remaining = deadline - time.monotonic()
+                hwui_recovery_floor = menu_closed_recovery_floor_seconds(
+                    _closed_samples_still_needed(),
+                    last_verified_root is not None,
+                )
                 deferred_hwui_granted = (
                     _menu_deferred_hwui_retry_context_allowed(
                         error, last_verified_root, seen_request_ids,
                         deferred_hwui_retry_remaining, menu_retry_state, deadline,
+                        recovery_floor_seconds=(
+                            hwui_recovery_floor
+                            if _closed_samples_still_needed() > 0 else None
+                        ),
                     ) and _menu_consume_fresh_nonce_retry(
                     menu_retry_state, "hwui-start-stall", error.request_id,
                     seen_request_ids, deferred_hwui_retry_remaining, deadline,
+                    proof_reserve_seconds=hwui_recovery_floor,
                     )
                 )
                 proven_nonobservation_recovery = deferred_hwui_granted
@@ -21156,6 +21212,12 @@ def wait_for_menu_observation_until_decisive(
                                 )
                             )
                         ),
+                        recovery_floor_seconds=(
+                            menu_closed_recovery_floor_seconds(
+                                _closed_samples_still_needed(), True,
+                            )
+                            if _closed_samples_still_needed() > 0 else None
+                        ),
                     )
                 )
             deferred_transport_granted = False
@@ -21178,17 +21240,28 @@ def wait_for_menu_observation_until_decisive(
                 )
                 if error.code == "warm_owner_identity_revalidation_failed":
                     transport_proof_reserve = APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                # #1601: claim/cooldown dispatch floor is the shared
+                # recovery floor; transport_proof_reserve still bounds
+                # quiescence sleep so it never spends the proof.
+                transport_recovery_floor = (
+                    APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+                    if error.code == "warm_owner_identity_revalidation_failed"
+                    else menu_closed_recovery_floor_seconds(
+                        _closed_samples_still_needed(),
+                        last_verified_root is not None,
+                    )
+                )
                 if _menu_fresh_nonce_retry_count(menu_retry_state, deadline) == 0:
                     deferred_transport_granted = (
                         _menu_deferred_dispatch_transport_retry_context_allowed(
                             error, last_verified_root, seen_request_ids,
                             deferred_transport_retry_remaining,
                             menu_retry_state, deadline,
-                            proof_reserve_seconds=transport_proof_reserve,
+                            proof_reserve_seconds=transport_recovery_floor,
                         ) and _menu_consume_fresh_nonce_retry(
                         menu_retry_state, "dispatch-transport", error.request_id,
                         seen_request_ids, deferred_transport_retry_remaining, deadline,
-                        proof_reserve_seconds=transport_proof_reserve,
+                        proof_reserve_seconds=transport_recovery_floor,
                         )
                     )
                     proven_nonobservation_recovery = deferred_transport_granted
@@ -21211,17 +21284,17 @@ def wait_for_menu_observation_until_decisive(
                         )
                     )
                     transport_floor = (
-                        transport_proof_reserve
-                        if transport_proof_reserve > 0.0
+                        transport_recovery_floor
+                        if transport_recovery_floor > 0.0
                         else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                         if final_sample_proven
                         else APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
                         if last_verified_root is not None
                         else APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
                     )
-                    # Identity failure already waited in the readiness
-                    # poll; only dispatch-involved transport failures
-                    # need the extra 0.45s cooldown above the floor.
+                    # #1601: cooldown sleep below is slack-only above
+                    # the proof reserve, so the gate must not also
+                    # charge floor+0.45s; margin only caps the sleep.
                     transport_cooldown_margin = (
                         0.0
                         if error.code in (
@@ -21233,12 +21306,12 @@ def wait_for_menu_observation_until_decisive(
                     )
                     deferred_transport_cooldown = (
                         deferred_transport_retry_remaining + 0.000001
-                            >= transport_floor + transport_cooldown_margin
+                            >= transport_floor
                         and _menu_dispatch_transport_context_valid(
                             error, last_verified_root, seen_request_ids,
                             deferred_transport_retry_remaining, 0.50,
                             final_sample_floor=final_sample_proven,
-                            proof_reserve_seconds=transport_proof_reserve,
+                            proof_reserve_seconds=transport_recovery_floor,
                         )
                     )
                     proven_nonobservation_recovery = deferred_transport_cooldown
@@ -21439,7 +21512,9 @@ def wait_for_menu_observation_until_decisive(
             # unknown/open sample still needs two. A next-allowed time
             # already past spends nothing, so dispatch at once instead
             # of terminally refusing below the reserve.
-            proof_retry_reserve = menu_closed_proof_reserve_seconds(
+            # #1601: generic cooldown re-dispatch floor is the shared
+            # recovery floor; sleep itself is bounded by next_allowed_at.
+            proof_retry_reserve = menu_closed_recovery_floor_seconds(
                 _closed_samples_still_needed(),
                 last_verified_root is not None,
             )

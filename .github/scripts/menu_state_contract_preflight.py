@@ -1423,6 +1423,12 @@ def contract(source: str) -> tuple[str, ...]:
         or source.count("_closed_samples_still_needed() == 2") < 1
         or source.count("two_sample_reserve =") < 1
         or "transport_proof_reserve = menu_closed_proof_reserve_seconds(" not in source
+        # #1601: recovery claim/cooldown dispatch floor is the shared
+        # recovery floor, never the full proof reserve (+cooldown).
+        or "transport_recovery_floor =" not in source
+        or source.count("proof_reserve_seconds=transport_recovery_floor") < 3
+        or "proof_reserve_seconds=transport_proof_reserve" in source
+        or ">= transport_floor + transport_cooldown_margin" in source
         or source.count("previous_snapshot_root=previous_root") < 4
     ):
         return ("menu-close-no-sample-recovery-not-bound",)
@@ -6851,6 +6857,15 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
             ),
             "menu-close-no-sample-recovery-not-bound",
             "partial-sample quiescence two-sample reserve removed",
+        ),
+        (
+            source.replace(
+                "proof_reserve_seconds=transport_recovery_floor",
+                "proof_reserve_seconds=transport_proof_reserve",
+                1,
+            ),
+            "menu-close-no-sample-recovery-not-bound",
+            "transport recovery floor reverted to proof reserve",
         ),
     ):
         if mutated == source or diagnostic not in contract(mutated):

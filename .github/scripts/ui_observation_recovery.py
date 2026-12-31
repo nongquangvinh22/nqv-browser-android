@@ -137,6 +137,47 @@ def menu_closed_proof_reserve_seconds(
     return APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
 
 
+def menu_closed_recovery_floor_seconds(
+    samples_needed: int,
+    previous_snapshot_verified: bool,
+) -> float:
+    """Floor for dispatching one recovery attempt after a non-observation.
+
+    #1601 (764): tabs-and-thumbnails, tap "Tab mới", one partial
+    unknown sample (sampleCount=1). The bounded attempt slice cut a
+    transport non-observation at its reserve boundary, leaving
+    exactly final-sample floor + poll + guard (2.45s), but every
+    recovery gate then demanded the full two-sample proof reserve
+    (4.60s) -- or reserve + 0.45s cooldown -- so the deferred
+    transport recovery was terminal even though a deadline-capped
+    recovery dispatch plus the final sample still fit. The proof
+    reserve funds two samples from scratch; a recovery attempt is
+    itself one of those samples, capped at the reserve-after
+    boundary, so its dispatch floor is the final sample it must
+    preserve after landing closed, plus poll and guard. Needed=1
+    is the final dispatch itself (2.20s, no cooldown double-charge:
+    cooldown sleep is slack-only above the reserve). Cold routes
+    keep the complete direct gate. Two closed samples, owner/nonce
+    revalidation and the original deadline are unchanged; below
+    this floor recovery still fails closed.
+    """
+    if type(samples_needed) is not int or samples_needed < 0 or samples_needed > 2:
+        raise ValueError("menu closed samples needed must be an integer from 0 to 2")
+    if type(previous_snapshot_verified) is not bool:
+        raise TypeError("menu closed recovery owner verification must be boolean")
+    if samples_needed == 0:
+        return 0.0
+    if not previous_snapshot_verified:
+        return APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+    if samples_needed == 1:
+        return APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+    return (
+        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
+        + MENU_CLOSED_PROOF_POLL_SECONDS
+        + MENU_NONOBSERVATION_GUARD_SECONDS
+    )
+
+
 def menu_closed_nonobservation_slice_seconds(
     remaining_seconds: float,
     samples_needed: int,
@@ -887,6 +928,7 @@ def app_view_snapshot_start_stall_retry_allowed(
     remaining_seconds: float,
     retry_count: int = 0,
     final_sample_floor: bool = False,
+    recovery_floor_seconds: float | None = None,
 ) -> bool:
     """Allow one fresh-nonce retry only for the measured foreground HWUI start stall."""
     remaining = float(remaining_seconds)
@@ -942,9 +984,20 @@ def app_view_snapshot_start_stall_retry_allowed(
         return False
     if progress.get("processInstanceId") != readiness.get("processInstanceId"):
         return False
+    if recovery_floor_seconds is not None and (
+        type(recovery_floor_seconds) is bool
+        or not math.isfinite(float(recovery_floor_seconds))
+        or float(recovery_floor_seconds) <= 0
+    ):
+        raise ValueError("HWUI recovery floor must be finite and positive")
     required_retry_budget = (
+        # #1601: bounded menu-close recovery dispatch floor; the
+        # generic watchdog+tail+result+dispatch sum (2.90s) terminally
+        # refused the 2.45s boundary recovery attempt.
+        float(recovery_floor_seconds)
+        if recovery_floor_seconds is not None
         # #1565: proven final sample + bounded cooldown.
-        APP_VIEW_FINAL_SAMPLE_MIN_SECONDS + 0.45
+        else APP_VIEW_FINAL_SAMPLE_MIN_SECONDS + 0.45
         if final_sample_floor
         else APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
         + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
@@ -3790,6 +3843,34 @@ def run_fixtures() -> int:
     assert ui_attempt_timeout(2.4, 10, 14.0) == 2.4
     assert ui_attempt_timeout(3.0, 1, 14.0) == 3.0
     assert ui_attempt_timeout(0.0, 1, 14.0) is None
+
+    # #1601 live timeline: one partial unknown sample, needed=2,
+    # verified owner. Attempt slice at the 4.60s proof reserve cuts a
+    # transport non-observation leaving 2.45s; recovery must dispatch
+    # there (floor 2.45), not terminally demand 4.60/5.05s. Boundary
+    # sweep just above/at/below each floor; needed=1 is the final
+    # dispatch floor with no cooldown double-charge; cold keeps 5.50s.
+    assert abs(menu_closed_proof_reserve_seconds(2, True) - 4.60) < 0.001
+    assert abs(menu_closed_recovery_floor_seconds(2, True) - 2.45) < 0.001
+    live1601_slice = menu_closed_nonobservation_slice_seconds(4.60, 2, True)
+    assert live1601_slice is not None
+    assert abs((4.60 - live1601_slice) - menu_closed_recovery_floor_seconds(2, True)) < 0.001
+    for remaining, eligible in ((2.451, True), (2.45, True), (2.449, False)):
+        assert (remaining >= menu_closed_recovery_floor_seconds(2, True)) is eligible
+    assert abs(menu_closed_recovery_floor_seconds(1, True) - 2.20) < 0.001
+    for remaining, eligible in ((2.201, True), (2.20, True), (2.199, False)):
+        assert (remaining >= menu_closed_recovery_floor_seconds(1, True)) is eligible
+    assert abs(menu_closed_recovery_floor_seconds(2, False) - 5.50) < 0.001
+    assert abs(menu_closed_recovery_floor_seconds(1, False) - 5.50) < 0.001
+    assert menu_closed_recovery_floor_seconds(0, True) == 0.0
+    for invalid_floor in ((3, True), (-1, True), (2.0, True), (2, 1)):
+        try:
+            menu_closed_recovery_floor_seconds(*invalid_floor)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"invalid recovery floor accepted: {invalid_floor!r}")
+    print("[fixtures][menu-recovery-floor] PASS live1601 boundary 2.45 recovery; needed1 2.20; cold 5.50; below-floor fail-closed", flush=True)
 
     # #1600 live timeline: a 35-attempt caller poll inside a 390.2s phase
     # whose heartbeat stayed fresh (age 0). Unbounded, each ui_tree() could
