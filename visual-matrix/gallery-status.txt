@@ -1,0 +1,5 @@
+NOT PASSED
+Total=9/32
+Light=8/16
+Dark=0/16
+Missing=24 Unexpected=1 Invalid=0
