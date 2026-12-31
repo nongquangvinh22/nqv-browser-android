@@ -382,6 +382,7 @@ from ui_observation_recovery import (
     menu_closed_layout_slice_seconds,
     menu_closed_proof_reserve_seconds,
     menu_closed_recovery_floor_seconds,
+    menu_observation_proof_samples_needed,
     menu_identity_poll_slice_seconds,
     MENU_NONOBSERVATION_COOLDOWN_SECONDS,
     MENU_NONOBSERVATION_GUARD_SECONDS,
@@ -1028,7 +1029,7 @@ def record_ui_observation_progress(reason):
     print("[acceptance][ui-observation-progress] " + detail, flush=True)
 
 
-def reserve_ui_observation_budget(operation):
+def reserve_ui_observation_budget(operation, caller_deadline=None):
     """Select a complete UIAutomator cycle or a fresh app-owned snapshot per operation."""
     global active_section_deadline, active_section_observation_grace_used
     global active_section_observation_grace_progress_count, active_section_observation_grace_grants
@@ -1064,9 +1065,18 @@ def reserve_ui_observation_budget(operation):
     # assertion. The current target may spend its own slot; unrelated snapshots
     # must not eat the future chain reserve.
     route_budget_remaining = max(0.0, remaining - chain_reserved_seconds)
+    if caller_deadline is not None:
+        # #1602: a caller slice must choose its route from its own
+        # remaining budget. Section grace may not extend the caller
+        # deadline, and a route that cannot complete in the slice is
+        # unavailable for this attempt (the caller poll retries).
+        route_budget_remaining = min(
+            route_budget_remaining,
+            max(0.0, caller_deadline - time.monotonic()),
+        )
     route, extension = ui_observation_plan(
         route_budget_remaining,
-        grace_available=progress_grace_available,
+        grace_available=progress_grace_available and caller_deadline is None,
     )
     if route == "uiautomator":
         return route
@@ -1587,6 +1597,7 @@ def require_text(needle, attempts=8):
     backoffs = (0.20, 0.35, 0.50, 0.75, 0.80)
     attempt = 0
     visible = ""
+    last_observation_error = ""
     while time.monotonic() < deadline and attempt < attempts:
         check_acceptance_deadline("require-text:" + needle)
         # #1600: slice this poll's own deadline across remaining attempts;
@@ -1596,7 +1607,14 @@ def require_text(needle, attempts=8):
         )
         if slice_seconds is None:
             break
-        visible = ui_text(total_budget_seconds=slice_seconds)
+        try:
+            visible = ui_text(total_budget_seconds=slice_seconds)
+        except UiObservationUnavailableError as observation_error:
+            # #1602: one unavailable slice is a non-observation, not
+            # proof the text is absent. Retry inside the same caller
+            # deadline/attempts; exhaustion still fails closed below.
+            last_observation_error = repr(observation_error)
+            visible = ""
         if needle.casefold() in visible.casefold():
             return visible
         remaining = deadline - time.monotonic()
@@ -1606,6 +1624,7 @@ def require_text(needle, attempts=8):
     raise AssertionError(
         "TIMEOUT_APP: expected UI text not found within original bounded poll budget: "
         + needle + "; lastObserved=" + visible[-2200:]
+        + "; lastObservationError=" + last_observation_error[-1200:]
     )
 
 
@@ -10677,7 +10696,9 @@ def _test_ui_observation_budget_1071():
     if "exact-menu-layout-publication-gate" not in ui_tree_layout_gate_violations(removed_ui_tree_gate):
         raise AssertionError("Removing the ui_tree layout publication gate escaped its source-bound mutation")
 
-    route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
+    route_member = member(source, "    observation_route = (\n        reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
+    if "caller_deadline=caller_deadline" not in route_member:
+        raise AssertionError("Caller-sliced ui_tree route must reserve from the caller deadline")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
     focus_member = member(source, "def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
@@ -11177,7 +11198,12 @@ def _test_ui_observation_budget_1071():
             and node.func.id == "ui_observation_plan"
             for keyword in node.keywords if keyword.arg == "grace_available"
         ]
-        if len(gates) != 1 or not isinstance(gates[0], ast.Name) or gates[0].id != "progress_grace_available":
+        expected_grace_gate = ast.parse(
+            "progress_grace_available and caller_deadline is None", mode="eval",
+        ).body
+        if len(gates) != 1 or ast.dump(
+            gates[0], include_attributes=False,
+        ) != ast.dump(expected_grace_gate, include_attributes=False):
             raise AssertionError("section grace must route only through the progress-evidence gate")
         consumed = [
             node for node in ast.walk(tree)
@@ -19214,7 +19240,12 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
     if observation_chain_item is not None:
         observation_operation += ":chain-target:" + str(observation_chain_item)
     # Keep the section allocator lazy: menu transitions must not consume section grace.
-    observation_route = reserve_ui_observation_budget(observation_operation) if observation_deadline is None else "app-view"
+    observation_route = (
+        reserve_ui_observation_budget(
+            observation_operation, caller_deadline=caller_deadline,
+        )
+        if observation_deadline is None else "app-view"
+    )
     transition_remaining = None
     if observation_deadline is not None:
         # A menu transition owns a stricter deadline than its enclosing acceptance
@@ -19917,8 +19948,16 @@ def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-vide
 
 def locate(needle, attempts=8):
     last_root = None
+    last_observation_error = ""
     for _ in range(attempts):
-        root = ui_tree()
+        try:
+            root = ui_tree()
+        except UiObservationUnavailableError as observation_error:
+            # #1602: unavailable is a non-observation; use the next
+            # bounded attempt instead of failing before the caller poll ends.
+            last_observation_error = repr(observation_error)
+            time.sleep(0.6)
+            continue
         last_root = root
         if dismiss_video_toolbar_guide_if_present(
             root=root, timeout=0.0, origin="generic-control-lookup:" + needle
@@ -19969,13 +20008,22 @@ def locate(needle, attempts=8):
         evidence = screenshot_name + ", " + xml_name + ", " + text_name
     except Exception as evidence_error:
         evidence = "capture failed: " + repr(evidence_error)
-    raise RuntimeError("UI element not found: " + needle + "; last UI evidence: " + evidence)
+    raise RuntimeError(
+        "UI element not found: " + needle + "; last UI evidence: " + evidence
+        + "; lastObservationError=" + last_observation_error[-1200:]
+    )
 
 def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     """Resolve a native control from fresh accessibility bounds, restoring only when app log says hidden."""
     root = None
+    last_observation_error = ""
     for _ in range(attempts):
-        root = ui_tree()
+        try:
+            root = ui_tree()
+        except UiObservationUnavailableError as observation_error:
+            last_observation_error = repr(observation_error)
+            time.sleep(0.2)
+            continue
         if dismiss_video_toolbar_guide_if_present(
             root=root, timeout=0.0, origin="native-toolbar:" + needle
         ):
@@ -19993,7 +20041,7 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     if runtime_state.get("chromeVisible") is True:
         capture("native-toolbar-target-missing.png")
         matching_nodes = []
-        for node in root.iter("node"):
+        for node in (root.iter("node") if root is not None else ()):
             content = node.attrib.get("content-desc", "").strip()
             text_value = node.attrib.get("text", "").strip()
             if needle.casefold() not in (content + " " + text_value).casefold():
@@ -20017,13 +20065,18 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
             "Matching accessibility nodes and filter diagnostics:\\n" +
             json.dumps(matching_nodes, ensure_ascii=False, indent=2) +
             "\\n\\nRuntime snapshot:\\n" + json.dumps(runtime_state, ensure_ascii=False, indent=2) +
-            "\\n\\nVisible accessibility text:\\n" + ui_text(root) +
-            "\\n\\nAccessibility XML:\\n" + ET.tostring(root, encoding="unicode"),
+            "\\n\\nVisible accessibility text:\\n"
+            + (ui_text(root) if root is not None else "") +
+            "\\n\\nAccessibility XML:\\n"
+            + (ET.tostring(root, encoding="unicode") if root is not None else "") +
+            "\\nLast observation error: " + last_observation_error,
             encoding="utf-8"
         )
         raise RuntimeError(
             f"Native toolbar target {needle!r} is absent while the live Activity reports " +
-            "chromeVisible=true. Refusing a coordinate fallback. UI=" + ui_text(root)[-1800:]
+            "chromeVisible=true. Refusing a coordinate fallback. UI="
+            + (ui_text(root)[-1800:] if root is not None else "")
+            + "; lastObservationError=" + last_observation_error[-1200:]
         )
 
     print(
@@ -20043,18 +20096,28 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
 
     # Fresh accessibility snapshot after animation; never reuse stale coordinates.
     for _ in range(attempts):
-        root = ui_tree()
+        try:
+            root = ui_tree()
+        except UiObservationUnavailableError as observation_error:
+            last_observation_error = repr(observation_error)
+            time.sleep(0.2)
+            continue
         point = visible_accessibility_center(root, needle)
         if point is not None:
             return point
         time.sleep(0.2)
     capture(prefix + "-control-disappeared.png")
     (out / (prefix + "-control-disappeared.txt")).write_text(
-        f"Native target={needle!r} disappeared after reveal.\\n" + ui_text(root) +
-        "\\n\\nChrome log:\\n" + adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False),
+        f"Native target={needle!r} disappeared after reveal.\\n"
+        + (ui_text(root) if root is not None else "")
+        + "\\nLast observation error: " + last_observation_error
+        + "\\n\\nChrome log:\\n" + adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False),
         encoding="utf-8"
     )
-    raise RuntimeError(f"Native toolbar target {needle!r} disappeared after reveal.")
+    raise RuntimeError(
+        f"Native toolbar target {needle!r} disappeared after reveal."
+        + "; lastObservationError=" + last_observation_error[-1200:]
+    )
 
 
 # Menu and destination navigation is a state machine, not a blind toggle.
@@ -20769,20 +20832,20 @@ def wait_for_menu_observation_until_decisive(
         last_state = "unknown"
         stable_state = "unknown"
 
-    def _closed_samples_still_needed():
+    def _proof_samples_still_needed():
         # #1581: a partial (title-only/unknown) or still-open sample resets
         # the closed streak, so the proof still needs two closed samples;
         # only a trailing proven closed sample needs one more.
-        if expected_state not in (None, "closed"):
-            return 0
-        if last_state != "closed":
-            return 2
+        # #1602: expected-open needs one decisive sample, not zero, so
+        # its first attempt is sliced and recovery funded like needed=1.
         streak = 0
         for sample in reversed(samples):
             if sample.get("rawState") != "closed":
                 break
             streak += 1
-        return max(0, 2 - streak)
+        return menu_observation_proof_samples_needed(
+            expected_state, last_state, min(streak, 2),
+        )
 
     # Entry with initial_root=None (scroll/ensure/wait routes) must still have a
     # bound remaining budget before the first loop check; never read it unbound.
@@ -20994,7 +21057,7 @@ def wait_for_menu_observation_until_decisive(
             # the remaining budget is the reserve itself, poll only the
             # slack above it (possibly zero) and dispatch at once.
             poll_reserve = menu_closed_proof_reserve_seconds(
-                _closed_samples_still_needed(),
+                _proof_samples_still_needed(),
                 last_verified_root is not None,
             )
             poll_seconds = min(
@@ -21053,6 +21116,22 @@ def wait_for_menu_observation_until_decisive(
                     and expected_state in (None, "closed")
                     and last_verified_root is not None
                 )
+                # #1602: expected-open recovery is the one decisive
+                # sample. After a non-open sample, a spent claim, or
+                # when only the final floor remains, fund it at that
+                # floor instead of refusing pre-dispatch at 4.20s.
+                recovery_dispatch_open_sample = (
+                    expected_state == "open"
+                    and last_verified_root is not None
+                    and (
+                        (len(samples) >= 1 and last_state != "open")
+                        or _menu_fresh_nonce_retry_count(
+                            menu_retry_state, deadline,
+                        ) == 1
+                        or deadline - time.monotonic()
+                            < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
+                    )
+                )
                 final_sample_dispatch = (
                     (
                         len(samples) == 1
@@ -21062,6 +21141,7 @@ def wait_for_menu_observation_until_decisive(
                     )
                     or recovery_dispatch_no_sample
                     or recovery_dispatch_partial_sample
+                    or recovery_dispatch_open_sample
                     or owner_transition_recovery
                 )
                 root = ui_tree(
@@ -21072,7 +21152,7 @@ def wait_for_menu_observation_until_decisive(
                     defer_start_stall_retry=observation_deadline is not None,
                     menu_retry_state=menu_retry_state,
                     final_sample_dispatch=final_sample_dispatch,
-                    menu_closed_samples_needed=_closed_samples_still_needed(),
+                    menu_closed_samples_needed=_proof_samples_still_needed(),
                 )
             attempt_completed_at = time.monotonic()
             if root.attrib.get("source") == "app-native-view-plus-webview-dom":
@@ -21118,7 +21198,7 @@ def wait_for_menu_observation_until_decisive(
                         menu_retry_state, "dispatch-command", error.request_id,
                         seen_request_ids, retry_remaining, deadline,
                         proof_reserve_seconds=menu_closed_recovery_floor_seconds(
-                            _closed_samples_still_needed(),
+                            _proof_samples_still_needed(),
                             last_verified_root is not None,
                         ),
                     )
@@ -21171,7 +21251,7 @@ def wait_for_menu_observation_until_decisive(
             if error.code == "app_view_snapshot_start_stall_retry_deferred":
                 deferred_hwui_retry_remaining = deadline - time.monotonic()
                 hwui_recovery_floor = menu_closed_recovery_floor_seconds(
-                    _closed_samples_still_needed(),
+                    _proof_samples_still_needed(),
                     last_verified_root is not None,
                 )
                 deferred_hwui_granted = (
@@ -21180,7 +21260,7 @@ def wait_for_menu_observation_until_decisive(
                         deferred_hwui_retry_remaining, menu_retry_state, deadline,
                         recovery_floor_seconds=(
                             hwui_recovery_floor
-                            if _closed_samples_still_needed() > 0 else None
+                            if _proof_samples_still_needed() > 0 else None
                         ),
                     ) and _menu_consume_fresh_nonce_retry(
                     menu_retry_state, "hwui-start-stall", error.request_id,
@@ -21214,9 +21294,9 @@ def wait_for_menu_observation_until_decisive(
                         ),
                         recovery_floor_seconds=(
                             menu_closed_recovery_floor_seconds(
-                                _closed_samples_still_needed(), True,
+                                _proof_samples_still_needed(), True,
                             )
-                            if _closed_samples_still_needed() > 0 else None
+                            if _proof_samples_still_needed() > 0 else None
                         ),
                     )
                 )
@@ -21235,7 +21315,7 @@ def wait_for_menu_observation_until_decisive(
             ):
                 deferred_transport_retry_remaining = deadline - time.monotonic()
                 transport_proof_reserve = menu_closed_proof_reserve_seconds(
-                    _closed_samples_still_needed(),
+                    _proof_samples_still_needed(),
                     last_verified_root is not None,
                 )
                 if error.code == "warm_owner_identity_revalidation_failed":
@@ -21247,7 +21327,7 @@ def wait_for_menu_observation_until_decisive(
                     APP_VIEW_FINAL_SAMPLE_MIN_SECONDS
                     if error.code == "warm_owner_identity_revalidation_failed"
                     else menu_closed_recovery_floor_seconds(
-                        _closed_samples_still_needed(),
+                        _proof_samples_still_needed(),
                         last_verified_root is not None,
                     )
                 )
@@ -21347,7 +21427,7 @@ def wait_for_menu_observation_until_decisive(
                             retry_remaining - APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS - 0.45,
                         ),
                     )
-                    if _closed_samples_still_needed() == 2:
+                    if _proof_samples_still_needed() == 2:
                         # Cold stall (#1555): the retry dispatch is the
                         # complete cold route, so quiescence may only spend
                         # slack above its 5.50s floor plus the same margin.
@@ -21445,7 +21525,7 @@ def wait_for_menu_observation_until_decisive(
                             transport_quiescence_seconds, 0.45,
                         )
                         if (
-                            _closed_samples_still_needed() == 1
+                            _proof_samples_still_needed() == 1
                             and last_verified_root is not None
                             and retry_remaining
                                 < APP_VIEW_WARM_SNAPSHOT_REQUIRED_SECONDS
@@ -21515,7 +21595,7 @@ def wait_for_menu_observation_until_decisive(
             # #1601: generic cooldown re-dispatch floor is the shared
             # recovery floor; sleep itself is bounded by next_allowed_at.
             proof_retry_reserve = menu_closed_recovery_floor_seconds(
-                _closed_samples_still_needed(),
+                _proof_samples_still_needed(),
                 last_verified_root is not None,
             )
             retry_reserve = (
@@ -22487,16 +22567,16 @@ def _test_menu_deferred_hwui_retry_fixtures():
     if broken_ui_tree_forward == embedded_program or shared_menu_retry_state_contract(broken_ui_tree_forward):
         raise AssertionError("dropping the shared retry state before app-view escaped its AST mutation")
     broken_samples_needed_forward = embedded_program.replace(
-        "menu_closed_samples_needed=_closed_samples_still_needed(),",
+        "menu_closed_samples_needed=_proof_samples_still_needed(),",
         "menu_closed_samples_needed=0,",
         1,
     )
     if (
         broken_samples_needed_forward == embedded_program
         or broken_samples_needed_forward.count(
-            "menu_closed_samples_needed=_closed_samples_still_needed(),"
+            "menu_closed_samples_needed=_proof_samples_still_needed(),"
         ) >= embedded_program.count(
-            "menu_closed_samples_needed=_closed_samples_still_needed(),"
+            "menu_closed_samples_needed=_proof_samples_still_needed(),"
         )
     ):
         raise AssertionError("dropping menu closed samples-needed forwarding escaped mutation")
@@ -26746,13 +26826,21 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
     # tab-card descriptions actually change.
     poll_deadline = time.monotonic() + attempts * UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS
     last_descriptions = None
+    last_observation_error = ""
     for attempt_index in range(attempts):
         slice_seconds = caller_bounded_observation_seconds(
             poll_deadline - time.monotonic(), attempts - attempt_index
         )
         if slice_seconds is None:
             break
-        root = ui_tree(total_budget_seconds=slice_seconds)
+        try:
+            root = ui_tree(total_budget_seconds=slice_seconds)
+        except UiObservationUnavailableError as observation_error:
+            # #1602: retry a non-observation inside the caller poll;
+            # only deadline/attempt exhaustion fails closed.
+            last_observation_error = repr(observation_error)
+            time.sleep(min(0.6, max(0.0, poll_deadline - time.monotonic())))
+            continue
         last_text = ui_text(root)
         descriptions = tuple(sorted(
             node.attrib.get("content-desc", "")
@@ -26786,7 +26874,8 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
     raise AssertionError(
         "WebView tab title did not expose expected fixture state " + repr(markers) +
         "; fixture/adblock/webview log=" + fixture_log[-5000:] +
-        "; visible UI=" + last_text[-1800:]
+        "; visible UI=" + last_text[-1800:] +
+        "; lastObservationError=" + last_observation_error[-1200:]
     )
 
 def locate_start_page_search(root=None):

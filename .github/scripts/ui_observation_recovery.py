@@ -108,6 +108,37 @@ MENU_NONOBSERVATION_COOLDOWN_SECONDS = 0.45
 MENU_NONOBSERVATION_GUARD_SECONDS = 0.05
 
 
+def menu_observation_proof_samples_needed(
+    expected_state: str | None,
+    last_state: str,
+    closed_streak: int = 0,
+) -> int:
+    """Samples still required to prove the waiter's decisive state.
+
+    #1602: theme-toggle/tab-grid scroll waits expect ``open``, but the
+    waiter reported zero closed samples needed, so no proof reserve
+    bounded the first attempt and every recovery gate fell back to
+    the full warm reserve. A slow first non-observation could thus
+    make recovery mathematically impossible before the caller
+    deadline even though one open sample is decisive. Expected-open
+    therefore needs one proof sample until it lands; expected-closed
+    (and the conservative either-state waiter, where closed needs
+    two) keeps the two-closed-sample proof. Owner/nonce checks and
+    the original deadline are unchanged.
+    """
+    if expected_state not in (None, "open", "closed"):
+        raise ValueError("menu expected state must be open, closed, or None")
+    if last_state not in ("open", "closed", "unknown"):
+        raise ValueError("menu last state must be open, closed, or unknown")
+    if type(closed_streak) is not int or closed_streak < 0 or closed_streak > 2:
+        raise ValueError("menu closed streak must be an integer from 0 to 2")
+    if expected_state == "open":
+        return 0 if last_state == "open" else 1
+    if last_state != "closed":
+        return 2
+    return max(0, 2 - closed_streak)
+
+
 def menu_closed_proof_reserve_seconds(
     samples_needed: int,
     previous_snapshot_verified: bool,
@@ -3871,6 +3902,52 @@ def run_fixtures() -> int:
         else:
             raise AssertionError(f"invalid recovery floor accepted: {invalid_floor!r}")
     print("[fixtures][menu-recovery-floor] PASS live1601 boundary 2.45 recovery; needed1 2.20; cold 5.50; below-floor fail-closed", flush=True)
+
+    # #1602 live shape: expected-open (theme/tab-grid scroll) reported
+    # zero proof samples, so the first attempt was uncapped and the
+    # recovery gate demanded the full warm reserve before the caller
+    # deadline. One decisive open sample must reserve/fund recovery
+    # exactly like needed=1; closed/either-state keeps needed=2 until
+    # the closed streak lands. Sweep every state cell and the slice
+    # boundary above/at/below the preserved reserve.
+    assert menu_observation_proof_samples_needed("open", "unknown") == 1
+    assert menu_observation_proof_samples_needed("open", "closed", 2) == 1
+    assert menu_observation_proof_samples_needed("open", "open") == 0
+    assert menu_observation_proof_samples_needed("closed", "unknown") == 2
+    assert menu_observation_proof_samples_needed(None, "open") == 2
+    assert menu_observation_proof_samples_needed("closed", "closed", 1) == 1
+    assert menu_observation_proof_samples_needed("closed", "closed", 2) == 0
+    live1602_needed = menu_observation_proof_samples_needed("open", "unknown")
+    assert abs(menu_closed_proof_reserve_seconds(live1602_needed, True) - 2.20) < 0.001
+    assert abs(menu_closed_recovery_floor_seconds(live1602_needed, True) - 2.20) < 0.001
+    live1602_slice = menu_closed_nonobservation_slice_seconds(
+        8.0, live1602_needed, True,
+    )
+    assert live1602_slice is not None
+    assert abs(live1602_slice - 5.30) < 0.001
+    assert 8.0 - live1602_slice >= menu_closed_recovery_floor_seconds(
+        live1602_needed, True,
+    )
+    cold1602_slice = menu_closed_nonobservation_slice_seconds(
+        8.0, live1602_needed, False,
+    )
+    assert cold1602_slice is not None
+    assert abs(cold1602_slice - 2.00) < 0.001
+    assert 8.0 - cold1602_slice >= menu_closed_recovery_floor_seconds(
+        live1602_needed, False,
+    )
+    for invalid_proof in (
+        ("sideways", "unknown", 0), ("open", "sideways", 0),
+        ("open", "unknown", -1), ("open", "unknown", 3),
+        ("open", "unknown", 1.0),
+    ):
+        try:
+            menu_observation_proof_samples_needed(*invalid_proof)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"invalid proof state accepted: {invalid_proof!r}")
+    print("[fixtures][menu-open-proof] PASS live1602 expected-open needed1 reserve2.20 slice5.30 cold5.50; invalid fail-closed", flush=True)
 
     # #1600 live timeline: a 35-attempt caller poll inside a 390.2s phase
     # whose heartbeat stayed fresh (age 0). Unbounded, each ui_tree() could

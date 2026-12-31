@@ -457,7 +457,7 @@ def contract(source: str) -> tuple[str, ...]:
         "defer_start_stall_retry=observation_deadline is not None, "
         "menu_retry_state=menu_retry_state, "
         "final_sample_dispatch=final_sample_dispatch, "
-        "menu_closed_samples_needed=_closed_samples_still_needed())",
+        "menu_closed_samples_needed=_proof_samples_still_needed())",
         mode="eval",
     ).body
     observer_route_shape_valid = (
@@ -912,6 +912,11 @@ def contract(source: str) -> tuple[str, ...]:
             != ast.dump(expected_route_test, include_attributes=False)
         or not isinstance(route_assignments[0].value.body, ast.Call)
         or not named(route_assignments[0].value.body.func, "reserve_ui_observation_budget")
+        or not any(
+            keyword.arg == "caller_deadline"
+            and named(keyword.value, "caller_deadline")
+            for keyword in route_assignments[0].value.body.keywords
+        )
         or not isinstance(route_assignments[0].value.orelse, ast.Constant)
         or route_assignments[0].value.orelse.value != "app-view"
     ):
@@ -1420,7 +1425,7 @@ def contract(source: str) -> tuple[str, ...]:
     if (
         "recovery_dispatch_no_sample =" not in source
         or "recovery_dispatch_partial_sample =" not in source
-        or source.count("_closed_samples_still_needed() == 2") < 1
+        or source.count("_proof_samples_still_needed() == 2") < 1
         or source.count("two_sample_reserve =") < 1
         or "transport_proof_reserve = menu_closed_proof_reserve_seconds(" not in source
         # #1601: recovery claim/cooldown dispatch floor is the shared
@@ -2225,6 +2230,21 @@ def contract(source: str) -> tuple[str, ...]:
         or retry_reserve_assignments[0].lineno >= required_reserve_guards[0].lineno
     ):
         return ("menu-confirmation-terminal-error-must-break-poller",)
+    # #1602 checks stay after the specialised AST validations above so
+    # existing mutations keep their exact rejection codes.
+    for required_text in (
+        "menu_observation_proof_samples_needed(",
+        "expected_state, last_state, min(streak, 2)",
+        "recovery_dispatch_open_sample",
+    ):
+        if required_text not in source:
+            return ("menu-open-proof-contract-missing:" + required_text,)
+    if source.count(
+        "except UiObservationUnavailableError as observation_error:"
+    ) < 5:
+        return ("caller-poll-unavailable-retry-contract-missing",)
+    if source.count("recovery_dispatch_open_sample") < 2:
+        return ("menu-open-recovery-dispatch-contract-missing",)
     return ()
 
 
@@ -2462,7 +2482,7 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "time.sleep(transport_quiescence_seconds)",
         "transport_cooldown_margin = (",
         "final_sample_floor=final_sample_proven,",
-        "menu_closed_samples_needed=_closed_samples_still_needed(),",
+        "menu_closed_samples_needed=_proof_samples_still_needed(),",
         '"snapshot_marker_window_unavailable"',
         '"snapshot_hierarchy_read_unavailable"',
         '"snapshot_progress_budget_unavailable"',
@@ -2759,7 +2779,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "samples-needed-forwarding-removed",
-            "                    menu_closed_samples_needed=_closed_samples_still_needed(),",
+            "                    menu_closed_samples_needed=_proof_samples_still_needed(),",
             "                    menu_closed_samples_needed=0,",
             "menu-proven-nonobservation-streak-preservation-missing",
         ),
@@ -6851,7 +6871,7 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         ),
         (
             source.replace(
-                "_closed_samples_still_needed() == 2",
+                "_proof_samples_still_needed() == 2",
                 "not samples",
                 1,
             ),
