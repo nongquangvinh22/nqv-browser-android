@@ -30,6 +30,8 @@ from ui_observation_recovery import (
     app_view_snapshot_progress_timeout,
     menu_destination_attempt_budget,
     menu_destination_retry_floor_seconds,
+    menu_closed_proof_reserve_seconds,
+    menu_closed_recovery_floor_seconds,
 )
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
@@ -323,6 +325,59 @@ def contract(source: str) -> tuple[str, ...]:
             return ("menu-observation-deadline-section-branch-hijack",)
     if guarded_section_branches != 2:
         return ("menu-observation-deadline-section-branch-hijack",)
+    # #1604: after tapping "Thêm dấu trang" the menu-close attempt hit
+    # its reserve boundary in the owner-metadata read; the plain
+    # BoundedAdbCommandTimeout lost its code at the ui_tree wrapper
+    # (app_view_snapshot_terminal, terminal) and killed the waiter with
+    # the two-sample reserve intact. Every app-view exit must be a
+    # verified tree, a typed recoverable non-observation, or a typed
+    # hard terminal -- never a plain RuntimeError. The one allowed
+    # plain raise is the progress cat, caught by the progress poll.
+    app_view_snapshot = defs.get("application_ui_tree_snapshot")
+    if app_view_snapshot is None:
+        return ("app-view-snapshot-untyped-terminal-exit",)
+    plain_runtime_raises = [
+        node for node in ast.walk(app_view_snapshot)
+        if isinstance(node, ast.Raise)
+        and isinstance(node.exc, ast.Call)
+        and named(node.exc.func, "RuntimeError")
+    ]
+    if len(plain_runtime_raises) != 1 or "ui-tree-progress-read-returncode" not in ast.dump(
+        plain_runtime_raises[0]
+    ):
+        return ("app-view-snapshot-untyped-terminal-exit",)
+    metadata_typed_handlers = 0
+    for node in ast.walk(app_view_snapshot):
+        if not isinstance(node, ast.Try):
+            continue
+        if not any(
+            isinstance(item, ast.Call)
+            and named(item.func, "_read_app_view_snapshot_metadata_with_retry")
+            for statement in node.body for item in ast.walk(statement)
+        ):
+            continue
+        for handler in node.handlers:
+            handler_dump = ast.dump(handler)
+            if (
+                "BoundedAdbCommandTimeout" in handler_dump
+                and "_nonobservation_error" in handler_dump
+                and "snapshot_hierarchy_read_unavailable" in handler_dump
+                and "hierarchy-read" in handler_dump
+            ):
+                metadata_typed_handlers += 1
+    if metadata_typed_handlers != 1:
+        return ("app-view-snapshot-untyped-terminal-exit",)
+    app_view_dump = ast.dump(app_view_snapshot)
+    for typed_code in (
+        "snapshot_hierarchy_write_failed",
+        "snapshot_metadata_owner_mismatch",
+        "snapshot_request_id_invalid",
+        "snapshot_previous_owner_evidence_invalid",
+        "snapshot_retry_budget_unavailable",
+        "snapshot_dispatch_rejected",
+    ):
+        if typed_code not in app_view_dump:
+            return ("app-view-snapshot-untyped-terminal-exit",)
     wait_signature = [
         argument.arg for argument in list(observer.args.posonlyargs) + list(observer.args.args)
     ]
@@ -721,7 +776,7 @@ def contract(source: str) -> tuple[str, ...]:
         and any(
             isinstance(statement, ast.Raise)
             and isinstance(statement.exc, ast.Call)
-            and named(statement.exc.func, "RuntimeError")
+            and named(statement.exc.func, "UiObservationUnavailableError")
             and any(
                 isinstance(argument, ast.Constant)
                 and isinstance(argument.value, str)
@@ -4511,6 +4566,63 @@ def run_embedded_mutation_fixtures(source: str) -> int:
     print(
         "[preflight][menu-section-branch-guard] PASS visual+youtube "
         "observation_deadline guard mutations=2/2",
+        flush=True,
+    )
+
+    # #1604 live timeline: tap "Thêm dấu trang", menu-close needed=2
+    # verified owner; the attempt slice preserves the 4.60s proof
+    # reserve, hierarchy publishes, owner-metadata cat times out at
+    # that boundary. Recovery dispatch floor is 2.45s, so the typed
+    # hierarchy-read non-observation must be recoverable inside the
+    # original deadline; below the floor it stays fail-closed.
+    if abs(menu_closed_proof_reserve_seconds(2, True) - 4.60) > 0.001:
+        raise AssertionError("live1604 proof reserve drifted from 4.60s")
+    if abs(menu_closed_recovery_floor_seconds(2, True) - 2.45) > 0.001:
+        raise AssertionError("live1604 recovery floor drifted from 2.45s")
+    if menu_closed_recovery_floor_seconds(2, True) > menu_closed_proof_reserve_seconds(2, True):
+        raise AssertionError("live1604 recovery dispatch no longer fits the reserve")
+    for mutation_label in ("metadata-timeout-untyped", "write-failed-untyped"):
+        mutation_tree = ast.parse(source)
+        snapshot_fn = _function(mutation_tree, "application_ui_tree_snapshot")
+        mutated = 0
+        for node in ast.walk(snapshot_fn):
+            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+                continue
+            raise_dump = ast.dump(node)
+            if mutation_label == "metadata-timeout-untyped" and (
+                "metadata-read-timeout" in raise_dump
+                and named(node.exc.func, "_nonobservation_error")
+            ):
+                node.exc = ast.Call(
+                    func=ast.Name(id="RuntimeError", ctx=ast.Load()),
+                    args=[ast.Constant(value="metadata timeout")], keywords=[],
+                )
+                mutated += 1
+            elif mutation_label == "write-failed-untyped" and (
+                "snapshot_hierarchy_write_failed" in raise_dump
+            ):
+                node.exc = ast.Call(
+                    func=ast.Name(id="RuntimeError", ctx=ast.Load()),
+                    args=[ast.Name(id="hierarchy_message", ctx=ast.Load())],
+                    keywords=[],
+                )
+                mutated += 1
+        if mutated != 1:
+            raise AssertionError(
+                "app-view typed-exit mutation expected one site for "
+                + mutation_label + ", found " + str(mutated)
+            )
+        ast.fix_missing_locations(mutation_tree)
+        observed = contract(ast.unparse(mutation_tree))
+        if "app-view-snapshot-untyped-terminal-exit" not in observed:
+            raise AssertionError(
+                "Untyped app-view exit escaped the menu contract: "
+                + mutation_label + "; observed=" + repr(observed)
+            )
+    print(
+        "[preflight][app-view-typed-exit] PASS live1604 bookmark "
+        "metadata-timeout hierarchy-read reserve4.60 floor2.45; "
+        "untyped-exit mutations=2/2",
         flush=True,
     )
 

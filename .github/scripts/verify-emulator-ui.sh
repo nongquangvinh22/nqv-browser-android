@@ -5894,10 +5894,11 @@ def wait_for_acceptance_channel_ready(
                 return validation
             hard = sorted(hard_owner_problems.intersection(validation["problems"]))
             if hard:
-                raise RuntimeError(
+                raise UiObservationUnavailableError(
                     "acceptance-channel-wrong-owner: refusing dispatch on a valid marker "
                     f"for another process/Activity; owner={owner_kind}; hardProblems={hard!r}; "
-                    f"validation={validation!r}"
+                    f"validation={validation!r}",
+                    code="acceptance_channel_wrong_owner", terminal=True,
                 )
             last["lastError"] = "identity-not-yet-consistent:" + repr(validation["problems"])
 
@@ -6347,8 +6348,9 @@ def application_ui_tree_snapshot(
         if previous_snapshot_root is not None else None
     )
     if previous_snapshot_root is not None and previous_identity is None:
-        raise RuntimeError(
-            "app-view warm snapshot rejected an incomplete prior owner/receiver receipt"
+        raise UiObservationUnavailableError(
+            "app-view warm snapshot rejected an incomplete prior owner/receiver receipt",
+            code="snapshot_previous_owner_evidence_invalid", terminal=True,
         )
     warm_candidate = previous_identity is not None
     # #1563: one proven closed sample + verified owner may fund one last
@@ -6913,14 +6915,14 @@ def application_ui_tree_snapshot(
         # nonce is reserved but never sent and the typed transport
         # non-observation lets the waiter recover in the reserve.
         if not re.fullmatch(r"nqv-view-[0-9]+", request_id):
-            raise RuntimeError("warm app-view snapshot requestId is not a safe shell token")
+            raise UiObservationUnavailableError("warm app-view snapshot requestId is not a safe shell token", code="snapshot_request_id_invalid", request_id=request_id, terminal=True)
         receipt_separator = "\n__NQV_WARM_UI_TREE_RECEIPT__\n"
         warm_snapshot_command_args = _warm_app_view_snapshot_command_args(
             action, request_id, package, receipt_path,
         )
         if seen_request_ids is not None:
             if request_id in seen_request_ids:
-                raise RuntimeError("warm app-view requestId duplicate before dispatch: " + request_id)
+                raise UiObservationUnavailableError("warm app-view requestId duplicate before dispatch: " + request_id, code="snapshot_request_id_invalid", request_id=request_id, terminal=True)
             seen_request_ids.add(request_id)
         current_request_id = request_id
         dispatch_remaining = nonobservation_deadline - time.monotonic()
@@ -7014,7 +7016,7 @@ def application_ui_tree_snapshot(
         # for the closed samples still needed.
         if seen_request_ids is not None:
             if request_id in seen_request_ids:
-                raise RuntimeError("cold app-view requestId duplicate before dispatch: " + request_id)
+                raise UiObservationUnavailableError("cold app-view requestId duplicate before dispatch: " + request_id, code="snapshot_request_id_invalid", request_id=request_id, terminal=True)
             seen_request_ids.add(request_id)
         current_request_id = request_id
         dispatch_timeout = menu_closed_attempt_phase_timeout(
@@ -7467,17 +7469,19 @@ def application_ui_tree_snapshot(
             superseded_request_id = request_id
             retry_request_id = _new_app_view_request_id(seen_request_ids)
             if retry_request_id == request_id:
-                raise RuntimeError("app-view retry nonce must differ from its terminal first request")
+                raise UiObservationUnavailableError("app-view retry nonce must differ from its terminal first request", code="snapshot_request_id_invalid", request_id=retry_request_id, terminal=True)
             retry_broadcast_started = time.monotonic()
             retry_broadcast_remaining = deadline - retry_broadcast_started
             retry_broadcast_timeout = app_view_snapshot_retry_dispatch_timeout(
                 retry_broadcast_remaining
             )
             if retry_broadcast_timeout is None:
-                raise RuntimeError(
+                raise UiObservationUnavailableError(
                     "app-view retry dispatch cannot preserve its receipt-read reserve inside "
                     "the original transition deadline; "
-                    f"remaining={retry_broadcast_remaining:.3f}s"
+                    f"remaining={retry_broadcast_remaining:.3f}s",
+                    code="snapshot_retry_budget_unavailable",
+                    request_id=retry_request_id, terminal=True,
                 )
             retry_broadcast_timed_out = False
             retry_broadcast_error = ""
@@ -7487,12 +7491,14 @@ def application_ui_tree_snapshot(
                 retry_broadcast_timeout, deadline - time.monotonic()
             )
             if retry_broadcast_command_timeout <= 0.05:
-                raise RuntimeError(
-                    "app-view retry broadcast lost its one-shot command budget inside the original deadline"
+                raise UiObservationUnavailableError(
+                    "app-view retry broadcast lost its one-shot command budget inside the original deadline",
+                    code="snapshot_retry_budget_unavailable",
+                    request_id=retry_request_id, terminal=True,
                 )
             if seen_request_ids is not None:
                 if retry_request_id in seen_request_ids:
-                    raise RuntimeError("HWUI retry requestId duplicate before dispatch: " + retry_request_id)
+                    raise UiObservationUnavailableError("HWUI retry requestId duplicate before dispatch: " + retry_request_id, code="snapshot_request_id_invalid", request_id=retry_request_id, terminal=True)
                 seen_request_ids.add(retry_request_id)
             current_request_id = retry_request_id
             try:
@@ -7522,7 +7528,7 @@ def application_ui_tree_snapshot(
                     "permission denial", "not allowed to send broadcast",
                     "securityexception",
                 )):
-                    raise RuntimeError(retry_broadcast_message)
+                    raise UiObservationUnavailableError(retry_broadcast_message, code="snapshot_dispatch_rejected", request_id=retry_request_id, terminal=True)
                 # #1592: a retry dispatch rc failure without a hard
                 # rejection marker is the same proven non-observation
                 # as a missing first-dispatch receipt; type it so the
@@ -7545,18 +7551,22 @@ def application_ui_tree_snapshot(
                 retry_receipt_remaining
             )
             if retry_receipt_timeout is None:
-                raise RuntimeError(
+                raise UiObservationUnavailableError(
                     "app-view retry receipt cannot be checked inside the original transition deadline; "
                     f"remaining={retry_receipt_remaining:.3f}s; "
                     f"broadcastTimedOut={retry_broadcast_timed_out}; "
-                    f"broadcastError={retry_broadcast_error!r}"
+                    f"broadcastError={retry_broadcast_error!r}",
+                    code="snapshot_retry_budget_unavailable",
+                    request_id=retry_request_id, terminal=True,
                 )
             retry_receipt_command_timeout = min(
                 retry_receipt_timeout, deadline - time.monotonic()
             )
             if retry_receipt_command_timeout <= 0.05:
-                raise RuntimeError(
-                    "app-view retry receipt read lost its one-shot command budget inside the original deadline"
+                raise UiObservationUnavailableError(
+                    "app-view retry receipt read lost its one-shot command budget inside the original deadline",
+                    code="snapshot_retry_budget_unavailable",
+                    request_id=retry_request_id, terminal=True,
                 )
             retry_receipt_result = bounded_adb_command(
                 ["shell", "run-as", package, "cat", retry_receipt_path],
@@ -7579,7 +7589,7 @@ def application_ui_tree_snapshot(
                 if any(marker in retry_receipt_output.casefold() for marker in (
                     "permission denial", "not allowed", "securityexception",
                 )):
-                    raise RuntimeError(retry_receipt_message)
+                    raise UiObservationUnavailableError(retry_receipt_message, code="snapshot_dispatch_rejected", request_id=retry_request_id, terminal=True)
                 # #1592: receipt not yet written (cat rc=1) on the
                 # retry is a transport non-observation, exactly like
                 # the first dispatch; type it for bounded waiter
@@ -7605,12 +7615,14 @@ def application_ui_tree_snapshot(
                 retry_receipt_validation, readiness
             )
             if not retry_receipt_validation["accepted"]:
-                raise RuntimeError(
+                raise UiObservationUnavailableError(
                     "app-view render-stall retry dispatch rejected; "
                     f"firstProgress={first_progress_wait!r}; "
                     f"retryReceipt={retry_receipt!r}; receiptRead={retry_receipt_output[-900:]!r}; "
                     f"broadcast={retry_broadcast_output[-900:]!r}; "
-                    f"validation={retry_receipt_validation!r}; owner={owner_line!r}"
+                    f"validation={retry_receipt_validation!r}; owner={owner_line!r}",
+                    code="snapshot_dispatch_rejected",
+                    request_id=retry_request_id, terminal=True,
                 )
             request_id = retry_request_id
             filename = "nqv-ui-tree-" + request_id + ".json"
@@ -7629,10 +7641,12 @@ def application_ui_tree_snapshot(
                 result_read_reserve_seconds=APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,
             )
             if retry_progress_timeout is None:
-                raise RuntimeError(
+                raise UiObservationUnavailableError(
                     "app-view render-stall retry lost its bounded progress/result-read window; "
                     f"remaining={max(0.0, deadline - retry_progress_started):.3f}s; "
-                    f"firstProgress={first_progress_wait!r}"
+                    f"firstProgress={first_progress_wait!r}",
+                    code="snapshot_retry_budget_unavailable",
+                    request_id=retry_request_id, terminal=True,
                 )
             progress_deadline = retry_progress_started + retry_progress_timeout
             retry_progress_wait = _wait_for_published_snapshot_progress(
@@ -7642,10 +7656,12 @@ def application_ui_tree_snapshot(
                 max_elapsed_ms=int(timeout * 1000),
             )
             if not retry_progress_wait["published"]:
-                raise RuntimeError(
+                raise UiObservationUnavailableError(
                     "uiautomator-ui-tree-render-stall-retry-" + retry_progress_wait["state"] + ": "
                     f"firstProgress={first_progress_wait!r}; retryProgress={retry_progress_wait!r}; "
-                    f"retryReceipt={receipt!r}; owner={owner_line!r}"
+                    f"retryReceipt={receipt!r}; owner={owner_line!r}",
+                    code="app_view_snapshot_progress_not_published",
+                    request_id=retry_request_id, terminal=True,
                 )
             progress_wait = retry_progress_wait
             print(
@@ -7833,7 +7849,10 @@ def application_ui_tree_snapshot(
             f"owner={owner_line!r}"
         )
         if file_failure_kind == "write-failed":
-            raise RuntimeError(hierarchy_message)
+            raise UiObservationUnavailableError(
+                hierarchy_message, code="snapshot_hierarchy_write_failed",
+                request_id=request_id, terminal=True,
+            )
         raise _nonobservation_error(
             hierarchy_message,
             "snapshot_hierarchy_read_unavailable",
@@ -7851,11 +7870,26 @@ def application_ui_tree_snapshot(
             return_result=True,
         )
 
-    metadata_result = _read_app_view_snapshot_metadata_with_retry(
-        read_owner_metadata,
-        deadline=result_read_deadline,
-        operation="uiautomator-app-snapshot request=" + request_id + " path=" + metadata_path,
-    )
+    try:
+        metadata_result = _read_app_view_snapshot_metadata_with_retry(
+            read_owner_metadata,
+            deadline=result_read_deadline,
+            operation="uiautomator-app-snapshot request=" + request_id + " path=" + metadata_path,
+        )
+    except BoundedAdbCommandTimeout as metadata_timeout:
+        # #1604: the hierarchy already published, but the owner-metadata
+        # cat hit the attempt boundary that preserves the closed-proof
+        # reserve. That is the same proven non-observation as an invalid
+        # metadata read below; a plain BoundedAdbCommandTimeout lost its
+        # code at the ui_tree wrapper (app_view_snapshot_terminal) and
+        # killed the menu-close waiter with the reserve still intact.
+        raise _nonobservation_error(
+            "uiautomator-app-snapshot-metadata-read-timeout: "
+            f"request={request_id}; error={metadata_timeout!r}",
+            "snapshot_hierarchy_read_unavailable",
+            "hierarchy-read", request_id,
+            expected_activity, expected_process,
+        ) from metadata_timeout
     metadata_output = metadata_result.stdout if isinstance(metadata_result.stdout, str) else ""
     if metadata_result.returncode != 0:
         metadata_output = "metadata-cat-returncode=" + str(metadata_result.returncode) + "; " + metadata_output
@@ -7906,7 +7940,7 @@ def application_ui_tree_snapshot(
                 "hierarchy-read", request_id,
                 expected_activity, expected_process,
             )
-        raise RuntimeError(metadata_message)
+        raise UiObservationUnavailableError(metadata_message, code="snapshot_metadata_owner_mismatch", request_id=request_id, terminal=True)
 
     root = ET.Element("hierarchy", {
         "source": "app-native-view-plus-webview-dom",
