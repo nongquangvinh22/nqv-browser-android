@@ -174,6 +174,20 @@ def contract(source: str) -> tuple[str, ...]:
         tree = ast.parse(source)
     except SyntaxError as error:
         return ("embedded-runtime-syntax:" + str(error),)
+    # #1600 caller-poll budget/progress contract: nested ui_tree() calls in
+    # require_text/assert_tab_title must be sliced by the caller window, and
+    # heartbeat/watchdog evidence must name progress age separately.
+    for required_text in (
+        "caller_bounded_observation_seconds(",
+        "phase_progress_outcome(0.0, now - last_progress_at)",
+        "progressAgeSeconds=",
+        "total_budget_seconds=slice_seconds",
+        "total_timeout=caller_remaining(90.0)",
+    ):
+        if required_text not in source:
+            return ("caller-poll-progress-contract-missing:" + required_text,)
+    if 'full_log = adb("logcat", "-d", "-v", "time", check=False)' in source:
+        return ("core-unbounded-logcat-dump-present",)
     defs = definitions(source)
     accessibility_issues = menu_action_accessibility_target_violations(source)
     if accessibility_issues:
@@ -3957,6 +3971,7 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
             menu_retry_state=None,
             final_sample_dispatch=False,
             menu_closed_samples_needed=0,
+            total_budget_seconds=None,
         ):
             nonlocal snapshot_number
             if defer_start_stall_retry and observation_deadline is None:
@@ -4729,6 +4744,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
         menu_retry_state=None,
         final_sample_dispatch=False,
         menu_closed_samples_needed=0,
+        total_budget_seconds=None,
     ):
         if defer_start_stall_retry and observation_deadline is None:
             raise AssertionError("scroll fixture enabled deferred HWUI retry without an observation deadline")

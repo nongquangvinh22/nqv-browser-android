@@ -386,6 +386,59 @@ def ui_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
     return min(float(command_timeout), fair_share)
 
 
+# #1600: a caller poll loop (require_text/assert_tab_title) owned a short
+# deadline, but every ui_tree() inside it carried its own 90s total budget,
+# so nested retries multiplied past the phase budget while the heartbeat
+# stayed fresh. Caller polls must slice their own remaining budget fairly
+# across the attempts still to come; one observation may never spend the
+# whole caller window, and below one complete snapshot attempt the poll
+# fails closed instead of dispatching an unstartable observation.
+def caller_bounded_observation_seconds(
+    remaining_seconds: float,
+    attempts_remaining: int,
+    requested_cap_seconds: float = 90.0,
+) -> float | None:
+    if type(attempts_remaining) is not int:
+        raise TypeError("caller poll attempts_remaining must be an integer")
+    values = (remaining_seconds, requested_cap_seconds)
+    if any(type(value) is bool or not math.isfinite(float(value)) for value in values):
+        raise ValueError("caller poll budgets must be finite numbers")
+    if attempts_remaining <= 0 or float(requested_cap_seconds) <= 0:
+        raise ValueError("caller poll attempts/cap must be positive")
+    return ui_attempt_timeout(
+        float(remaining_seconds),
+        attempts_remaining,
+        float(requested_cap_seconds),
+        UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+
+
+# A fresh heartbeat only proves the watchdog thread is alive. #1600 burned
+# a 390s phase with heartbeat age 0, so progress age is classified
+# separately: retries that produce no checkpoint/verified observation do
+# not refresh progress, and a stale progress age is named in evidence
+# instead of reading as a healthy phase.
+PHASE_PROGRESS_STALL_SECONDS = 120.0
+PHASE_HEARTBEAT_STALE_SECONDS = 40.0
+
+
+def phase_progress_outcome(
+    heartbeat_age_seconds: float,
+    progress_age_seconds: float,
+    stall_after_seconds: float = PHASE_PROGRESS_STALL_SECONDS,
+) -> str:
+    values = (heartbeat_age_seconds, progress_age_seconds, stall_after_seconds)
+    if any(type(value) is bool or not math.isfinite(float(value)) for value in values):
+        raise ValueError("phase progress ages must be finite numbers")
+    if min(float(value) for value in values) < 0 or float(stall_after_seconds) <= 0:
+        raise ValueError("phase progress ages cannot be negative; stall bound must be positive")
+    if float(heartbeat_age_seconds) > PHASE_HEARTBEAT_STALE_SECONDS:
+        return "heartbeat-stale"
+    if float(progress_age_seconds) >= float(stall_after_seconds):
+        return "progress-stalled"
+    return "progressing"
+
+
 def ui_observation_grace_seconds(
     remaining_seconds: float,
     minimum_attempt_seconds: float = UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
@@ -3737,6 +3790,46 @@ def run_fixtures() -> int:
     assert ui_attempt_timeout(2.4, 10, 14.0) == 2.4
     assert ui_attempt_timeout(3.0, 1, 14.0) == 3.0
     assert ui_attempt_timeout(0.0, 1, 14.0) is None
+
+    # #1600 live timeline: a 35-attempt caller poll inside a 390.2s phase
+    # whose heartbeat stayed fresh (age 0). Unbounded, each ui_tree() could
+    # spend 90s (35 x 90 = 3150s); caller slicing caps every attempt at its
+    # fair share so the whole poll fits the phase it was granted.
+    live1600_slice = caller_bounded_observation_seconds(390.2, 35)
+    assert live1600_slice is not None
+    assert abs(live1600_slice - 390.2 / 35) < 0.001
+    assert live1600_slice * 35 <= 390.2 + 0.001
+    # Boundary sweep around one complete snapshot attempt (3.25s floor):
+    # just above funds one attempt, at funds exactly one, below fails closed.
+    assert caller_bounded_observation_seconds(3.251, 35) == 3.251
+    assert caller_bounded_observation_seconds(3.25, 35) == 3.25
+    assert caller_bounded_observation_seconds(3.249, 35) is None
+    assert caller_bounded_observation_seconds(0.0, 35) is None
+    # A single remaining attempt may use the whole caller window, never more.
+    assert caller_bounded_observation_seconds(390.2, 1) == 90.0
+    assert caller_bounded_observation_seconds(45.0, 1) == 45.0
+    for invalid_poll in ((390.2, 0), (390.2, -1), (390.2, 35.0), (float("nan"), 35)):
+        try:
+            caller_bounded_observation_seconds(*invalid_poll)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"invalid caller poll budget accepted: {invalid_poll!r}")
+    # Heartbeat age 0 with 390.2s since progress is a stall, not health;
+    # fresh progress is progressing; a stale heartbeat outranks both.
+    assert phase_progress_outcome(0.0, 390.2) == "progress-stalled"
+    assert phase_progress_outcome(0.0, 119.999) == "progressing"
+    assert phase_progress_outcome(0.0, 120.0) == "progress-stalled"
+    assert phase_progress_outcome(40.001, 0.0) == "heartbeat-stale"
+    assert phase_progress_outcome(40.0, 0.0) == "progressing"
+    for invalid_age in ((-1.0, 0.0), (0.0, float("inf")), (True, 0.0)):
+        try:
+            phase_progress_outcome(*invalid_age)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"invalid phase progress age accepted: {invalid_age!r}")
+    print("[fixtures][caller-poll-budget] PASS live1600 390.2s/35 fair-slice; floor boundaries; heartbeat-fresh progress-stalled", flush=True)
 
     # Two real launcher attempts fit the unchanged 12s dump window. Recovery
     # and a final state recheck are reserved before any subprocess is spawned.

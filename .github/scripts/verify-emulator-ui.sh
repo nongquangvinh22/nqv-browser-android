@@ -406,6 +406,8 @@ from ui_observation_recovery import (
     ui_observation_progress_grace_available,
     ui_observation_grace_seconds,
     ui_observation_plan,
+    caller_bounded_observation_seconds,
+    phase_progress_outcome,
 )
 from menu_scroll_policy import (
     MENU_SCROLL_CONTRACT_REASONS,
@@ -537,6 +539,12 @@ active_section_observation_grace_grants = 0
 active_section_observation_chain = None
 last_checkpoint = "python-acceptance-start"
 last_operation = "python-acceptance-start"
+# #1600: heartbeat freshness only proves the watchdog thread lives. Track
+# real progress (section/checkpoint/verified observation) separately so a
+# phase burning its budget in retries is named progress-stalled in the
+# heartbeat and watchdog evidence instead of reading as healthy.
+last_progress_at = time.monotonic()
+last_progress_label = "python-acceptance-start"
 active_subprocess_command = None
 postmortem_diagnostics_active = False
 watchdog_lock = threading.RLock()
@@ -589,10 +597,18 @@ def check_acceptance_deadline(operation):
     print("[acceptance][timeout] " + details, flush=True)
     raise TimeoutError(details)
 
+def record_phase_progress(label):
+    global last_progress_at, last_progress_label
+    with watchdog_lock:
+        last_progress_at = time.monotonic()
+        last_progress_label = str(label)
+
+
 def checkpoint(name):
     global last_checkpoint
     check_acceptance_deadline("checkpoint:" + name)
     last_checkpoint = name
+    record_phase_progress("checkpoint:" + name)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     line = f"{stamp} CHECKPOINT {name}"
     with last_section_path.open("a", encoding="utf-8") as marker:
@@ -615,6 +631,7 @@ def section(name, timeout=360.0):
     active_section_observation_grace_grants = 0
     active_section_observation_chain = None
     last_checkpoint = name + ":start"
+    record_phase_progress("section-start:" + name)
     if name in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
         youtube_ui_source = "app-owned"
         youtube_uiautomator_fallback_used = False
@@ -686,6 +703,9 @@ def _write_watchdog_evidence(reason, folder=None, prefix="acceptance"):
         f"checkpoint={checkpoint_name!r} operation={operation!r} "
         f"subprocess={subprocess_name!r} sectionAgeSeconds={section_age:.1f} "
         f"sectionRemainingSeconds={section_remaining!r} "
+        f"progressAgeSeconds={now - last_progress_at:.1f} "
+        f"progressLabel={last_progress_label!r} "
+        f"progressOutcome={phase_progress_outcome(0.0, now - last_progress_at)!r} "
         f"suiteRemainingSeconds={suite_deadline - now:.1f}" + chr(10) +
         "LATEST EVIDENCE (newest first):" + chr(10) + chr(10).join(evidence)
     )
@@ -751,6 +771,9 @@ def _acceptance_watchdog_loop():
                 f"{stamp} HEARTBEAT phase={phase!r} checkpoint={checkpoint_name!r} "
                 f"operation={operation!r} subprocess={subprocess_name!r} "
                 f"suiteRemainingSeconds={suite_deadline - now:.1f} "
+                f"progressAgeSeconds={now - last_progress_at:.1f} "
+                f"progressLabel={last_progress_label!r} "
+                f"progressOutcome={phase_progress_outcome(0.0, now - last_progress_at)!r} "
                 f"sectionRemainingSeconds=" +
                 (f"{section_deadline - now:.1f}" if section_deadline is not None else "n/a")
             )
@@ -992,6 +1015,7 @@ def record_ui_observation_progress(reason):
     if active_section is None:
         return
     active_section_observation_progress_count += 1
+    record_phase_progress("ui-observation:" + str(reason))
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     remaining = max(0.0, active_section_deadline - time.monotonic()) if active_section_deadline is not None else 0.0
     detail = (
@@ -1431,8 +1455,8 @@ def adb_bytes(*args, timeout=30):
         f"last_error={last_error}"
     )
 
-def ui_text(root=None):
-    root = root if root is not None else ui_tree()
+def ui_text(root=None, total_budget_seconds=None):
+    root = root if root is not None else ui_tree(total_budget_seconds=total_budget_seconds)
     return " ".join(
         node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
         for node in root.iter("node")
@@ -1553,13 +1577,25 @@ if parse_native_adblock_counter(_page_only_counter_fixture, 2400) != (None, None
 )
 
 def require_text(needle, attempts=8):
-    deadline = time.monotonic() + max(0.8, attempts * 0.8)
+    # #1600: the old attempts*0.8s deadline was fiction because ui_tree()
+    # ignored it and could spend 90s per attempt. Fund exactly one complete
+    # observation cycle per attempt and slice it below; the worst case is
+    # attempts*8.75s, far below the old attempts*90s nested burn, and the
+    # section/suite deadlines still cap the whole poll.
+    deadline = time.monotonic() + attempts * UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS
     backoffs = (0.20, 0.35, 0.50, 0.75, 0.80)
     attempt = 0
     visible = ""
     while time.monotonic() < deadline and attempt < attempts:
         check_acceptance_deadline("require-text:" + needle)
-        visible = ui_text()
+        # #1600: slice this poll's own deadline across remaining attempts;
+        # one ui_tree() may not spend its standalone 90s budget here.
+        slice_seconds = caller_bounded_observation_seconds(
+            deadline - time.monotonic(), attempts - attempt
+        )
+        if slice_seconds is None:
+            break
+        visible = ui_text(total_budget_seconds=slice_seconds)
         if needle.casefold() in visible.casefold():
             return visible
         remaining = deadline - time.monotonic()
@@ -18992,8 +19028,21 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False, menu_retry_state=None, final_sample_dispatch=False, menu_closed_samples_needed=0):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None, previous_snapshot_root=None, seen_request_ids=None, defer_start_stall_retry=False, menu_retry_state=None, final_sample_dispatch=False, menu_closed_samples_needed=0, total_budget_seconds=None):
     global visual_uiautomator_fallback_used
+    # #1600: a caller poll slices its own window and passes one slice here;
+    # no route inside this observation may spend past that slice.
+    caller_deadline = None
+    if total_budget_seconds is not None:
+        if not math.isfinite(float(total_budget_seconds)) or float(total_budget_seconds) <= 0:
+            raise ValueError("ui_tree total_budget_seconds must be positive and finite")
+        caller_deadline = time.monotonic() + float(total_budget_seconds)
+
+    def caller_remaining(cap):
+        if caller_deadline is None:
+            return cap
+        return min(cap, max(0.0, caller_deadline - time.monotonic()))
+
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
         trace = {}
@@ -19002,22 +19051,22 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         def visual_primary():
             remaining = check_acceptance_deadline("visual-app-owned-primary:" + phase)
             return visual_application_ui_tree_snapshot(
-                timeout=min(20.0, remaining), require_web_dom=require_web_dom,
+                timeout=caller_remaining(min(20.0, remaining)), require_web_dom=require_web_dom,
             )
 
         def visual_uiautomator():
             remaining = check_acceptance_deadline("visual-uiautomator-fallback:" + phase)
             return uiautomator_snapshot(
                 "nqv-visual-window", attempts=1,
-                command_timeout=min(4.8, remaining),
-                total_timeout=min(5.4, remaining),
+                command_timeout=caller_remaining(min(4.8, remaining)),
+                total_timeout=caller_remaining(min(5.4, remaining)),
                 retry_transient_only=True,
             )
 
         def visual_fresh_nonce():
             remaining = check_acceptance_deadline("visual-fresh-app-owned-nonce:" + phase)
             return visual_application_ui_tree_snapshot(
-                timeout=min(18.0, remaining), require_web_dom=require_web_dom,
+                timeout=caller_remaining(min(18.0, remaining)), require_web_dom=require_web_dom,
             )
 
         try:
@@ -19067,7 +19116,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             remaining = check_acceptance_deadline("app-owned-ui-primary-read:" + phase)
             return application_ui_tree_snapshot(
                 reason="app-owned-native-view-primary:" + phase,
-                timeout=min(primary_budget, remaining),
+                timeout=caller_remaining(min(primary_budget, remaining)),
                 require_web_dom=require_web_dom,
             )
 
@@ -19076,8 +19125,8 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             prefix = "nqv-youtube-window" if phase == "youtube-embed-and-helper" else "nqv-google-suggest-window"
             return uiautomator_snapshot(
                 prefix, attempts=1,
-                command_timeout=min(4.8, remaining),
-                total_timeout=min(5.4, remaining),
+                command_timeout=caller_remaining(min(4.8, remaining)),
+                total_timeout=caller_remaining(min(5.4, remaining)),
                 retry_transient_only=True,
             )
 
@@ -19085,7 +19134,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             remaining = check_acceptance_deadline("fresh-app-owned-ui-tree-nonce:" + phase)
             return application_ui_tree_snapshot(
                 reason="fresh-app-owned-nonce-after-uiautomator-timeout:" + phase,
-                timeout=min(18.0, remaining),
+                timeout=caller_remaining(min(18.0, remaining)),
                 require_web_dom=require_web_dom,
             )
 
@@ -19215,8 +19264,8 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             return uiautomator_snapshot(
                 "nqv-window",
                 attempts=attempts,
-                command_timeout=command_timeout,
-                total_timeout=90.0,
+                command_timeout=caller_remaining(command_timeout),
+                total_timeout=caller_remaining(90.0),
                 minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
                 reserved_after_seconds=(
                     APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
@@ -19231,6 +19280,10 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         )
     try:
         fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
+        if caller_deadline is not None:
+            fallback_remaining = min(
+                fallback_remaining, max(0.0, caller_deadline - time.monotonic())
+            )
         if observation_deadline is not None:
             fallback_remaining = min(fallback_remaining, max(0.0, float(observation_deadline) - time.monotonic()))
         fallback_budget_ready = (
@@ -26612,9 +26665,28 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
     """Verify document.title propagated through WebView.onReceivedTitle into the tab card."""
     open_tabs_grid()
     last_text = ""
-    for _ in range(attempts):
-        root = ui_tree()
+    # #1600: 35 attempts x a standalone 90s ui_tree() budget could burn a
+    # whole phase with a fresh heartbeat. Fund one complete observation
+    # cycle per attempt, slice fairly, and record progress only when the
+    # tab-card descriptions actually change.
+    poll_deadline = time.monotonic() + attempts * UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS
+    last_descriptions = None
+    for attempt_index in range(attempts):
+        slice_seconds = caller_bounded_observation_seconds(
+            poll_deadline - time.monotonic(), attempts - attempt_index
+        )
+        if slice_seconds is None:
+            break
+        root = ui_tree(total_budget_seconds=slice_seconds)
         last_text = ui_text(root)
+        descriptions = tuple(sorted(
+            node.attrib.get("content-desc", "")
+            for node in root.iter("node")
+            if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+        ))
+        if descriptions != last_descriptions:
+            last_descriptions = descriptions
+            record_phase_progress("tab-title-descriptions-changed")
         for node in root.iter("node"):
             description = node.attrib.get("content-desc", "")
             if description.startswith("Chuyển đến tab ") and all(
@@ -34196,6 +34268,7 @@ if "NQV Browser Acceptance Fixture".casefold() not in history_text.casefold():
     encoding="utf-8"
 )
 
+checkpoint("core-history-persisted")
 # (5) Explicitly save a bookmark in the regular profile.
 tap("Menu")
 tap("Thêm dấu trang")
@@ -34208,6 +34281,7 @@ capture("12-bookmarks.png")
 (out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
 dismiss_dialog()
 
+checkpoint("core-bookmark-saved")
 # (7) Verify the fixture exposes its real download anchor, then navigate directly
 # to that same HTTPS endpoint through the browser address bar. This exercises
 # shouldOverrideUrlLoading -> downloadFile -> Android DownloadManager without
@@ -34259,7 +34333,10 @@ while time.monotonic() < download_listing_deadline:
     time.sleep(min(0.75, max(0.0, download_listing_deadline - time.monotonic())))
 if "nqv-browser-download-test" not in download_listing.lower():
     downloads_dump = adb("shell", "dumpsys", "download", check=False)
-    full_log = adb("logcat", "-d", "-v", "time", check=False)
+    try:
+        full_log = bounded_logcat_snapshot(["NQV-DownloadManager:D"], timeout=3.0)
+    except Exception:
+        full_log = ""
     download_log = "\n".join(
         line for line in full_log.splitlines()
         if "NQV-DownloadManager" in line
@@ -34317,9 +34394,12 @@ if not downloaded_bytes or expected_payload not in downloaded_content:
 
 # Logcat is supporting diagnostic evidence, not the sole pass condition:
 # Android can route DownloadManager/MediaStore logs to a different buffer or
-# rotate them after the asynchronous write. Read the complete log buffer
-# rather than using -s tag filtering, which hid app messages on API 35.
-full_log = adb("logcat", "-d", "-v", "time", check=False)
+# rotate them after the asynchronous write. Read a bounded tag tail;
+# a complete-buffer dump is unbounded diagnostic burn (#1600).
+try:
+    full_log = bounded_logcat_snapshot(["NQV-DownloadManager:D"], timeout=3.0)
+except Exception:
+    full_log = ""
 download_log = "\n".join(
     line for line in full_log.splitlines()
     if "NQV-DownloadManager" in line
@@ -34358,6 +34438,7 @@ capture("13-download-manager.png")
 (out / "59-glass-downloads.png").write_bytes((out / "13-download-manager.png").read_bytes())
 dismiss_dialog()
 
+checkpoint("core-download-verified")
 # (9) Floating bottom glass dock: measure the one-row dock and WebView viewport
 # before/after a downward page scroll. Hiding the dock must reclaim its bottom
 # inset, not merely translate the dock outside the display.
@@ -34484,6 +34565,7 @@ if ("TOUCH_UP_OBSERVED" not in restored_log or "TOUCH_REVEAL" not in restored_lo
 require_text("Menu")
 capture("15-fullscreen-restored.png")
 
+checkpoint("core-dock-viewport-verified")
 # (10) Open the isolated private profile and verify its cookie jar is clean.
 late_private_normal_before = request_app_navigation_snapshot(timeout=5.0)
 if (
@@ -34628,6 +34710,7 @@ if 'SYNTHETIC_AD_WATCHDOG="PASS"' not in result:
     raise AssertionError("Local YouTube synthetic ad watchdog returned FAIL: " + result[-4000:])
 capture("06-youtube-page.png")
 
+checkpoint("core-private-profile-verified")
 # (12) Verify the currently approved, permissively licensed native filter source.
 # The 2.0.3 licensing migration intentionally removed the old GPL/CC-BY-SA
 # EasyList/uAssets/AdGuard subscriptions. The single required online source is
@@ -34692,7 +34775,10 @@ for name in sorted(required_filter_files.intersection(set(cached_filters))):
     filter_cache_details.append(detail.strip())
 filter_cache_details = "\n".join(filter_cache_details)
 if not required_filter_files.issubset(set(cached_filters)):
-    full_log = adb("logcat", "-d", "-v", "time", check=False)
+    try:
+        full_log = bounded_logcat_snapshot(["NQV-AdblockRust:D"], timeout=3.0)
+    except Exception:
+        full_log = ""
     filter_log = "\n".join(
         line for line in full_log.splitlines()
         if "NQV-AdblockRust" in line or "FILTER_" in line
@@ -34735,6 +34821,7 @@ capture("20-engine-settings.png")
 (out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
 tap("Xong")
 
+checkpoint("core-filter-source-verified")
 # (15) Repeated scrolls: capture transition logs and before/after screenshots.
 enter_url(FIXTURE_URL)
 adb("logcat", "-c")
