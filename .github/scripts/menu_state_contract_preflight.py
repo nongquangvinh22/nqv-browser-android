@@ -297,6 +297,32 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(layout_slice_assignments) != 1 or len(layout_deferral_kinds) != 1:
         return ("menu-ui-tree-layout-reserve-slice-missing",)
+    # #1603: section snapshot branches (visual gallery, YouTube/Suggest)
+    # return section-scoped nonce trees the menu waiter rejects as
+    # owner-unverified (live #1603: ensure-menu-open-initial samples=0).
+    # They must never hijack a menu observation_deadline call; menu
+    # transitions use the app-view route with its reserve arithmetic.
+    section_branch_sections = (
+        {"gemini-light-visual-evidence", "gemini-dark-visual-evidence"},
+        {"youtube-embed-and-helper", "google-suggestions-home-and-omnibox"},
+    )
+    guarded_section_branches = 0
+    for node in ast.walk(ui_tree):
+        if not isinstance(node, ast.If):
+            continue
+        test_dump = ast.dump(node.test)
+        if not any(
+            all(repr(section) in test_dump or section in test_dump
+                for section in sections)
+            for sections in section_branch_sections
+        ):
+            continue
+        if "observation_deadline" in test_dump and "Is" in test_dump:
+            guarded_section_branches += 1
+        else:
+            return ("menu-observation-deadline-section-branch-hijack",)
+    if guarded_section_branches != 2:
+        return ("menu-observation-deadline-section-branch-hijack",)
     wait_signature = [
         argument.arg for argument in list(observer.args.posonlyargs) + list(observer.args.args)
     ]
@@ -4450,6 +4476,43 @@ def run_embedded_mutation_fixtures(source: str) -> int:
         "menu-scroll-progress-signature-mismatch",
     )
     print("[preflight][menu-scroll-progress-signature] PASS standalone AST mutation=1/1", flush=True)
+
+    # #1603 live timeline: gemini-light ensure-menu-open-initial died
+    # samples=0 because the visual section branch hijacked the menu
+    # observation and returned an nqv-visual-* nonce tree. Removing the
+    # observation_deadline guard from either section branch must reject.
+    for section_pair in (
+        ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"),
+        ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"),
+    ):
+        mutation_tree = ast.parse(source)
+        ui_tree_fn = _function(mutation_tree, "ui_tree")
+        unguarded = 0
+        for node in ast.walk(ui_tree_fn):
+            if not isinstance(node, ast.If) or not isinstance(node.test, ast.BoolOp):
+                continue
+            test_dump = ast.dump(node.test)
+            if not all(section in test_dump for section in section_pair):
+                continue
+            node.test = node.test.values[-1]
+            unguarded += 1
+        if unguarded != 1:
+            raise AssertionError(
+                "section-branch guard mutation expected one branch for "
+                + repr(section_pair) + ", found " + str(unguarded)
+            )
+        ast.fix_missing_locations(mutation_tree)
+        observed = contract(ast.unparse(mutation_tree))
+        if "menu-observation-deadline-section-branch-hijack" not in observed:
+            raise AssertionError(
+                "Unguarded section branch escaped the menu contract: "
+                + repr(section_pair) + "; observed=" + repr(observed)
+            )
+    print(
+        "[preflight][menu-section-branch-guard] PASS visual+youtube "
+        "observation_deadline guard mutations=2/2",
+        flush=True,
+    )
 
     def mutate_debug_broadcast_option(option):
         mutation_tree = ast.parse(source)

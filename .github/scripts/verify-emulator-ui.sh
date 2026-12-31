@@ -19105,7 +19105,12 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             return cap
         return min(cap, max(0.0, caller_deadline - time.monotonic()))
 
-    if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
+    # #1603: a menu observation_deadline owns its waiter budget, nonce
+    # ledger and owner proof. Section snapshot branches return trees with
+    # section-scoped nonces (nqv-visual-*) that the menu waiter must
+    # reject, so they may only serve plain section observations; menu
+    # transitions fall through to the app-view route below.
+    if observation_deadline is None and active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
         trace = {}
         fallback_state = {"used": False}
@@ -19163,7 +19168,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
     # YouTube and Google Suggest use app-owned Activity bounds as primary.
     # Native taps accept published View bounds; provider/content assertions explicitly require DOM.
     global youtube_ui_source, youtube_uiautomator_fallback_used
-    if active_section in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
+    if observation_deadline is None and active_section in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
         phase = active_section
         phase_remaining = check_acceptance_deadline("app-owned-ui-tree-primary:" + phase)
         primary_budget = min(
