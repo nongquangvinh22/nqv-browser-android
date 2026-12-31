@@ -38825,6 +38825,15 @@ def visual_run_theme(dark_mode):
         scroll_container_description="Thông tin Giới thiệu NQV Browser"
     )
     tap("Nguồn & giấy phép bên thứ ba")
+    # The licence-exception heading is below the fold; prove it in the
+    # measured viewport of its own ScrollView before capturing, exactly like
+    # settings-footer. Never assert below-fold text from a top-of-page dump.
+    scroll_until_visible(
+        "NGOẠI LỆ GIẤY PHÉP",
+        max_swipes=8,
+        exact_only=False,
+        scroll_container_description="Danh sách nguồn và giấy phép"
+    )
     visual_capture(
         "licenses", "Giấy phép",
         expected="NGOẠI LỆ GIẤY PHÉP",

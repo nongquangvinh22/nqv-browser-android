@@ -13557,17 +13557,29 @@ open class MainActivity : android.app.Activity() {
 
             © Nông Quang Vinh
         """.trimIndent()
-        val licensePanel = TextView(this).apply {
-            text = message
-            textSize = 12.5f
-            setTextColor(textPrimary)
-            setLineSpacing(dp(3).toFloat(), 1f)
+        // One TextView per paragraph: a single giant TextView exposes only its
+        // first 220 snapshot characters and bounds taller than the screen, so
+        // below-fold headings (e.g. the licence-exception heading) can never
+        // be proven visible. Paragraph nodes keep every heading measurable.
+        val licensePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             background = glassBackground(20f, true)
             setPadding(dp(14), dp(14), dp(14), dp(14))
             contentDescription = "Nguồn và giấy phép bên thứ ba, gồm ngoại lệ độc quyền"
         }
+        message.split("\n\n").forEachIndexed { index, paragraph ->
+            licensePanel.addView(TextView(this).apply {
+                text = paragraph
+                textSize = 12.5f
+                setTextColor(textPrimary)
+                setLineSpacing(dp(3).toFloat(), 1f)
+            }, LinearLayout.LayoutParams(-1, -2).apply {
+                if (index > 0) topMargin = dp(12)
+            })
+        }
         val licenseScroll = ScrollView(this).apply {
             isFillViewport = true
+            contentDescription = "Danh sách nguồn và giấy phép"
             addView(licensePanel)
         }
         showDockPage("Nguồn & giấy phép", licenseScroll, "NQV Browser · Nguồn và giấy phép")

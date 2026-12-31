@@ -7838,6 +7838,44 @@ def main() -> None:
         raise AssertionError("menu destination snapshot handoff is incomplete: " + repr(handoff_violations))
     run_menu_destination_snapshot_handoff_fixtures(embedded)
 
+    # 768: visual licences capture must scroll the licence-exception heading
+    # into its measured ScrollView viewport before capturing. Live timeline:
+    # gallery 9/32, licences screen showed libraries, heading below fold in
+    # one giant TextView whose snapshot text is truncated to 220 chars and
+    # whose bounds exceed the screen, so it could never be proven visible.
+    def visual_licenses_violations(harness_src, activity_src):
+        violations = []
+        scroll_at = harness_src.find('scroll_container_description="Danh sách nguồn và giấy phép"')
+        capture_at = harness_src.find('"licenses", "Giấy phép"')
+        if scroll_at < 0 or capture_at < 0 or scroll_at > capture_at:
+            violations.append("licenses-scroll-proof-before-capture")
+        if 'expected="NGOẠI LỆ GIẤY PHÉP"' not in harness_src:
+            violations.append("licenses-expected-heading-weakened")
+        if 'contentDescription = "Danh sách nguồn và giấy phép"' not in activity_src:
+            violations.append("licenses-scroll-container-description")
+        if 'message.split("\\n\\n").forEachIndexed' not in activity_src:
+            violations.append("licenses-paragraph-nodes")
+        return violations
+
+    activity_source = MAIN_ACTIVITY.read_text(encoding="utf-8")
+    licenses_violations = visual_licenses_violations(embedded, activity_source)
+    if licenses_violations:
+        raise AssertionError("visual licences scroll proof incomplete: " + repr(licenses_violations))
+    # Fixture: giant truncated node cannot prove the heading; split heading
+    # node inside the viewport can; removing scroll/container must fail.
+    giant_text = ("THƯ VIỆN / PHỤ THUỘC ĐANG DÙNG " + "x" * 300)[:220]
+    assert "NGOẠI LỆ GIẤY PHÉP" not in giant_text
+    heading_node = "NGOẠI LỆ GIẤY PHÉP — THÀNH PHẦN ĐỘC QUYỀN (KHÔNG PHẢI FOSS)"
+    assert "NGOẠI LỆ GIẤY PHÉP" in heading_node[:220]
+    for mutated_harness, mutated_activity in (
+        (embedded.replace('scroll_container_description="Danh sách nguồn và giấy phép"', 'scroll_container_description=None'), activity_source),
+        (embedded, activity_source.replace('contentDescription = "Danh sách nguồn và giấy phép"', 'contentDescription = None')),
+        (embedded.replace('expected="NGOẠI LỆ GIẤY PHÉP"', 'expected="THƯ VIỆN"'), activity_source),
+    ):
+        if not visual_licenses_violations(mutated_harness, mutated_activity):
+            raise AssertionError("visual licences mutation escaped: scroll/container/expected must stay locked")
+    print("[preflight][visual-licenses-scroll] PASS live768 gallery9/32 heading-below-fold; paragraph-nodes; scroll-proof-before-capture; mutations=3/3", flush=True)
+
     run_fixtures()
     # 760: Settings home render proof must use first-viewport markers.
     # The search-engine label and the Light/Dark/video switches sit
