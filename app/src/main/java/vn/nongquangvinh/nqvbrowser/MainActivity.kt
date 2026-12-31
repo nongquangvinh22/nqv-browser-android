@@ -11237,6 +11237,11 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryAnimationStarted = false
         var menuGeometryAnimationFinished = false
         var menuGeometryInstanceId = 0
+        // Offset diagnostics publish only after the layout/geometry pair,
+        // chained from the last published offset (see the scroll listener).
+        var menuDiagnosticLayoutPublished = false
+        var menuDiagnosticLastOffsetY = 0
+        var menuDiagnosticMaxScrollY = 0
         var menuGeometryPlacementPrepared = false
         var menuGeometryPlacementPending = false
         var menuGeometryAnimationStartQueued = false
@@ -11402,22 +11407,31 @@ open class MainActivity : android.app.Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             isFocusable = true
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            setOnScrollChangeListener { view, _, scrollY, _, oldScrollY ->
-                if (scrollY != oldScrollY) {
+            setOnScrollChangeListener { view, _, scrollY, _, _ ->
+                // Publish only after the layout/geometry pair: an offset
+                // before layout cannot chain to a session that does not
+                // exist yet, and transient entrance maxScrollY values would
+                // mismatch the measured layout.  Chain from the last
+                // *published* offset, not the callback's oldScrollY: legs
+                // suppressed by clamping (overscroll bounce, transient
+                // content/viewport changes) otherwise break or duplicate
+                // the chain (live: 1232 -> 898 published twice).
+                if (menuDiagnosticLayoutPublished) {
                     val menuScroll = view as ScrollView
-                    val contentHeight = menuScroll.getChildAt(0)?.height ?: 0
-                    val viewportHeight = (menuScroll.height - menuScroll.paddingTop - menuScroll.paddingBottom).coerceAtLeast(0)
-                    val maxScrollY = (contentHeight - viewportHeight).coerceAtLeast(0)
+                    // The measured layout maxScrollY, not a transient
+                    // content/viewport recomputation, so every offset
+                    // marker matches the published layout session.
+                    val maxScrollY = menuDiagnosticMaxScrollY
                     // Overscroll bounce reports raw scrollY outside the range;
                     // the diagnostic chain is the clamped content offset.
-                    val fromY = oldScrollY.coerceIn(0, maxScrollY)
                     val toY = scrollY.coerceIn(0, maxScrollY)
-                    if (fromY != toY) {
+                    if (toY != menuDiagnosticLastOffsetY) {
                         android.util.Log.i(
                             "NQV-Menu",
                             MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER + "|instance=" + System.identityHashCode(menuScroll) +
-                                "|from=" + fromY + "|to=" + toY + "|maxScrollY=" + maxScrollY
+                                "|from=" + menuDiagnosticLastOffsetY + "|to=" + toY + "|maxScrollY=" + maxScrollY
                         )
+                        menuDiagnosticLastOffsetY = toY
                     }
                 }
             }
@@ -11827,6 +11841,10 @@ open class MainActivity : android.app.Activity() {
             )
             menuGeometryComplete = true
             disposeMenuGeometryObservation()
+            // Sync the offset chain to the layout marker being published;
+            // the listener starts publishing only after this pair is out.
+            menuDiagnosticLastOffsetY = scroll.scrollY
+            menuDiagnosticMaxScrollY = metrics.maxScrollY
             android.util.Log.i("NQV-Menu",
                 MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
                     MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_LAYOUT + "|instance=" + System.identityHashCode(scroll) +
@@ -11849,6 +11867,7 @@ open class MainActivity : android.app.Activity() {
                     "|dockClearancePx=" + dockClearancePx + "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
                     "|navigationInsetBottomPx=" + navigationInsetBottomPx + "|passed=" + geometryPassed
             )
+            menuDiagnosticLayoutPublished = true
             if (!geometryPassed) {
                 android.util.Log.e("NQV-Menu",
                     MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists=" + (shareView != null) +

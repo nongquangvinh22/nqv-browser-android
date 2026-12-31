@@ -319,7 +319,7 @@ def validate_marker_classification(
                         "navigationInsetBottomPx": navigation_inset,
                     },
                     "scrollY": scroll_y, "rawScrollY": scroll_y, "geometry": None, "geometryInvalid": None,
-                    "dismissed": False, "dispatchBeforeAction": False,
+                    "dismissed": False, "dispatchBeforeAction": False, "lastOffset": None,
                 }
             else:
                 session = sessions.get(instance)
@@ -356,6 +356,14 @@ def validate_marker_classification(
             old_y = as_int(fields, "from", line_number, marker)
             new_y = as_int(fields, "to", line_number, marker)
             max_y = as_int(fields, "maxScrollY", line_number, marker)
+            # Live #1599: the exact offset 1232 -> 898 was published twice
+            # consecutively.  An offset is a state sample, not a one-shot
+            # transition proof like layout/geometry/dismissal, so an exact
+            # replay of the last accepted offset is idempotent and must not
+            # poison the chain.  A non-consecutive repeat, a repeat with a
+            # different maxScrollY, or any broken link below stays terminal.
+            if session["lastOffset"] == (old_y, new_y, max_y):
+                continue
             # Android ScrollView overscroll/bounce transiently reports a raw
             # scrollY outside [0, maxScrollY] (live #1595: 277 -> -17 -> 0).
             # The raw chain must still link exactly and the excursion is
@@ -370,6 +378,7 @@ def validate_marker_classification(
                 raise ValueError(f"menu diagnostic line {line_number} offset sequence/range mismatch for Dialog instance {instance}")
             session["rawScrollY"] = new_y
             session["scrollY"] = min(max(new_y, 0), max_y)
+            session["lastOffset"] = (old_y, new_y, max_y)
             continue
 
         if marker == "MENU_SCROLL_GEOMETRY":
@@ -1109,6 +1118,65 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         expected_instance_id=41,
     )
     assert bottom_bounce["active"]["scrollY"] == 500
+    # Live #1599: offset 1232 -> 898 published twice consecutively, then
+    # the chain continues from 898.  Exact consecutive replays (including
+    # a triplicate and a duplicated overscroll leg) are idempotent.
+    live_layout = (
+        layout.replace("scrollY=0", "scrollY=1232")
+        .replace("maxScrollY=500", "maxScrollY=1925")
+        .replace("contentHeight=900", "contentHeight=2325")
+    )
+    live_geometry = (
+        geometry.replace("contentHeight=900", "contentHeight=2325")
+        .replace("scrollRange=500", "scrollRange=1925")
+    )
+    def live_offset_line(frm, to):
+        return f"I/NQV-Menu: MENU_SCROLL_OFFSET|instance=41|from={frm}|to={to}|maxScrollY=1925"
+    duplicate_live = validate_marker_classification(
+        "\n".join((
+            live_layout, live_geometry,
+            live_offset_line(1232, 898), live_offset_line(1232, 898),
+            live_offset_line(1232, 898), live_offset_line(898, 1000),
+        )),
+        expected_instance_id=41,
+    )
+    assert duplicate_live["active"]["scrollY"] == 1000
+    duplicate_excursion = validate_marker_classification(
+        "\n".join((
+            layout, geometry, offset_line(0, 277), offset_line(277, -17),
+            offset_line(277, -17), offset_line(-17, 0),
+        )),
+        expected_instance_id=41,
+    )
+    assert duplicate_excursion["active"]["scrollY"] == 0
+    # Negative: only an exact consecutive replay is idempotent.  A repeat
+    # after another offset, a repeat with a different maxScrollY, a no-op
+    # offset, and a duplicate after dismissal all stay terminal.
+    reject(
+        "\n".join((
+            layout, geometry, offset_line(0, 277), offset_line(277, 100),
+            offset_line(0, 277),
+        )),
+        "offset sequence/range mismatch", "non-consecutive duplicate offset",
+    )
+    reject(
+        "\n".join((
+            layout, geometry, offset_line(0, 277),
+            offset_line(0, 277).replace("maxScrollY=500", "maxScrollY=501"),
+        )),
+        "offset sequence/range mismatch", "duplicate offset with different maxScrollY",
+    )
+    reject(
+        "\n".join((layout, geometry, offset_line(0, 0))),
+        "offset sequence/range mismatch", "no-op offset",
+    )
+    reject(
+        "\n".join((
+            layout, geometry, offset_line(0, 277), dismissed, dispatch,
+            offset_line(0, 277),
+        )),
+        "offset outside active Dialog instance", "duplicate offset after dismissal",
+    )
     # Offset before geometry (entrance settling) chains; readiness still
     # requires the geometry marker.
     pre_geometry = observe_menu_scroll_marker_publication(

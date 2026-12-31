@@ -1229,8 +1229,18 @@ def run_fixtures() -> None:
          "fun failMenuGeometryObservation(reason: String, details: String) {\n            if (menuGeometryComplete) return\n            menuGeometryComplete = true\n            Unit",
          "scroll_inset_layout_bounded_retry"),
         ("remove-success-cleanup", main_source,
-         'menuGeometryComplete = true\n            disposeMenuGeometryObservation()\n            android.util.Log.i("NQV-Menu",',
-         'menuGeometryComplete = true\n            Unit\n            android.util.Log.i("NQV-Menu",',
+         "menuGeometryComplete = true\n            disposeMenuGeometryObservation()\n"
+         "            // Sync the offset chain to the layout marker being published;\n"
+         "            // the listener starts publishing only after this pair is out.\n"
+         "            menuDiagnosticLastOffsetY = scroll.scrollY\n"
+         "            menuDiagnosticMaxScrollY = metrics.maxScrollY\n"
+         '            android.util.Log.i("NQV-Menu",',
+         "menuGeometryComplete = true\n            Unit\n"
+         "            // Sync the offset chain to the layout marker being published;\n"
+         "            // the listener starts publishing only after this pair is out.\n"
+         "            menuDiagnosticLastOffsetY = scroll.scrollY\n"
+         "            menuDiagnosticMaxScrollY = metrics.maxScrollY\n"
+         '            android.util.Log.i("NQV-Menu",',
          "scroll_inset_layout_bounded_retry"),
         ("remove-dismissal-cleanup", main_source,
          'trackAcceptanceDialog(dialog, "menu") {\n            menuGeometryComplete = true\n            disposeMenuGeometryObservation()',

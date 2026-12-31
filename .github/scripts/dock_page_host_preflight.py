@@ -197,6 +197,11 @@ def main() -> None:
         '"|navigationInsetBottomPx=" + navigationInsetBottomPx',
         "MENU_LAYOUT_SCROLL_INSET_REQUESTED|attempt=",
         "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
+        "if (menuDiagnosticLayoutPublished) {",
+        '"|from=" + menuDiagnosticLastOffsetY + "|to=" + toY',
+        "menuDiagnosticLastOffsetY = scroll.scrollY",
+        "menuDiagnosticMaxScrollY = metrics.maxScrollY",
+        "menuDiagnosticLayoutPublished = true",
         "if (!geometryPassed) {",
         "android.util.Log.e(",
     )

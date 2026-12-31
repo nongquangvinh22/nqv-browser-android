@@ -7735,6 +7735,10 @@ def main() -> None:
             violations.append("overscroll-raw-chain")
         if 'session["scrollY"] = min(max(new_y, 0), max_y)' not in candidate:
             violations.append("overscroll-clamp")
+        if 'if session["lastOffset"] == (old_y, new_y, max_y):' not in candidate:
+            violations.append("duplicate-offset-idempotent")
+        if 'session["lastOffset"] = (old_y, new_y, max_y)' not in candidate:
+            violations.append("duplicate-offset-recorded")
         return tuple(violations)
 
     if publication_window_violations(menu_scroll_policy_text):
@@ -7751,6 +7755,8 @@ def main() -> None:
         ('"offset published before layout"', "offset-before-layout-pending"),
         ('session["rawScrollY"] = new_y', "overscroll-raw-chain"),
         ('session["scrollY"] = min(max(new_y, 0), max_y)', "overscroll-clamp"),
+        ('if session["lastOffset"] == (old_y, new_y, max_y):', "duplicate-offset-idempotent"),
+        ('session["lastOffset"] = (old_y, new_y, max_y)', "duplicate-offset-recorded"),
     ):
         mutated_policy = menu_scroll_policy_text.replace(anchor, "window_text = log_text")
         if violation not in publication_window_violations(mutated_policy):
