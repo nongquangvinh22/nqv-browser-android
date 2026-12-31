@@ -196,6 +196,41 @@ def menu_closed_nonobservation_slice_seconds(
     return reserve_cap
 
 
+def menu_closed_attempt_phase_timeout(
+    boundary_remaining_seconds: float,
+    phase_max_seconds: float,
+) -> float | None:
+    """Cap one attempt phase at the non-observation attempt boundary.
+
+    #1598 (761): one title-only unknown sample (samples=1,
+    lastState=unknown, target menu-state:closed in
+    settings-background-preferences) left the two-sample proof to the
+    recovery attempt, but only owner/readiness, identity, progress
+    fallback and result reads honoured the attempt slice. Warm/cold
+    dispatch, receipt reconciliation and a progress wait whose
+    fallback cap had already collapsed below 0.12s still ran to the
+    original deadline, burning the reserve for the samples still
+    needed and exhausting the waiter at that one unknown sample.
+    Every phase of a bounded attempt now gets at most the time left
+    to its attempt boundary; at/past the boundary it does not start
+    (None) and the caller raises the typed non-observation so the
+    waiter recovers inside the preserved reserve. A phase that
+    publishes inside the boundary is classified normally; the
+    deadline, two-sample proof and owner/nonce checks are unchanged.
+    """
+    boundary_remaining = float(boundary_remaining_seconds)
+    phase_max = float(phase_max_seconds)
+    if (
+        not math.isfinite(boundary_remaining)
+        or not math.isfinite(phase_max)
+        or phase_max <= 0.0
+    ):
+        raise ValueError("menu attempt phase budget must be finite and positive")
+    if boundary_remaining <= 0.05:
+        return None
+    return min(phase_max, boundary_remaining)
+
+
 def menu_closed_layout_slice_seconds(
     remaining_seconds: float,
     samples_needed: int,
@@ -4384,6 +4419,28 @@ def run_fixtures() -> int:
     assert abs(
         menu_closed_layout_slice_seconds(9.0, 2, False) - 3.45
     ) < 0.001
+    # #1598 live shape: title-only unknown sample, then the recovery
+    # attempt's owner/readiness phases consume its slice. Dispatch,
+    # receipt and progress phases at/past the attempt boundary must
+    # not start (None -> typed non-observation, reserve preserved);
+    # inside the boundary each phase is capped to the boundary, and
+    # invalid budgets fail closed.
+    assert menu_closed_attempt_phase_timeout(0.0, 0.50) is None
+    assert menu_closed_attempt_phase_timeout(0.05, 3.0) is None
+    assert menu_closed_attempt_phase_timeout(-1.0, 1.5) is None
+    assert abs(menu_closed_attempt_phase_timeout(0.30, 0.50) - 0.30) < 0.001
+    assert abs(menu_closed_attempt_phase_timeout(2.45, 3.0) - 2.45) < 0.001
+    assert abs(menu_closed_attempt_phase_timeout(9.0, 0.50) - 0.50) < 0.001
+    for invalid_phase_budget in (
+        (float("nan"), 0.50), (float("inf"), 0.50),
+        (1.0, 0.0), (1.0, -0.50), (1.0, float("nan")),
+    ):
+        try:
+            menu_closed_attempt_phase_timeout(*invalid_phase_budget)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid menu attempt phase budget was accepted")
     # #1588: raw-closed sample1 leaves exactly the final-sample floor;
     # identity polling gets its 0.20s cushion and still leaves the 2.00s
     # dispatch floor. Ample budgets keep the recovery reserve, while a

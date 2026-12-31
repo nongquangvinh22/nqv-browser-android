@@ -378,6 +378,7 @@ from ui_observation_recovery import (
     app_view_owner_probe_deadline,
     app_view_snapshot_progress_timeout,
     menu_closed_nonobservation_slice_seconds,
+    menu_closed_attempt_phase_timeout,
     menu_closed_layout_slice_seconds,
     menu_closed_proof_reserve_seconds,
     menu_identity_poll_slice_seconds,
@@ -6837,11 +6838,12 @@ def application_ui_tree_snapshot(
         # Reuse only the verified owner generation, but keep the new nonce,
         # broadcast and receipt read in one ADB shell process. The pair shares
         # the pre-existing 500ms reserve; neither command gets a separate cap.
-        dispatch_remaining = deadline - time.monotonic()
-        if dispatch_remaining <= 0.05:
-            raise UiObservationUnavailableError(
-                "warm app-view snapshot lost its bounded dispatch/receipt reserve"
-            )
+        # #1598: dispatch/receipt are attempt phases like owner/
+        # readiness; cap them at the non-observation attempt boundary
+        # so a slow dispatch cannot burn the closed-proof reserve
+        # after a title-only unknown sample. At the boundary the
+        # nonce is reserved but never sent and the typed transport
+        # non-observation lets the waiter recover in the reserve.
         if not re.fullmatch(r"nqv-view-[0-9]+", request_id):
             raise RuntimeError("warm app-view snapshot requestId is not a safe shell token")
         receipt_separator = "\n__NQV_WARM_UI_TREE_RECEIPT__\n"
@@ -6853,6 +6855,19 @@ def application_ui_tree_snapshot(
                 raise RuntimeError("warm app-view requestId duplicate before dispatch: " + request_id)
             seen_request_ids.add(request_id)
         current_request_id = request_id
+        dispatch_remaining = nonobservation_deadline - time.monotonic()
+        warm_dispatch_timeout = menu_closed_attempt_phase_timeout(
+            dispatch_remaining,
+            APP_VIEW_WARM_SNAPSHOT_DISPATCH_RECEIPT_RESERVE_SECONDS,
+        )
+        if warm_dispatch_timeout is None:
+            raise _dispatch_transport_error(
+                "warm app-view snapshot dispatch withheld at the menu "
+                "attempt boundary to preserve the closed-proof reserve; "
+                f"requestId={request_id}",
+                "warm-receipt-unavailable", request_id,
+                expected_activity, expected_process,
+            )
         warm_dispatch_timed_out = False
         warm_dispatch_returncode = None
         try:
@@ -6880,7 +6895,7 @@ def application_ui_tree_snapshot(
         if separator_position < 0:
             if warm_dispatch_timed_out:
                 receipt_output = _read_warm_snapshot_receipt_after_transport_timeout(
-                    package, receipt_path, deadline
+                    package, receipt_path, nonobservation_deadline
                 )
                 if receipt_output:
                     # This is the exact already-issued requestId; never rebroadcast it.
@@ -6925,12 +6940,26 @@ def application_ui_tree_snapshot(
                 separator_position + len(receipt_separator):
             ]
     else:
-        dispatch_timeout = _deadline_step_timeout(3.0, "cold-broadcast")
+        # #1598: cold broadcast + receipt read are attempt phases;
+        # cap both at the non-observation attempt boundary instead
+        # of the original deadline so they cannot burn the reserve
+        # for the closed samples still needed.
         if seen_request_ids is not None:
             if request_id in seen_request_ids:
                 raise RuntimeError("cold app-view requestId duplicate before dispatch: " + request_id)
             seen_request_ids.add(request_id)
         current_request_id = request_id
+        dispatch_timeout = menu_closed_attempt_phase_timeout(
+            nonobservation_deadline - time.monotonic(), 3.0,
+        )
+        if dispatch_timeout is None:
+            raise _dispatch_transport_error(
+                "cold app-view snapshot dispatch withheld at the menu "
+                "attempt boundary to preserve the closed-proof reserve; "
+                f"requestId={request_id}",
+                "cold-receipt-missing", request_id,
+                expected_activity, expected_process,
+            )
         broadcast_timed_out = False
         broadcast_output = ""
         try:
@@ -6953,10 +6982,17 @@ def application_ui_tree_snapshot(
                 flush=True,
             )
         receipt_read_timed_out = False
+        receipt_read_timeout = menu_closed_attempt_phase_timeout(
+            nonobservation_deadline - time.monotonic(), 1.5,
+        )
         try:
+            if receipt_read_timeout is None:
+                raise BoundedAdbCommandTimeout(
+                    "cold receipt read withheld at the menu attempt boundary"
+                )
             receipt_result = bounded_adb_command(
                 ["shell", "run-as", package, "cat", receipt_path],
-                timeout=_deadline_step_timeout(1.5, "cold-receipt-read"),
+                timeout=receipt_read_timeout,
                 check=False,
                 return_result=True,
             )
@@ -7140,6 +7176,22 @@ def application_ui_tree_snapshot(
             )
         if 0.12 <= progress_fallback_cap < progress_timeout:
             progress_timeout = progress_fallback_cap
+            menu_retry_state["progress_fallback_preserved"] = True
+        elif proof_reserve_seconds > 0.0 and progress_fallback_cap < 0.12:
+            # #1598: dispatch/receipt overhead already consumed the
+            # attempt slice, so the fallback cap collapsed below its
+            # 0.12s minimum and the full watchdog wait burned the
+            # reserve for the samples still needed (761: samples=1,
+            # lastState=unknown). Cap at the attempt boundary itself
+            # (possibly zero: one already-published progress read is
+            # still classified, an unpublished nonce becomes the
+            # typed progress non-observation in the preserved
+            # reserve). Needed=2 keeps this boundary; only the
+            # needed!=2 final-sample route above may use its floor.
+            progress_timeout = min(
+                progress_timeout,
+                max(0.0, nonobservation_deadline - progress_started),
+            )
             menu_retry_state["progress_fallback_preserved"] = True
     progress_deadline = progress_started + progress_timeout
 
@@ -7865,8 +7917,13 @@ def application_ui_tree_snapshot(
         " request=" + request_id,
         flush=True
     )
-    cleanup_remaining = deadline - time.monotonic()
-    if cleanup_remaining > 0.05:
+    # #1598: cache cleanup is an attempt phase too; it must not
+    # spend the reserve for a closed sample still needed after this
+    # one lands. Skip it at/past the attempt boundary.
+    cleanup_timeout = menu_closed_attempt_phase_timeout(
+        nonobservation_deadline - time.monotonic(), 0.10,
+    )
+    if cleanup_timeout is not None:
         try:
             cleanup_paths = [
                 cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
@@ -7881,7 +7938,7 @@ def application_ui_tree_snapshot(
                 ])
             bounded_adb_command(
                 ["shell", "run-as", package, "rm", "-f", *cleanup_paths],
-                timeout=min(0.10, cleanup_remaining),
+                timeout=cleanup_timeout,
                 check=False,
             )
         except Exception as cleanup_error:
@@ -22535,6 +22592,14 @@ def _test_menu_deferred_hwui_retry_fixtures():
                         transport_kind="progress-not-published",
                         progress_state="queued-not-started",
                     )
+                    if "unknown-sample" in dispatches:
+                        # #1598: after a title-only unknown sample the
+                        # real snapshot binds recovery to that sample's
+                        # exact owner identity, not the pre-tap root.
+                        transport_context["previous_identity"] = dict(
+                            previous_identity,
+                            requestId="nqv-view-1587001",
+                        )
                     if action == "invalid-progress-not-published":
                         transport_context["readiness"] = dict(
                             readiness, pid=pid + 1
@@ -23472,6 +23537,42 @@ def _test_menu_deferred_hwui_retry_fixtures():
             "samples inside the original deadline: "
             + repr((live1587_state, len(live1587_samples),
                     live1587_dispatches, live1587_clock))
+        )
+    # #1598 live shape (761 settings-background-preferences): one
+    # title-only unknown sample, then a progress non-observation
+    # whose dispatch/progress phases are capped at the attempt
+    # boundary, preserving the 4.60s two-sample reserve; two closed
+    # samples then land inside the original 10s. Negative phase
+    # budgets are covered in ui_observation_recovery fixtures.
+    live1598_clock = {}
+    (live1598_state, _, live1598_samples), live1598_dispatches = (
+        stall_sequence_waiter(
+            ["unknown-sample", "progress-not-published",
+             "sample-a", "sample-b"],
+            durations={
+                "unknown-sample": 4.900,
+                "progress-not-published": 0.300,
+                "sample-a": 1.300, "sample-b": 1.300,
+            },
+            clock_log=live1598_clock,
+            previous_root=closed_root(previous_identity["requestId"]),
+        )
+    )
+    if (
+        live1598_state != "closed"
+        or len(live1598_samples) != 3
+        or live1598_samples[0].get("rawState") != "unknown"
+        or live1598_dispatches != [
+            "unknown-sample", "progress-not-published",
+            "sample-a", "sample-b",
+        ]
+        or live1598_clock.get("elapsed", 99.0) >= 10.0
+    ):
+        raise AssertionError(
+            "#1598 unknown sample plus boundary-capped progress "
+            "non-observation did not recover to two closed samples: "
+            + repr((live1598_state, len(live1598_samples),
+                    live1598_dispatches, live1598_clock))
         )
     # #1588: a slow raw-closed sample1 leaves exactly poll + final
     # floor. Stable stays unknown until sample2; identity polling must

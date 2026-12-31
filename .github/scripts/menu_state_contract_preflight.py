@@ -1977,7 +1977,9 @@ def contract(source: str) -> tuple[str, ...]:
         return ("menu-warm-snapshot-dispatch-receipt-reserve-not-preserved",)
 
     # A timed-out warm compound shell command may have delivered its nonce.
-    # Reconcile only that receipt, under the original deadline, before giving up.
+    # Reconcile only that receipt, under the attempt boundary (#1598:
+    # never the original deadline, which would burn the closed-proof
+    # reserve), before giving up.
     receipt_reconcile_fn = defs.get("_read_warm_snapshot_receipt_after_transport_timeout")
     receipt_reconcile_source = (
         ast.get_source_segment(source, receipt_reconcile_fn)
@@ -2053,7 +2055,7 @@ def contract(source: str) -> tuple[str, ...]:
     ] if snapshot_fn is not None else []
     expected_reconcile_caller = ast.parse(
         "receipt_output = _read_warm_snapshot_receipt_after_transport_timeout("
-        "package, receipt_path, deadline)",
+        "package, receipt_path, nonobservation_deadline)",
         mode="exec",
     ).body[0]
     reconcile_timeout_guards = [
@@ -2517,8 +2519,25 @@ def menu_shared_fresh_nonce_retry_contract_violations(source: str) -> tuple[str,
         "receipt_missing_transport = (",
         "result_code in (None, 100)",
         "outcome=receipt-read-timeout",
+        # #1598: every attempt phase (warm/cold dispatch, receipt
+        # reconcile/read, collapsed progress cap, cleanup) is capped
+        # at the non-observation attempt boundary, never the
+        # original deadline, after a title-only unknown sample.
+        "warm_dispatch_timeout = menu_closed_attempt_phase_timeout(",
+        "dispatch_remaining = nonobservation_deadline - time.monotonic()",
+        "package, receipt_path, nonobservation_deadline",
+        "\n        dispatch_timeout = menu_closed_attempt_phase_timeout(",
+        "receipt_read_timeout = menu_closed_attempt_phase_timeout(",
+        "timeout=receipt_read_timeout,",
+        "max(0.0, nonobservation_deadline - progress_started),",
+        "cleanup_timeout = menu_closed_attempt_phase_timeout(",
+        "timeout=cleanup_timeout,",
     )
     if any(token not in snapshot_source for token in required_transport_snapshot_tokens):
+        return ("menu-dispatch-transport-not-deferred-to-waiter",)
+    # #1598: both the withheld-dispatch and missing-receipt warm paths
+    # grant the same typed transport recovery; losing either is terminal.
+    if snapshot_source.count('"warm-receipt-unavailable", request_id,') != 2:
         return ("menu-dispatch-transport-not-deferred-to-waiter",)
     required_cold_snapshot_tokens = (
         "and not warm_candidate",
@@ -2648,8 +2667,8 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
         ),
         (
             "warm-receipt-transport-grant-removed",
-            '"warm-receipt-unavailable", request_id,',
-            '"warm-receipt-terminal", request_id,',
+            'dispatch_message,\n                    "warm-receipt-unavailable", request_id,',
+            'dispatch_message,\n                    "warm-receipt-terminal", request_id,',
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
         (
@@ -2730,6 +2749,42 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
             "result_code in (None, 0, 100)",
             "menu-dispatch-transport-not-deferred-to-waiter",
         ),
+        (
+            "warm-dispatch-attempt-boundary-removed",
+            "warm_dispatch_timeout = menu_closed_attempt_phase_timeout(",
+            "warm_dispatch_timeout = min(",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "warm-receipt-reconcile-boundary-removed",
+            "package, receipt_path, nonobservation_deadline",
+            "package, receipt_path, deadline",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "cold-dispatch-attempt-boundary-removed",
+            "\n        dispatch_timeout = menu_closed_attempt_phase_timeout(",
+            "\n        dispatch_timeout = _deadline_step_timeout(",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "cold-receipt-attempt-boundary-removed",
+            "receipt_read_timeout = menu_closed_attempt_phase_timeout(",
+            "receipt_read_timeout = min(",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "collapsed-progress-boundary-cap-removed",
+            "max(0.0, nonobservation_deadline - progress_started),",
+            "progress_timeout,",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
+        (
+            "cleanup-attempt-boundary-removed",
+            "cleanup_timeout = menu_closed_attempt_phase_timeout(",
+            "cleanup_timeout = min(",
+            "menu-dispatch-transport-not-deferred-to-waiter",
+        ),
     )
     for label, before, after, expected_reason in checks:
         if source.count(before) != 1:
@@ -2742,7 +2797,7 @@ def run_menu_shared_fresh_nonce_retry_mutations(source: str) -> None:
                 + repr(violations)
             )
     print(
-        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample=31/31",
+        "[preflight][menu-shared-fresh-nonce-retry-mutations] PASS command/HWUI/internal-app-view/forwarding/error-reset/terminal-reset/streak-preservation/quiescence/cooldown/warm-revalidation/cold-grant/transport/identity/progress/final-sample/attempt-phase-boundary=37/37",
         flush=True,
     )
 
@@ -7483,8 +7538,8 @@ def run_warm_snapshot_receipt_reconciliation_mutations(source: str) -> None:
     mutations = (
         (
             "receipt path remains same nonce",
-            "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, receipt_path, deadline\n                )",
-            "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, cache_path, deadline\n                )",
+            "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, receipt_path, nonobservation_deadline\n                )",
+            "_read_warm_snapshot_receipt_after_transport_timeout(\n                    package, cache_path, nonobservation_deadline\n                )",
         ),
         (
             "receipt timeout derives from original deadline",
