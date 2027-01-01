@@ -77,23 +77,102 @@ object NativeAdBlockManager {
     private val refreshExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NQV-Adblock-Refresh").apply { isDaemon = true }
     }
+    private val initializationExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NQV-Adblock-Init").apply { isDaemon = true }
+    }
+    private val cosmeticExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NQV-Adblock-Cosmetic").apply { isDaemon = true }
+    }
+    private val initializationCallbacksLock = Any()
+    private val initializationCallbacks = ArrayList<() -> Unit>()
+    @Volatile private var initializationScheduled = false
 
     @Volatile private var engine: AdblockEngine? = null
     @Volatile private var ready = false
     @Volatile private var cachedRuleCount = 0
     @Volatile private var loadedListCount = 0
 
+    private inline fun <T> measureInitializationPhase(context: Context, phase: String, block: () -> T): T {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        return try {
+            block()
+        } finally {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                Log.i(
+                    TAG,
+                    "INIT_PHASE|phase=$phase|elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L) +
+                        "|thread=" + Thread.currentThread().name
+                )
+            }
+        }
+    }
+
+    /** Native JNI/filter setup is disk/CPU work and must not execute on the UI Looper. */
+    fun initializeAsync(context: Context, onComplete: (() -> Unit)? = null) {
+        val app = context.applicationContext
+        var schedule = false
+        var alreadyInitialized = false
+        synchronized(initializationCallbacksLock) {
+            if (engine != null) {
+                alreadyInitialized = true
+            } else {
+                onComplete?.let { initializationCallbacks.add(it) }
+                if (!initializationScheduled) {
+                    initializationScheduled = true
+                    schedule = true
+                }
+            }
+        }
+        if (alreadyInitialized) {
+            onComplete?.let { callback -> Handler(Looper.getMainLooper()).post { callback() } }
+            return
+        }
+        if (!schedule) return
+        initializationExecutor.execute {
+            initialize(app)
+            val callbacks = synchronized(initializationCallbacksLock) {
+                initializationScheduled = false
+                initializationCallbacks.toList().also { initializationCallbacks.clear() }
+            }
+            if (callbacks.isNotEmpty()) {
+                Handler(Looper.getMainLooper()).post {
+                    callbacks.forEach { callback ->
+                        runCatching { callback() }.onFailure {
+                            Log.e(TAG, "INITIALIZATION_CALLBACK_FAILED", it)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Synchronous entry point is retained for WebView resource-worker calls only.
+     * All startup/UI entry points use initializeAsync() or cached read-only state.
+     */
     fun initialize(context: Context) {
         if (engine != null) return
         synchronized(initLock) {
             if (engine != null) return
+            val initializeStartedAt = android.os.SystemClock.elapsedRealtime()
             runCatching {
-                removeDisallowedLegacyCaches(context.applicationContext)
-                val created = AdblockEngine.create()
-                val cached = readCachedLists(context.applicationContext)
+                measureInitializationPhase(context, "remove-legacy-cache") {
+                    removeDisallowedLegacyCaches(context.applicationContext)
+                }
+                val created = measureInitializationPhase(context, "rust-engine-create") {
+                    AdblockEngine.create()
+                }
+                val cached = measureInitializationPhase(context, "read-cached-filter-lists") {
+                    readCachedLists(context.applicationContext)
+                }
                 val initialRules = (builtInRules + cached).joinToString("\n")
-                val listsLoaded = created.loadFilterList(initialRules)
-                check(loadBundledResources(context.applicationContext, created)) {
+                val listsLoaded = measureInitializationPhase(context, "rust-load-filter-list") {
+                    created.loadFilterList(initialRules)
+                }
+                check(measureInitializationPhase(context, "load-approved-cosmetic-resources") {
+                    loadBundledResources(context.applicationContext, created)
+                }) {
                     "Không nạp được tài nguyên cosmetic/scriptlet của adblock-rust."
                 }
                 if (listsLoaded) {
@@ -103,11 +182,13 @@ object NativeAdBlockManager {
                 }
                 engine = created
                 if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-                    val probe = created.checkNetworkRequest(
-                        "https://doubleclick.net/nqv-browser-rust-self-test.png",
-                        "https://nqv-fixture.test/browser-fixture.html",
-                        "image"
-                    )
+                    val probe = measureInitializationPhase(context, "rust-network-self-test") {
+                        created.checkNetworkRequest(
+                            "https://doubleclick.net/nqv-browser-rust-self-test.png",
+                            "https://nqv-fixture.test/browser-fixture.html",
+                            "image"
+                        )
+                    }
                     Log.i(TAG, "INIT ready=$ready listsLoaded=$listsLoaded rules=$cachedRuleCount " +
                         "networkSelfTest.matched=${probe.matched} exception=${probe.exception}")
                 }
@@ -115,13 +196,18 @@ object NativeAdBlockManager {
                 Log.e(TAG, "Không thể khởi tạo adblock-rust", it)
                 ready = false
             }
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                Log.i(
+                    TAG,
+                    "INITIALIZE_COMPLETE|elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - initializeStartedAt).coerceAtLeast(0L) +
+                        "|ready=$ready|thread=" + Thread.currentThread().name
+                )
+            }
         }
     }
 
-    fun isReady(context: Context): Boolean {
-        initialize(context.applicationContext)
-        return ready
-    }
+    fun isReady(context: Context): Boolean = ready
 
     fun hasCachedRules(context: Context): Boolean =
         listOfCachedLists(context.applicationContext).isNotEmpty()
@@ -133,15 +219,9 @@ object NativeAdBlockManager {
         }
     }
 
-    fun ruleCount(context: Context): Int {
-        initialize(context.applicationContext)
-        return cachedRuleCount
-    }
+    fun ruleCount(context: Context): Int = cachedRuleCount
 
-    fun loadedListCount(context: Context): Int {
-        initialize(context.applicationContext)
-        return loadedListCount
-    }
+    fun loadedListCount(context: Context): Int = loadedListCount
 
     fun lastUpdatedText(context: Context): String {
         val stamp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -184,7 +264,9 @@ object NativeAdBlockManager {
     }
 
     fun cosmeticResources(context: Context, pageUrl: String): CosmeticResources? {
-        initialize(context.applicationContext)
+        // Called from WebViewClient callbacks on the UI Looper: never synchronously
+        // initialize JNI/filter state while chrome and navigation are being rendered.
+        if (engine == null || !ready) return null
         val readLock = engineGate.readLock()
         readLock.lock()
         try {
@@ -197,6 +279,27 @@ object NativeAdBlockManager {
         }
     }
 
+    /** Run JNI selector/scriptlet lookup off-main and deliver only the result on the UI Looper. */
+    fun cosmeticResourcesAsync(
+        context: Context,
+        pageUrl: String,
+        callback: (CosmeticResources?) -> Unit
+    ) {
+        val app = context.applicationContext
+        val query: () -> Unit = {
+            cosmeticExecutor.execute {
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val resources = cosmeticResources(app, pageUrl)
+                if ((app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    Log.i(TAG, "COSMETIC_LOOKUP|elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L) +
+                        "|thread=" + Thread.currentThread().name + "|url=" + pageUrl.take(160))
+                }
+                Handler(Looper.getMainLooper()).post { callback(resources) }
+            }
+        }
+        if (engine == null || !ready) initializeAsync(app, query) else query()
+    }
     private fun loadBundledResources(context: Context, target: AdblockEngine): Boolean {
         return runCatching {
             val json = context.assets.open("adblock/resources.json")

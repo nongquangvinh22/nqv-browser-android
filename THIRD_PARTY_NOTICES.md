@@ -1,11 +1,11 @@
 # Third-party notices — NQV Browser 2.0.3
 
-## Brave adblock-rust JNI wrapper
+## adblock-rust JNI wrapper
 
 - Dependency: `io.github.mlm-games:adblock:0.1.3`
 - Wrapper source: https://github.com/mlm-games/adblock-rs-kt-wrapper
 - Upstream engine: https://github.com/brave/adblock-rust
-- Engine: Brave adblock-rust 0.13.x, called through Kotlin/JNI.
+- Engine: adblock-rust 0.13.2, called through Kotlin/JNI; upstream source: https://github.com/brave/adblock-rust.
 - Wrapper license: Mozilla Public License 2.0 (MPL-2.0); see [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt).
 - The published AAR supplies prebuilt Android native libraries. Build uses JDK 21.
 - The published AAR contains an upstream `assets/adblock/resources.json` with GPL-3.0 scriptlet/redirect data. NQV Browser deliberately does **not** redistribute that payload: `app/src/main/assets/adblock/resources.json` overlays it with the project-owned empty JSON Resource array `[]`, and CI inspects the built APK to enforce the exact two-byte asset.

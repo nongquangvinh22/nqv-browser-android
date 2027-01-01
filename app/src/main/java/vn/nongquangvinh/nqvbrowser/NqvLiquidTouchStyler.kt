@@ -19,6 +19,8 @@ import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.AbsSeekBar
 import android.widget.CompoundButton
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ProgressBar
@@ -26,6 +28,7 @@ import android.webkit.WebView
 import androidx.dynamicanimation.animation.DynamicAnimation
 import androidx.dynamicanimation.animation.SpringAnimation
 import androidx.dynamicanimation.animation.SpringForce
+import com.example.liquidglass.GlassMaterial
 import com.example.liquidglass.LiquidGlassView
 import java.util.WeakHashMap
 import kotlin.math.max
@@ -40,28 +43,66 @@ import kotlin.math.min
  */
 internal object NqvLiquidTouchStyler {
     private val passiveViews = WeakHashMap<View, NqvTouchHaloDrawable>()
-    private const val NATIVE_SURFACE_LIMIT = 4
+    private const val NATIVE_SURFACE_LIMIT = 12
 
     fun install(root: View?, nativeSurfaceLimit: Int = NATIVE_SURFACE_LIMIT) {
         if (root == null) return
         val activityManager = root.context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         val powerManager = root.context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
         val emulator = isEmulatorBuild()
-        val allowNativeLens = !emulator &&
+        // QWEA's blur path is GPU-backed from API 31 onward. Avoid its CPU
+        // pixel-processing path on Android 10/11, where only the spring/rim
+        // material should run.
+        val allowNativeLens = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !emulator &&
             root.isHardwareAccelerated &&
             !activityManager.isLowRamDevice &&
             !powerManager.isPowerSaveMode
         if (emulator) {
             Log.i("NQV-LiquidTouch", "RENDERER_FALLBACK|reason=emulator|renderer=spring_radial")
         }
-        val state = InstallState(
-            if (allowNativeLens) nativeSurfaceLimit.coerceIn(0, NATIVE_SURFACE_LIMIT) else 0
+        val selectedLimit = if (allowNativeLens) {
+            nativeSurfaceLimit.coerceIn(0, NATIVE_SURFACE_LIMIT)
+        } else 0
+        Log.i(
+            "NQV-LiquidTouch",
+            "RENDERER_SELECTION|api=${Build.VERSION.SDK_INT}|emulator=$emulator|" +
+                "hardware=${root.isHardwareAccelerated}|lowRam=${activityManager.isLowRamDevice}|" +
+                "powerSave=${powerManager.isPowerSaveMode}|nativeLimit=$selectedLimit|" +
+                "renderer=" + when {
+                    emulator -> "spring_radial_emulator"
+                    !allowNativeLens -> "spring_radial_fallback"
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> "qwea_sdf_agsl"
+                    else -> "qwea_gpu_rendereffect"
+                }
         )
+        val state = InstallState(selectedLimit)
         if (root is ViewGroup) {
             installInto(root, state)
         } else {
             attachPassive(root, springScale = false)
         }
+    }
+
+    fun updateGlassTheme(root: View?, dark: Boolean, excluded: View? = null) {
+        if (root == null) return
+        fun visit(view: View) {
+            if (view is NqvFallbackTouchContainer) {
+                view.refreshGlassTheme()
+            }
+            if (view !== excluded && view is LiquidGlassView) {
+                view.glassTint = if (view is NqvQweaTouchContainer) {
+                    if (dark) Color.argb(28, 48, 48, 52) else Color.argb(28, 255, 255, 255)
+                } else {
+                    if (dark) Color.argb(26, 48, 48, 52) else Color.argb(22, 255, 255, 255)
+                }
+                view.invalidate()
+            }
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+            }
+        }
+        visit(root)
     }
 
     private fun isEmulatorBuild(): Boolean {
@@ -78,7 +119,13 @@ internal object NqvLiquidTouchStyler {
         var nativeSurfacesRemaining: Int
     )
 
-    private fun installInto(parent: ViewGroup, state: InstallState) {
+    private fun installInto(
+        parent: ViewGroup,
+        state: InstallState,
+        insideScrollableAncestor: Boolean = false
+    ) {
+        val descendantsInsideScrollableContainer = insideScrollableAncestor ||
+            parent is ScrollView || parent is HorizontalScrollView
         var index = 0
         while (index < parent.childCount) {
             val child = parent.getChildAt(index)
@@ -103,40 +150,56 @@ internal object NqvLiquidTouchStyler {
                     index++
                 }
                 isAtomicClickTarget(child) -> {
-                    val parentParams = child.layoutParams
-                    val oldBackground = child.background
-                    val wrapper = createContainer(child.context, state)
-                    wrapper.minimumWidth = child.minimumWidth
-                    wrapper.minimumHeight = child.minimumHeight
-                    // The wrapped child already owns its accessible label and click action.
-                    // Exposing the same label on the visual wrapper creates duplicate nodes
-                    // in TalkBack/UIAutomator (for example two identical "Close tab" actions).
-                    wrapper.contentDescription = null
-                    wrapper.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    wrapper.isEnabled = child.isEnabled
-                    wrapper.background = oldBackground ?: fallbackSurface(child.context)
-                    child.background = null
-                    wrapper.setOnClickListener {
-                        if (child.isEnabled) child.performClick()
-                    }
-                    // A View cannot be attached to two parents. Detach first, then
-                    // place it inside the glass surface and reinsert at its old index.
-                    parent.removeViewAt(index)
-                    wrapper.addView(
-                        child,
-                        FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
+                    if (!NqvLiquidTouchStylingPolicy.shouldWrapAtomicClickTarget(
+                            descendantsInsideScrollableContainer
                         )
-                    )
-                    parent.addView(wrapper, index, parentParams)
-                    index++
+                    ) {
+                        // A clickable wrapper inside a ScrollView can become the touch
+                        // target before a drag begins. Keep the original click row in the
+                        // scroll chain and add only a non-consuming halo/spring listener.
+                        attachPassive(child, springScale = true)
+                        index++
+                    } else {
+                        val parentParams = child.layoutParams
+                        val oldBackground = child.background
+                        val wrapper = createContainer(child.context, state)
+                        wrapper.minimumWidth = child.minimumWidth
+                        wrapper.minimumHeight = child.minimumHeight
+                        // The wrapped child already owns its accessible label and click action.
+                        // Exposing the same label on the visual wrapper creates duplicate nodes
+                        // in TalkBack/UIAutomator (for example two identical "Close tab" actions).
+                        wrapper.contentDescription = null
+                        wrapper.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        wrapper.isEnabled = child.isEnabled
+                        wrapper.background = oldBackground ?: fallbackSurface(child.context)
+                        if (wrapper is NqvFallbackTouchContainer) {
+                            wrapper.usesStylerFallbackSurface = oldBackground == null
+                        }
+                        child.background = null
+                        wrapper.setOnClickListener {
+                            if (child.isEnabled) child.performClick()
+                        }
+                        // A View cannot be attached to two parents. Detach first, then
+                        // place it inside the glass surface and reinsert at its old index.
+                        parent.removeViewAt(index)
+                        wrapper.addView(
+                            child,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                        parent.addView(wrapper, index, parentParams)
+                        index++
+                    }
                 }
                 else -> {
                     if (child.isClickable || child.isLongClickable) {
                         attachPassive(child, springScale = child.isClickable)
                     }
-                    if (child is ViewGroup) installInto(child, state)
+                    if (child is ViewGroup) {
+                        installInto(child, state, descendantsInsideScrollableContainer)
+                    }
                     index++
                 }
             }
@@ -164,7 +227,7 @@ internal object NqvLiquidTouchStyler {
     }
 
     private fun createContainer(context: Context, state: InstallState): FrameLayout {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             state.nativeSurfacesRemaining > 0
         ) {
             val native = runCatching { NqvQweaTouchContainer(context) }.getOrNull()
@@ -231,12 +294,29 @@ internal object NqvLiquidTouchStyler {
         })
     }
 
-    private fun fallbackSurface(context: Context): Drawable =
-        GradientDrawable().apply {
-            setColor(Color.argb(196, 250, 252, 250))
-            setStroke(dp(context, 1f), Color.argb(220, 255, 255, 255))
+    internal fun fallbackSurface(context: Context): Drawable {
+        val dark = runCatching {
+            context.getSharedPreferences("nqv_browser", Context.MODE_PRIVATE)
+                .getBoolean("dark_glass_enabled", false)
+        }.getOrDefault(false)
+        return GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            if (dark) intArrayOf(
+                Color.argb(128, 62, 62, 66),
+                Color.argb(92, 30, 30, 34)
+            ) else intArrayOf(
+                Color.argb(126, 255, 255, 255),
+                Color.argb(86, 232, 233, 236)
+            )
+        ).apply {
+            setStroke(dp(context, 1f), if (dark) {
+                Color.argb(220, 226, 228, 232)
+            } else {
+                Color.argb(224, 255, 255, 255)
+            })
             cornerRadius = dp(context, 18f).toFloat()
         }
+    }
 
     private fun dp(context: Context, value: Float): Int =
         (value * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
@@ -244,26 +324,33 @@ internal object NqvLiquidTouchStyler {
 
 private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context) {
     init {
-        useShaderPipeline = true
+        useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         useHardwareBlurWhenPossible = true
         enableBackdropBlur = true
+        material = GlassMaterial.REGULAR
         enableChromaticAberration = false
-        enableChromaticDispersion = false
+        // Chromatic dispersion is confined to the API 33+ SDF lens path.
+        // API 31/32 stays on RenderEffect so it never falls back to CPU pixels.
+        enableChromaticDispersion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         enableEdgeHighlight = true
-        edgeHighlightOpacity = 72f
+        edgeHighlightOpacity = 88f
         edgeHighlightBorderWidth = 1.25f
         enableSensorHighlight = false
-        enableAdaptiveTint = false
+        enableAdaptiveTint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        enableDynamicBackground = true
         cornerRadius = dp(16f)
         enablePressEffect = true
         pressScale = 0.95f
-        elasticity = 0.4f
+        elasticity = 0.42f
         bevelWidth = dp(6f)
-        refractionHeight = dp(18f)
-        refractionFalloff = 1.9f
-        dispersionStrength = 0.045f
-        glassTint = Color.argb(24, 255, 255, 255)
-        globalDownsampleFactor = 0.5f
+        refractionHeight = dp(14f)
+        refractionFalloff = 1.8f
+        dispersionStrength = 0.018f
+        glassTint = if (
+            context.getSharedPreferences("nqv_browser", Context.MODE_PRIVATE)
+                .getBoolean("dark_glass_enabled", false)
+        ) Color.argb(28, 48, 48, 52) else Color.argb(28, 255, 255, 255)
+        globalDownsampleFactor = 0.62f
         isClickable = true
         isFocusable = true
         clipChildren = false
@@ -298,6 +385,13 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
 private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context) {
     private val density = resources.displayMetrics.density
     private val halo = NqvTouchHaloDrawable(density)
+    var usesStylerFallbackSurface: Boolean = true
+
+    fun refreshGlassTheme() {
+        if (usesStylerFallbackSurface) {
+            background = NqvLiquidTouchStyler.fallbackSurface(context)
+        }
+    }
     private val scaleXSpring = SpringAnimation(this, DynamicAnimation.SCALE_X)
     private val scaleYSpring = SpringAnimation(this, DynamicAnimation.SCALE_Y)
 
@@ -306,11 +400,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
         isFocusable = true
         clipChildren = false
         clipToPadding = false
-        background = GradientDrawable().apply {
-            setColor(Color.argb(196, 250, 252, 250))
-            setStroke(dp(1f).toInt(), Color.argb(220, 255, 255, 255))
-            cornerRadius = dp(18f)
-        }
+        background = NqvLiquidTouchStyler.fallbackSurface(context)
         scaleXSpring.spring = SpringForce(1f)
             .setDampingRatio(0.72f)
             .setStiffness(520f)
@@ -438,7 +528,7 @@ private class NqvTouchHaloDrawable(private val density: Float) : Drawable() {
             touchX, touchY, radius,
             intArrayOf(
                 withAlpha(Color.WHITE, (0.25f * strength).coerceIn(0f, 1f)),
-                withAlpha(Color.rgb(196, 239, 220), 0.11f * strength),
+                withAlpha(Color.rgb(244, 245, 247), 0.11f * strength),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0f, 0.48f, 1f),
@@ -459,7 +549,7 @@ private class NqvTouchHaloDrawable(private val density: Float) : Drawable() {
         paint.color = withAlpha(Color.WHITE, 0.46f * strength)
         canvas.drawOval(lens, paint)
         paint.strokeWidth = max(1f, density * 0.55f)
-        paint.color = withAlpha(Color.rgb(171, 226, 202), 0.30f * strength)
+        paint.color = withAlpha(Color.rgb(232, 234, 238), 0.30f * strength)
         canvas.drawArc(lens, 198f, 116f, false, paint)
 
         paint.style = Paint.Style.FILL

@@ -61,3 +61,9 @@ dependencies {
     implementation("com.google.mlkit:language-id:17.0.6")
     testImplementation("junit:junit:4.13.2")
 }
+
+
+dependencyLocking {
+    // Persist the complete resolved graph for every Android/test/lint configuration.
+    lockAllConfigurations()
+}
