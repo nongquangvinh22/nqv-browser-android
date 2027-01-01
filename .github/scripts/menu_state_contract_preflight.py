@@ -190,6 +190,29 @@ def contract(source: str) -> tuple[str, ...]:
             return ("caller-poll-progress-contract-missing:" + required_text,)
     if 'full_log = adb("logcat", "-d", "-v", "time", check=False)' in source:
         return ("core-unbounded-logcat-dump-present",)
+    # #769 transport total-budget contract: screencap/adb retries share
+    # one total budget with recovery and sleep; wait_for_device is
+    # caller-sliced with a healthy get-state fast path, and a proven
+    # capture records real progress. Per-attempt budget minting (fresh
+    # timeout=timeout retry, unbounded wait_for_device()) is rejected.
+    for required_text in (
+        "bounded_transport_attempt_seconds(",
+        "transport_recovery_budget_seconds(slice_seconds)",
+        "wait_for_device(budget_seconds=recovery_budget)",
+        "def wait_for_device(budget_seconds=None):",
+    ):
+        if required_text not in source:
+            return ("transport-total-budget-contract-missing:" + required_text,)
+    if "wait_for_device()\n" in source:
+        return ("transport-per-attempt-budget-present",)
+    if not any(
+        marker in source
+        for marker in (
+            'record_phase_progress("capture:" + name)',
+            "record_phase_progress('capture:' + name)",
+        )
+    ):
+        return ("transport-total-budget-contract-missing:capture-progress",)
     defs = definitions(source)
     accessibility_issues = menu_action_accessibility_target_violations(source)
     if accessibility_issues:

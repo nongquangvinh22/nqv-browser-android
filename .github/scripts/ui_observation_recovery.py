@@ -511,6 +511,62 @@ def phase_progress_outcome(
     return "progressing"
 
 
+# #769 live timeline: menu-settings-branding-and-scroll burned its whole
+# 420.1s section while still progressing (progress age 5.8s); a screencap
+# timeout was retried with a fresh 30s budget per attempt and every retry
+# re-ran an unbounded wait_for_device recovery, so one evidence capture
+# could spend 3 x 30s plus recovery sleeps inside a section that also owes
+# 17 menu rows, Settings scrolls and 16 captures. Transport retries must
+# share ONE total budget: each attempt gets a fair slice of what remains,
+# recovery/sleep spend from the same slice, and below one minimum attempt
+# the caller fails closed instead of dispatching an unstartable retry.
+TRANSPORT_ATTEMPT_MIN_SECONDS = 2.0
+TRANSPORT_RECOVERY_MAX_SECONDS = 5.0
+
+
+def bounded_transport_attempt_seconds(
+    total_remaining_seconds: float,
+    attempts_remaining: int,
+    per_attempt_cap_seconds: float,
+    minimum_attempt_seconds: float = TRANSPORT_ATTEMPT_MIN_SECONDS,
+) -> float | None:
+    if type(attempts_remaining) is not int:
+        raise TypeError("transport attempts_remaining must be an integer")
+    values = (
+        total_remaining_seconds, per_attempt_cap_seconds,
+        minimum_attempt_seconds,
+    )
+    if any(type(value) is bool or not math.isfinite(float(value)) for value in values):
+        raise ValueError("transport budgets must be finite numbers")
+    if attempts_remaining <= 0 or float(per_attempt_cap_seconds) <= 0:
+        raise ValueError("transport attempts/cap must be positive")
+    if float(minimum_attempt_seconds) <= 0:
+        raise ValueError("transport minimum attempt must be positive")
+    if float(total_remaining_seconds) < float(minimum_attempt_seconds):
+        return None
+    fair_slice = float(total_remaining_seconds) / attempts_remaining
+    if fair_slice < float(minimum_attempt_seconds):
+        # Fewer attempts than nominal still fit; fund one real attempt
+        # with everything left rather than fragmenting below the floor.
+        return min(float(per_attempt_cap_seconds), float(total_remaining_seconds))
+    return min(float(per_attempt_cap_seconds), fair_slice)
+
+
+def transport_recovery_budget_seconds(attempt_slice_seconds: float) -> float:
+    """Recovery may spend at most half a slice, keeping a command floor."""
+    if type(attempt_slice_seconds) is bool or not math.isfinite(float(attempt_slice_seconds)):
+        raise ValueError("transport attempt slice must be a finite number")
+    if float(attempt_slice_seconds) <= 0:
+        raise ValueError("transport attempt slice must be positive")
+    return max(
+        0.0,
+        min(
+            TRANSPORT_RECOVERY_MAX_SECONDS,
+            float(attempt_slice_seconds) - TRANSPORT_ATTEMPT_MIN_SECONDS,
+        ),
+    )
+
+
 def ui_observation_grace_seconds(
     remaining_seconds: float,
     minimum_attempt_seconds: float = UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
@@ -3988,6 +4044,40 @@ def run_fixtures() -> int:
         else:
             raise AssertionError(f"invalid phase progress age accepted: {invalid_age!r}")
     print("[fixtures][caller-poll-budget] PASS live1600 390.2s/35 fair-slice; floor boundaries; heartbeat-fresh progress-stalled", flush=True)
+
+    # #769 live timeline: 420.1s section, still progressing (age 5.8s),
+    # screencap timeout. One capture owns a 30s TOTAL budget shared by
+    # its 3 attempts plus recovery/sleep; the old per-attempt budget
+    # allowed 3 x 30s before recovery overhead. Fair slices sum to the
+    # total, recovery keeps the 2s command floor, below-floor fails
+    # closed, and fresh progress stays "progressing" (not a stall).
+    assert phase_progress_outcome(0.0, 5.8) == "progressing"
+    live769_slice = bounded_transport_attempt_seconds(30.0, 3, 30.0)
+    assert live769_slice == 10.0
+    assert live769_slice * 3 <= 30.0
+    assert bounded_transport_attempt_seconds(20.0, 2, 30.0) == 10.0
+    assert bounded_transport_attempt_seconds(10.0, 1, 30.0) == 10.0
+    assert bounded_transport_attempt_seconds(6.001, 3, 30.0) is not None
+    assert bounded_transport_attempt_seconds(6.0, 3, 30.0) == 2.0
+    assert bounded_transport_attempt_seconds(2.0, 3, 30.0) == 2.0
+    assert bounded_transport_attempt_seconds(1.999, 3, 30.0) is None
+    assert bounded_transport_attempt_seconds(0.0, 3, 30.0) is None
+    assert transport_recovery_budget_seconds(10.0) == 5.0
+    assert transport_recovery_budget_seconds(4.0) == 2.0
+    assert transport_recovery_budget_seconds(2.0) == 0.0
+    for invalid_transport in (
+        (30.0, 0, 30.0), (30.0, 3.0, 30.0), (float("nan"), 3, 30.0),
+        (30.0, 3, 0.0), (True, 3, 30.0),
+    ):
+        try:
+            bounded_transport_attempt_seconds(*invalid_transport)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(
+                f"invalid transport budget accepted: {invalid_transport!r}"
+            )
+    print("[fixtures][transport-total-budget] PASS live769 section420.1 progressing5.8 capture30 total/3 slice10 recovery-capped below-floor fail-closed", flush=True)
 
     # Two real launcher attempts fit the unchanged 12s dump window. Recovery
     # and a final state recheck are reserved before any subprocess is spawned.

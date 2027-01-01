@@ -91,6 +91,14 @@ run_transport_probe() {
 }
 adb_recover() {
   local state="" attempt
+  # #769: healthy transport is one get-state probe; start-server only
+  # when the device is not already online.
+  if run_transport_probe "get-state-fast" 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state; then
+    state="$REPLY"
+  else
+    state="$REPLY"
+  fi
+  if [[ "$state" == "device" ]]; then return 0; fi
   if run_transport_probe "start-server" 10s "$ADB_BIN" start-server; then :; else :; fi
   for attempt in 1 2 3 4; do
     if run_transport_probe "get-state-before" 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state; then
@@ -410,6 +418,8 @@ from ui_observation_recovery import (
     ui_observation_plan,
     caller_bounded_observation_seconds,
     phase_progress_outcome,
+    bounded_transport_attempt_seconds,
+    transport_recovery_budget_seconds,
 )
 from menu_scroll_policy import (
     MENU_SCROLL_CONTRACT_REASONS,
@@ -1386,41 +1396,84 @@ def collect_host_diagnostics():
         "\n\n".join(details), encoding="utf-8"
     )
 
-def wait_for_device():
+def wait_for_device(budget_seconds=None):
     # ADB's transport can flap while the Android guest itself remains booted.
     # Reconnect the existing emulator; never launch a second emulator instance.
-    subprocess.run(["adb", "start-server"], check=False, stdout=subprocess.PIPE,
-                   stderr=subprocess.STDOUT, text=True, timeout=10)
+    # #769: this recovery runs before every adb/adb_bytes attempt, so it must
+    # share the caller's total budget instead of carrying its own nested
+    # 10s/15s timeouts, and the healthy path is one get-state probe -- no
+    # start-server round trip when the device is already online.
+    section_remaining = check_acceptance_deadline("wait-for-device")
+    budget = section_remaining if budget_seconds is None else min(
+        float(budget_seconds), section_remaining
+    )
+    deadline = time.monotonic() + max(0.0, budget)
+
+    def remaining():
+        return max(0.0, deadline - time.monotonic())
+
+    def probe(args, cap):
+        timeout = min(float(cap), remaining())
+        if timeout <= 0.05:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return _adb_raw(args, timeout=timeout)
+
+    def server_probe(args, cap):
+        timeout = min(float(cap), remaining())
+        if timeout <= 0.05:
+            return None
+        try:
+            return subprocess.run(
+                ["adb", *args], check=False, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+
+    try:
+        if probe(["get-state"], 5.0).stdout.strip() == "device":
+            return
+    except subprocess.TimeoutExpired:
+        pass
+    server_probe(["start-server"], 10.0)
     last_state = ""
     for attempt in range(1, 5):
+        if remaining() <= 0.05:
+            break
         try:
-            state = _adb_raw(["get-state"]).stdout.strip()
+            state = probe(["get-state"], 5.0).stdout.strip()
         except subprocess.TimeoutExpired:
             state = "get-state timed out"
         if state == "device":
             return
         last_state = state
         print(f"[acceptance][adb-recovery] {ADB_DEVICE} state={state!r} attempt={attempt}/4", flush=True)
-        subprocess.run(["adb", "reconnect", "offline"], check=False,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
-        subprocess.run(["adb", "reconnect", "device"], check=False,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        server_probe(["reconnect", "offline"], 10.0)
+        server_probe(["reconnect", "device"], 10.0)
         try:
-            _adb_raw(["wait-for-device"], timeout=15)
+            probe(["wait-for-device"], 15.0)
         except subprocess.TimeoutExpired:
             pass
         try:
-            if _adb_raw(["get-state"]).stdout.strip() == "device":
+            if probe(["get-state"], 5.0).stdout.strip() == "device":
                 print(f"[acceptance][adb-recovery] {ADB_DEVICE} reconnected", flush=True)
                 return
         except subprocess.TimeoutExpired:
             pass
         if attempt == 2:
-            subprocess.run(["adb", "kill-server"], check=False,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
-            subprocess.run(["adb", "start-server"], check=False,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
-        time.sleep(2)
+            server_probe(["kill-server"], 10.0)
+            server_probe(["start-server"], 10.0)
+        if remaining() > 0.05:
+            time.sleep(min(2.0, remaining()))
+    if budget_seconds is not None:
+        # A caller-sliced recovery that runs out of its slice is a bounded
+        # transport failure for that attempt, not a reason to spend the
+        # section on host diagnostics; the caller decides retry/fail.
+        raise RuntimeError(
+            f"Android emulator {ADB_DEVICE} did not reconnect within the "
+            f"caller recovery budget {float(budget_seconds):.1f}s; "
+            f"last_state={last_state!r}"
+        )
     devices = subprocess.run(["adb", "devices", "-l"], check=False,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, timeout=10).stdout
@@ -1433,14 +1486,51 @@ def wait_for_device():
 def adb_bytes(*args, timeout=30):
     # Binary transport helper for screenshots; never route PNG bytes through
     # text-mode subprocess output or shell command substitution.
+    # #769: timeout is the TOTAL budget shared by all attempts, recovery
+    # and retry sleep -- never a fresh per-attempt budget that multiplies
+    # a screencap timeout past the section deadline.
+    section_remaining = check_acceptance_deadline(
+        "adb-bytes:" + " ".join(args[:4])
+    )
+    total_deadline = time.monotonic() + min(float(timeout), section_remaining)
     last_error = None
     last_output = b""
     for attempt in range(1, 4):
-        wait_for_device()
+        total_remaining = total_deadline - time.monotonic()
+        slice_seconds = bounded_transport_attempt_seconds(
+            total_remaining, 4 - attempt, float(timeout)
+        )
+        if slice_seconds is None:
+            break
+        recovery_budget = transport_recovery_budget_seconds(slice_seconds)
+        try:
+            if recovery_budget > 0.05:
+                wait_for_device(budget_seconds=recovery_budget)
+        except RuntimeError as error:
+            last_error = error
+            print(
+                f"[acceptance][adb-recovery] binary recovery retry {attempt}/3: "
+                f"{' '.join(args[:4])} · {last_error}",
+                flush=True
+            )
+            retry_sleep = min(
+                2.0,
+                max(0.0, total_deadline - time.monotonic()
+                    - (3 - attempt) * 2.0),
+            )
+            if attempt < 3 and retry_sleep > 0:
+                time.sleep(retry_sleep)
+            continue
+        command_timeout = min(
+            slice_seconds, max(0.0, total_deadline - time.monotonic())
+        )
+        if command_timeout <= 0.05:
+            break
         try:
             result = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, *args], check=False,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=command_timeout
             )
             if result.returncode == 0:
                 return result.stdout
@@ -1460,9 +1550,15 @@ def adb_bytes(*args, timeout=30):
             f"{' '.join(args[:4])} · {last_error}",
             flush=True
         )
-        time.sleep(2)
+        retry_sleep = min(
+            2.0,
+            max(0.0, total_deadline - time.monotonic() - (3 - attempt) * 2.0),
+        )
+        if attempt < 3 and retry_sleep > 0:
+            time.sleep(retry_sleep)
     raise RuntimeError(
-        f"ADB binary command failed after 3 transport retries: {' '.join(args)}; "
+        f"ADB binary command failed after 3 transport retries within the "
+        f"total {float(timeout):.1f}s budget: {' '.join(args)}; "
         f"last_error={last_error}"
     )
 
@@ -1874,11 +1970,12 @@ def capture(name):
     check_acceptance_deadline("capture-complete:" + name)
     if target.stat().st_size < 10000:
         raise AssertionError("Screenshot unexpectedly small: " + name)
+    record_phase_progress("capture:" + name)
 
 
 def capture_held_coordinates(x, y, name, duration_ms=1400):
     """Hold a real pointer briefly so the pressed-state glass is visible in a screenshot."""
-    wait_for_device()
+    wait_for_device(budget_seconds=5.0)
     command = [
         "adb", "-s", ADB_DEVICE, "shell", "input", "swipe",
         str(x), str(y), str(x + 1), str(y + 1), str(duration_ms)
@@ -1929,18 +2026,50 @@ def dismiss_dialog():
         time.sleep(0.7)
 
 def adb(*args, check=True, timeout=45):
-    check_acceptance_deadline("adb:" + " ".join(args[:4]))
+    # #769: timeout is the TOTAL budget shared by attempts, recovery and
+    # retry sleep (see adb_bytes); a transport timeout may not mint a
+    # fresh per-attempt budget inside a progressing section.
+    section_remaining = check_acceptance_deadline("adb: " + " ".join(args[:4]))
     print("[acceptance][adb] " + " ".join(args[:4]), flush=True)
+    total_deadline = time.monotonic() + min(float(timeout), section_remaining)
     last_output = ""
     last_error = None
     for attempt in range(1, 4):
-        remaining = check_acceptance_deadline("adb-retry:" + " ".join(args[:3]))
-        wait_for_device()
-        check_acceptance_deadline("adb-after-device:" + " ".join(args[:3]))
+        slice_seconds = bounded_transport_attempt_seconds(
+            total_deadline - time.monotonic(), 4 - attempt, float(timeout)
+        )
+        if slice_seconds is None:
+            break
+        recovery_budget = transport_recovery_budget_seconds(slice_seconds)
+        if recovery_budget > 0.05:
+            try:
+                wait_for_device(budget_seconds=recovery_budget)
+            except RuntimeError as error:
+                last_error = error
+                last_output = str(error)
+                print(
+                    f"[acceptance][adb-recovery] command retry {attempt}/3 after "
+                    f"recovery failure: {' '.join(args[:5])} · {last_output[-350:]}",
+                    flush=True
+                )
+                retry_sleep = min(
+                    2.0,
+                    max(0.0, total_deadline - time.monotonic()
+                        - (3 - attempt) * 2.0),
+                )
+                if attempt < 3 and retry_sleep > 0:
+                    time.sleep(retry_sleep)
+                continue
+        check_acceptance_deadline("adb-after-device: " + " ".join(args[:3]))
+        command_timeout = min(
+            slice_seconds, max(0.0, total_deadline - time.monotonic())
+        )
+        if command_timeout <= 0.05:
+            break
         try:
-            result = _adb_raw(list(args), timeout=min(timeout, remaining))
+            result = _adb_raw(list(args), timeout=command_timeout)
             last_output = result.stdout
-            check_acceptance_deadline("adb-complete:" + " ".join(args[:3]))
+            check_acceptance_deadline("adb-complete: " + " ".join(args[:3]))
             if result.returncode == 0:
                 return last_output
             is_transport_error = any(marker in last_output.lower()
@@ -1965,11 +2094,16 @@ def adb(*args, check=True, timeout=45):
         )
         # Re-establish transport then retry the same bounded operation. UI taps
         # are retried only when ADB reports transport failure, never on app errors.
-        if attempt < 3:
-            time.sleep(2)
+        retry_sleep = min(
+            2.0,
+            max(0.0, total_deadline - time.monotonic() - (3 - attempt) * 2.0),
+        )
+        if attempt < 3 and retry_sleep > 0:
+            time.sleep(retry_sleep)
     if check:
         raise RuntimeError(
-            f"ADB command failed after 3 transport retries: {' '.join(args)}; "
+            f"ADB command failed after 3 transport retries within the "
+            f"total {float(timeout):.1f}s budget: {' '.join(args)}; "
             f"last_error={last_error}; output={last_output[-1200:]}"
         )
     return last_output
